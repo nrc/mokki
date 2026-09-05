@@ -174,4 +174,78 @@ mod tests {
         input.refresh().unwrap();
         assert_eq!(input.refreshes, 2);
     }
+
+    /// An input whose every refresh fails, for the error path.
+    struct Broken;
+
+    impl fmt::Display for Broken {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("broken")
+        }
+    }
+
+    impl Input for Broken {
+        fn refresh(&mut self) -> Result<(), Vec<String>> {
+            Err(vec!["first".to_owned(), "second".to_owned()])
+        }
+
+        fn next_event(&mut self) -> Option<Event> {
+            None
+        }
+    }
+
+    #[test]
+    fn refresh_errors_pass_through_the_forwarding_impls() {
+        // Takes its input by value, so passing a `&mut` or a `Box` to it goes
+        // through the forwarding impls rather than calling the inner one.
+        fn refresh(mut input: impl Input) -> Vec<String> {
+            input.refresh().unwrap_err()
+        }
+
+        // Every problem is reported, not just the first.
+        let errors = Broken.refresh().unwrap_err();
+        assert_eq!(errors, ["first", "second"]);
+
+        let mut borrowed = Broken;
+        assert_eq!(refresh(&mut borrowed), errors);
+        assert_eq!(refresh(Box::new(Broken) as Box<dyn Input>), errors);
+    }
+
+    #[test]
+    fn events_gives_the_input_back() {
+        let mut events = fake().events();
+        assert_eq!(events.get_ref().refreshes, 0);
+
+        events.get_mut().refresh().unwrap();
+        assert_eq!(events.get_ref().refreshes, 1);
+
+        // Half-consumed, so the input handed back still has the rest.
+        assert_eq!(events.next().unwrap().message(), Some("one"));
+        let mut input = events.into_inner();
+        assert_eq!(input.refreshes, 1);
+        assert_eq!(input.next_event().unwrap().message(), Some("two"));
+    }
+
+    #[test]
+    fn events_displays_as_its_input() {
+        assert_eq!(fake().events().to_string(), "fake");
+    }
+
+    #[test]
+    fn an_exhausted_input_iterates_as_empty() {
+        let mut input = fake();
+        while input.next_event().is_some() {}
+        assert_eq!(input.events().count(), 0);
+    }
+
+    #[test]
+    fn boxed_dyn_input_forwards_next_event_and_refresh() {
+        // `Box<dyn Input>` is how the TUI will hold whichever input it opened,
+        // so the whole trait has to work through it.
+        let mut input: Box<dyn Input> = Box::new(fake());
+        assert_eq!(input.next_event().unwrap().message(), Some("one"));
+        input.refresh().unwrap();
+        assert_eq!(input.next_event().unwrap().message(), Some("two"));
+        assert!(input.next_event().is_none());
+    }
 }

@@ -195,4 +195,96 @@ mod tests {
         assert_eq!(span.field_error.as_deref(), Some("expected value"));
         assert!(span.fields.is_empty());
     }
+
+    #[test]
+    fn event_like_objects() {
+        let like = |json: &str| serde_json::from_str::<Event>(json).unwrap().is_event_like();
+
+        // Any one of the marker keys is enough.
+        assert!(like(r#"{"level":"INFO"}"#));
+        assert!(like(r#"{"timestamp":"2026-08-24T07:04:38.361148Z"}"#));
+        assert!(like(r#"{"fields":{}}"#));
+        assert!(like(r#"{"target":"demo"}"#));
+        assert!(like(NESTED));
+        assert!(like(FLATTENED));
+        assert!(like(MINIMAL));
+    }
+
+    #[test]
+    fn other_json_is_not_event_like() {
+        let like = |json: &str| serde_json::from_str::<Event>(json).unwrap().is_event_like();
+
+        // Every field is optional, so these all deserialize; only
+        // `is_event_like` tells them from a log line.
+        assert!(!like("{}"));
+        assert!(!like(r#"{"foo":1}"#));
+        // A program's own JSON may even share the non-marker keys.
+        assert!(!like(r#"{"filename":"data.csv","line_number":3}"#));
+        // `flatten_event(true)` puts the message in `extra`, not `fields`, so
+        // a bare message is not a marker either.
+        assert!(!like(r#"{"message":"hello"}"#));
+    }
+
+    #[test]
+    fn only_objects_are_events() {
+        // Non-objects are not events at all, rather than events that fail
+        // `is_event_like`.
+        for json in ["[]", "3", r#""text""#, "null", "true"] {
+            assert!(serde_json::from_str::<Event>(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn fields_without_either_map_is_empty() {
+        let event: Event = serde_json::from_str(r#"{"level":"INFO"}"#).unwrap();
+        assert!(event.fields().is_empty());
+        assert_eq!(event.message(), None);
+    }
+
+    #[test]
+    fn a_message_that_is_not_a_string_is_not_a_message() {
+        let event: Event = serde_json::from_str(r#"{"fields":{"message":42}}"#).unwrap();
+        // The field is still there; it just is not the conventional message.
+        assert_eq!(event.fields()["message"], 42);
+        assert_eq!(event.message(), None);
+    }
+
+    #[test]
+    fn unknown_levels_are_rejected() {
+        assert!(serde_json::from_str::<Level>(r#""FATAL""#).is_err());
+        assert!(serde_json::from_str::<Level>(r#""Info""#).is_err());
+        // An event carrying one fails to parse rather than losing the level.
+        assert!(serde_json::from_str::<Event>(r#"{"level":"FATAL"}"#).is_err());
+    }
+
+    #[test]
+    fn levels_are_ordered_by_severity() {
+        let mut levels = [
+            Level::Error,
+            Level::Info,
+            Level::Trace,
+            Level::Warn,
+            Level::Debug,
+        ];
+        levels.sort();
+        assert_eq!(
+            levels,
+            [
+                Level::Trace,
+                Level::Debug,
+                Level::Info,
+                Level::Warn,
+                Level::Error
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_span_list_is_kept_as_one() {
+        // `with_span_list(true)` outside any span gives `[]`, which is not the
+        // same as the flag being off.
+        let event: Event = serde_json::from_str(r#"{"level":"INFO","spans":[]}"#).unwrap();
+        assert_eq!(event.spans.as_deref(), Some(&[][..]));
+        assert_eq!(event.span, None);
+    }
 }

@@ -277,4 +277,190 @@ mod tests {
         let a = dir.write("a.log", "not json\n");
         assert!(FileInput::new(vec![a]).is_err());
     }
+
+    #[test]
+    fn paths_are_kept_in_the_order_given() {
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+        let b = dir.write("b.log", "");
+
+        let input = FileInput::new(vec![b.clone(), a.clone()]).unwrap();
+        assert_eq!(input.paths(), [b, a]);
+    }
+
+    #[test]
+    fn no_paths_is_an_empty_input() {
+        let mut input = FileInput::new(Vec::new()).unwrap();
+
+        assert!(input.paths().is_empty());
+        assert!(input.all_events().is_empty());
+        assert!(input.next_event().is_none());
+        assert_eq!(input.to_string(), "");
+        input.refresh().unwrap();
+    }
+
+    #[test]
+    fn all_events_holds_events_already_handed_out() {
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+
+        let mut input = FileInput::new(vec![a]).unwrap();
+        assert_eq!(input.all_events().len(), 2, "read up front, not on demand");
+
+        input.next_event().unwrap();
+        assert_eq!(
+            input.all_events().len(),
+            2,
+            "handing an event out does not consume it"
+        );
+    }
+
+    #[test]
+    fn refresh_reports_a_file_that_has_gone_away() {
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+
+        let mut input = FileInput::new(vec![a.clone()]).unwrap();
+        fs::remove_file(&a).unwrap();
+
+        let errors = input.refresh().unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0].starts_with(&a.display().to_string()),
+            "{}",
+            errors[0]
+        );
+        // The events read before it vanished are gone with it, since a refresh
+        // rebuilds from what is on disk.
+        assert!(input.all_events().is_empty());
+        assert!(input.next_event().is_none());
+    }
+
+    #[test]
+    fn refresh_reports_a_bad_line_appended_since_the_last_read() {
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+
+        let mut input = FileInput::new(vec![a.clone()]).unwrap();
+        fs::write(&a, format!("{LINES}not json\n")).unwrap();
+
+        let errors = input.refresh().unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains(":3:"), "{}", errors[0]);
+        // The good lines either side of it are still read.
+        assert_eq!(input.all_events().len(), 2);
+    }
+
+    #[test]
+    fn a_last_line_without_a_newline_is_still_read() {
+        let dir = TempDir::new();
+        let a = dir.write("a.log", r#"{"level":"INFO","fields":{"message":"one"}}"#);
+
+        let mut input = FileInput::new(vec![a]).unwrap();
+        assert_eq!(input.next_event().unwrap().message(), Some("one"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_file_is_reported() {
+        let dir = TempDir::new();
+        let (input, errors) = FileInput::new_lossy(vec![dir.0.clone()]);
+
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0].starts_with(&dir.0.display().to_string()),
+            "{}",
+            errors[0]
+        );
+        assert!(input.all_events().is_empty());
+    }
+
+    #[test]
+    fn the_same_file_twice_is_read_twice() {
+        // Nothing deduplicates the paths, so the events arrive twice; this
+        // pins that down rather than leaving it to chance.
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+
+        let input = FileInput::new(vec![a.clone(), a]).unwrap();
+        assert_eq!(input.all_events().len(), 4);
+    }
+
+    #[test]
+    fn events_keep_their_file_order_rather_than_their_timestamps() {
+        // `b.log` is timestamped before `a.log`, but the files are merged in
+        // the order they were given, not by time.
+        let dir = TempDir::new();
+        let a = dir.write(
+            "a.log",
+            &format!(
+                "{}\n",
+                r#"{"timestamp":"2026-08-24T07:00:09Z","level":"INFO","fields":{"message":"late"}}"#
+            ),
+        );
+        let b = dir.write(
+            "b.log",
+            &format!(
+                "{}\n",
+                r#"{"timestamp":"2026-08-24T07:00:01Z","level":"INFO","fields":{"message":"early"}}"#
+            ),
+        );
+
+        let mut input = FileInput::new(vec![a, b]).unwrap();
+        assert_eq!(input.next_event().unwrap().message(), Some("late"));
+        assert_eq!(input.next_event().unwrap().message(), Some("early"));
+    }
+
+    #[test]
+    fn refresh_with_nothing_new_yields_nothing() {
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+
+        let mut input = FileInput::new(vec![a]).unwrap();
+        while input.next_event().is_some() {}
+
+        // Rereading unchanged files must not replay what was already read.
+        input.refresh().unwrap();
+        assert!(input.next_event().is_none());
+        assert_eq!(input.all_events().len(), 2);
+    }
+
+    #[test]
+    fn a_truncated_file_that_regrows_yields_its_new_events() {
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+
+        let mut input = FileInput::new(vec![a.clone()]).unwrap();
+        while input.next_event().is_some() {}
+
+        // Rotated: one shorter file where two events used to be. The read
+        // position was clamped to the end of the shorter file, so the events
+        // that outlive the truncation point are not replayed.
+        fs::write(
+            &a,
+            format!("{}\n", r#"{"level":"INFO","fields":{"message":"after"}}"#),
+        )
+        .unwrap();
+        input.refresh().unwrap();
+        assert!(
+            input.next_event().is_none(),
+            "the position clamps to the shorter file"
+        );
+        assert_eq!(input.all_events().len(), 1);
+
+        // As the rotated file fills up again, its events come back from where
+        // the clamp left off. Without the clamp the position would still be
+        // past the end of the shorter file, and this event would be skipped.
+        fs::write(
+            &a,
+            format!(
+                "{}\n{}\n",
+                r#"{"level":"INFO","fields":{"message":"after"}}"#,
+                r#"{"level":"INFO","fields":{"message":"later"}}"#
+            ),
+        )
+        .unwrap();
+        input.refresh().unwrap();
+        assert_eq!(input.next_event().unwrap().message(), Some("later"));
+        assert!(input.next_event().is_none());
+    }
 }

@@ -1,22 +1,38 @@
-use std::{num::NonZeroUsize, time::Instant};
+use std::{collections::HashMap, num::NonZeroUsize, time::SystemTime};
 
-use crate::json::Level;
+use serde_json::{Map, Value as JsonValue};
+
+use crate::json::{self, Level};
 
 pub struct Model {
     events: Vec<Event>,
     spans: Vec<Span>,
     files: Vec<File>,
-    // todo files by structure
+    directories: Vec<Directory>,
+    /// The anonymous directory every path hangs off; see [`Directory`].
+    root_directory: DirectoryId,
     by_thread: Vec<(Thread, Vec<EventId>)>,
+    root_spans: Vec<SpanId>,
+
+    /// Interning tables, keyed as described on the `*_key` functions below.
+    span_ids: HashMap<SpanKey, SpanId>,
+    file_ids: HashMap<String, FileId>,
+    thread_ids: HashMap<String, usize>,
 }
 
-struct EventId(NonZeroUsize);
-struct SpanId(NonZeroUsize);
-struct FileId(NonZeroUsize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EventId(NonZeroUsize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SpanId(NonZeroUsize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId(NonZeroUsize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DirectoryId(NonZeroUsize);
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct Event {
     span: Option<SpanId>,
-    pub time: Option<Instant>,
+    pub time: Option<SystemTime>,
     pub level: Option<Level>,
     pub target: Option<String>,
     file: Option<FileId>,
@@ -25,26 +41,57 @@ pub struct Event {
     pub fields: Result<Vec<(String, Value)>, String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct File {
+    /// The path as the formatter emitted it, not just the last component.
     name: String,
+    directory: DirectoryId,
     events: Vec<EventId>,
 }
 
+/// One component of a source path, holding the paths seen below it.
+///
+/// `Model::root_directory` is a nameless directory that is not a component of
+/// any path: it holds the first component of every path seen, so that a
+/// relative path and an absolute one both have somewhere to hang. An absolute
+/// path's first component is a directory named `/`.
+///
+/// Both lists are ordered by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Directory {
+    name: String,
+    parent: Option<DirectoryId>,
+    subdirectories: Vec<DirectoryId>,
+    files: Vec<FileId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Span {
     pub name: String,
     pub fields: Result<Vec<(String, Value)>, String>,
 
-    first_time: Option<Instant>,
+    first_time: Option<SystemTime>,
     parent: Option<SpanId>,
     children: Vec<SpanId>,
     events: Vec<EventId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thread {
-    id: u64,
+    id: Option<u64>,
     name: Option<String>,
 }
 
+impl Thread {
+    /// Threads sort by id, or by name when the formatter emitted no id. An
+    /// unknown id orders before every known one, so the two kinds do not
+    /// interleave.
+    fn order(&self) -> (Option<u64>, Option<&str>) {
+        (self.id, self.name.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
     String(String),
@@ -52,4 +99,1455 @@ pub enum Value {
     Float(f64),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
+}
+
+// Ids are one-based so that `Option<Id>` is the same size as `Id`.
+macro_rules! id_index {
+    ($($ty:ident),*) => {$(
+        impl $ty {
+            fn from_index(index: usize) -> $ty {
+                $ty(NonZeroUsize::new(index + 1).expect("index + 1 is never zero"))
+            }
+
+            fn index(self) -> usize {
+                self.0.get() - 1
+            }
+        }
+    )*};
+}
+
+id_index!(EventId, SpanId, FileId, DirectoryId);
+
+/// A span's identity: its parent, its name, and a digest of its fields.
+///
+/// tracing's JSON output carries no span ids, only a name and fields repeated
+/// on every event recorded within the span, so identity has to be inferred.
+/// Two events name the same span exactly when their whole root-to-leaf paths
+/// agree; including the parent in the key makes that comparison recursive.
+type SpanKey = (Option<SpanId>, String, String);
+
+impl Default for Model {
+    fn default() -> Model {
+        Model::new()
+    }
+}
+
+impl Model {
+    pub fn new() -> Model {
+        Model {
+            events: Vec::new(),
+            spans: Vec::new(),
+            files: Vec::new(),
+            directories: vec![Directory {
+                name: String::new(),
+                parent: None,
+                subdirectories: Vec::new(),
+                files: Vec::new(),
+            }],
+            root_directory: DirectoryId::from_index(0),
+            by_thread: Vec::new(),
+            root_spans: Vec::new(),
+            span_ids: HashMap::new(),
+            file_ids: HashMap::new(),
+            thread_ids: HashMap::new(),
+        }
+    }
+
+    /// Add one deserialized event, interning its spans, source file and thread.
+    pub fn push(&mut self, event: &json::Event) -> EventId {
+        let id = EventId::from_index(self.events.len());
+        let time = event.timestamp.as_deref().and_then(parse_timestamp);
+
+        let span = self.intern_span_path(event, time);
+        let file = event.filename.as_deref().map(|name| self.intern_file(name));
+        let thread = self.intern_thread(event, id, time);
+
+        self.events.push(Event {
+            span,
+            time,
+            level: event.level,
+            target: event.target.clone(),
+            file,
+            line_number: event.line_number,
+            thread,
+            fields: Ok(event_fields(event)),
+        });
+
+        if let Some(file) = file {
+            let at = self.event_position(&self.files[file.index()].events, time);
+            self.files[file.index()].events.insert(at, id);
+        }
+        if let Some(span) = span {
+            let at = self.event_position(&self.spans[span.index()].events, time);
+            self.spans[span.index()].events.insert(at, id);
+        }
+
+        id
+    }
+
+    /// Intern every span on the event's stack and return the innermost.
+    fn intern_span_path(
+        &mut self,
+        event: &json::Event,
+        time: Option<SystemTime>,
+    ) -> Option<SpanId> {
+        // `spans` is the full stack, root first; `span` is only the innermost.
+        // Which of them is present depends on the formatter's `with_span_list`
+        // and `with_current_span` flags.
+        let path: &[json::Span] = match (&event.spans, &event.span) {
+            (Some(spans), _) if !spans.is_empty() => spans,
+            (_, Some(span)) => std::slice::from_ref(span),
+            _ => return None,
+        };
+
+        let mut parent = None;
+        for span in path {
+            let id = self.intern_span(parent, span);
+
+            // Every span on the path was already open when the event was
+            // recorded, so each one started no later than this.
+            if let Some(time) = time {
+                self.lower_first_time(id, time);
+            }
+
+            parent = Some(id);
+        }
+
+        parent
+    }
+
+    fn intern_span(&mut self, parent: Option<SpanId>, span: &json::Span) -> SpanId {
+        let key = (
+            parent,
+            span.name.clone(),
+            field_digest(&span.fields, span.field_error.as_deref()),
+        );
+
+        if let Some(&id) = self.span_ids.get(&key) {
+            return id;
+        }
+
+        let id = SpanId::from_index(self.spans.len());
+        self.spans.push(Span {
+            name: span.name.clone(),
+            fields: match &span.field_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(fields(&span.fields)),
+            },
+            first_time: None,
+            parent,
+            children: Vec::new(),
+            events: Vec::new(),
+        });
+
+        // `first_time` is still `None` here, so this only puts the span among
+        // the other spans whose time is not yet known; `lower_first_time` moves
+        // it once the first event that mentions it supplies one.
+        match parent {
+            Some(parent) => {
+                let at = self.span_position(&self.spans[parent.index()].children, None);
+                self.spans[parent.index()].children.insert(at, id);
+            }
+            None => {
+                let at = self.span_position(&self.root_spans, None);
+                self.root_spans.insert(at, id);
+            }
+        }
+        self.span_ids.insert(key, id);
+
+        id
+    }
+
+    fn intern_file(&mut self, name: &str) -> FileId {
+        if let Some(&id) = self.file_ids.get(name) {
+            return id;
+        }
+
+        let (components, _) = split_path(name);
+        let mut directory = self.root_directory;
+        for component in components {
+            directory = self.intern_directory(directory, component);
+        }
+
+        let id = FileId::from_index(self.files.len());
+        self.files.push(File {
+            name: name.to_owned(),
+            directory,
+            events: Vec::new(),
+        });
+
+        // Two files in one directory differ in their last component, so
+        // ordering by the whole path orders them by name.
+        let at = self.directories[directory.index()]
+            .files
+            .binary_search_by(|id| self.files[id.index()].name.as_str().cmp(name))
+            .expect_err("the file was not interned, so it is not in its directory");
+        self.directories[directory.index()].files.insert(at, id);
+
+        self.file_ids.insert(name.to_owned(), id);
+
+        id
+    }
+
+    fn intern_directory(&mut self, parent: DirectoryId, name: &str) -> DirectoryId {
+        let siblings = &self.directories[parent.index()].subdirectories;
+        let at = match siblings
+            .binary_search_by(|id| self.directories[id.index()].name.as_str().cmp(name))
+        {
+            Ok(at) => return siblings[at],
+            Err(at) => at,
+        };
+
+        let id = DirectoryId::from_index(self.directories.len());
+        self.directories.push(Directory {
+            name: name.to_owned(),
+            parent: Some(parent),
+            subdirectories: Vec::new(),
+            files: Vec::new(),
+        });
+        self.directories[parent.index()]
+            .subdirectories
+            .insert(at, id);
+
+        id
+    }
+
+    fn intern_thread(
+        &mut self,
+        event: &json::Event,
+        id: EventId,
+        time: Option<SystemTime>,
+    ) -> Option<Thread> {
+        // Prefer the id, which is unique; fall back to the name, which at least
+        // groups events when the formatter emits names but not ids. The prefix
+        // keeps a name from colliding with a `ThreadId(..)` string.
+        let key = match (&event.thread_id, &event.thread_name) {
+            (Some(thread_id), _) => thread_id.clone(),
+            (None, Some(name)) => format!("name\u{1}{name}"),
+            (None, None) => return None,
+        };
+
+        let index = match self.thread_ids.get(&key) {
+            Some(&index) => index,
+            None => {
+                let thread = Thread {
+                    id: event.thread_id.as_deref().and_then(parse_thread_id),
+                    name: event.thread_name.clone(),
+                };
+
+                let index = self
+                    .by_thread
+                    .partition_point(|(other, _)| other.order() <= thread.order());
+                self.by_thread.insert(index, (thread, Vec::new()));
+
+                // `thread_ids` holds positions in `by_thread`, and inserting
+                // into the middle has shifted everything after it along.
+                for other in self.thread_ids.values_mut() {
+                    if *other >= index {
+                        *other += 1;
+                    }
+                }
+                self.thread_ids.insert(key, index);
+                index
+            }
+        };
+
+        let at = self.event_position(&self.by_thread[index].1, time);
+        self.by_thread[index].1.insert(at, id);
+
+        Some(self.by_thread[index].0.clone())
+    }
+
+    /// Move a span's `first_time` earlier, keeping it in order among its
+    /// siblings.
+    ///
+    /// A span is interned the first time an event names it, but its
+    /// `first_time` only settles as more events arrive, so the sibling list it
+    /// sits in has to be corrected rather than just appended to.
+    fn lower_first_time(&mut self, id: SpanId, time: SystemTime) {
+        if self.spans[id.index()]
+            .first_time
+            .is_some_and(|first| first <= time)
+        {
+            return;
+        }
+        self.spans[id.index()].first_time = Some(time);
+
+        match self.spans[id.index()].parent {
+            Some(parent) => {
+                let mut siblings = std::mem::take(&mut self.spans[parent.index()].children);
+                self.reposition_span(&mut siblings, id);
+                self.spans[parent.index()].children = siblings;
+            }
+            None => {
+                let mut roots = std::mem::take(&mut self.root_spans);
+                self.reposition_span(&mut roots, id);
+                self.root_spans = roots;
+            }
+        }
+    }
+
+    fn reposition_span(&self, siblings: &mut Vec<SpanId>, id: SpanId) {
+        let Some(from) = siblings.iter().position(|&sibling| sibling == id) else {
+            return;
+        };
+        siblings.remove(from);
+
+        let at = self.span_position(siblings, self.spans[id.index()].first_time);
+        siblings.insert(at, id);
+    }
+
+    /// Where `time` belongs in a list of events ordered by time. Ties keep the
+    /// order they arrived in, which for events sharing a timestamp is the order
+    /// they were logged in.
+    fn event_position(&self, events: &[EventId], time: Option<SystemTime>) -> usize {
+        events.partition_point(|id| self.events[id.index()].time <= time)
+    }
+
+    /// Where `first_time` belongs in a list of spans ordered by first event.
+    fn span_position(&self, spans: &[SpanId], first_time: Option<SystemTime>) -> usize {
+        spans.partition_point(|id| self.spans[id.index()].first_time <= first_time)
+    }
+}
+
+impl Extend<json::Event> for Model {
+    fn extend<I: IntoIterator<Item = json::Event>>(&mut self, events: I) {
+        for event in events {
+            self.push(&event);
+        }
+    }
+}
+
+impl<'a> Extend<&'a json::Event> for Model {
+    fn extend<I: IntoIterator<Item = &'a json::Event>>(&mut self, events: I) {
+        for event in events {
+            self.push(event);
+        }
+    }
+}
+
+impl FromIterator<json::Event> for Model {
+    fn from_iter<I: IntoIterator<Item = json::Event>>(events: I) -> Model {
+        let mut model = Model::new();
+        model.extend(events);
+        model
+    }
+}
+
+impl<'a> FromIterator<&'a json::Event> for Model {
+    fn from_iter<I: IntoIterator<Item = &'a json::Event>>(events: I) -> Model {
+        let mut model = Model::new();
+        model.extend(events);
+        model
+    }
+}
+
+/// An event's fields, whether the formatter nested them under `fields` or
+/// flattened them into the root object.
+fn event_fields(event: &json::Event) -> Vec<(String, Value)> {
+    let mut out = fields(event.fields());
+
+    // `Event::fields` returns whichever of the two is in use. When the nested
+    // map is, anything left in `extra` is an unrecognised top-level key rather
+    // than a field, but keeping it is better than dropping data on the floor.
+    if event.fields.is_some() {
+        for (name, value) in &event.extra {
+            if !out.iter().any(|(seen, _)| seen == name) {
+                out.push((name.clone(), self::value(value)));
+            }
+        }
+    }
+
+    out
+}
+
+fn fields(map: &Map<String, JsonValue>) -> Vec<(String, Value)> {
+    map.iter()
+        .map(|(name, value)| (name.clone(), self::value(value)))
+        .collect()
+}
+
+fn value(value: &JsonValue) -> Value {
+    match value {
+        JsonValue::Null => Value::Null,
+        // `Value` has no boolean variant.
+        JsonValue::Bool(b) => Value::String(b.to_string()),
+        JsonValue::Number(n) => match n.as_i64() {
+            Some(i) => Value::Int(i),
+            // A `u64` above `i64::MAX` would lose precision as an `f64`, so
+            // keep its digits instead.
+            None if n.is_f64() => Value::Float(n.as_f64().expect("checked is_f64")),
+            None => Value::String(n.to_string()),
+        },
+        JsonValue::String(s) => Value::String(s.clone()),
+        JsonValue::Array(a) => Value::Array(a.iter().map(self::value).collect()),
+        JsonValue::Object(o) => Value::Object(
+            o.iter()
+                .map(|(name, value)| (name.clone(), self::value(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// A string that is equal for two field maps exactly when they hold the same
+/// fields. `serde_json::Map` is a `BTreeMap` here, so iteration is by sorted
+/// key and the result does not depend on the order the keys were written in.
+fn field_digest(map: &Map<String, JsonValue>, field_error: Option<&str>) -> String {
+    let mut digest = String::new();
+
+    if let Some(error) = field_error {
+        digest.push('\u{1}');
+        digest.push_str(error);
+    }
+
+    for (name, value) in map {
+        digest.push('\u{2}');
+        digest.push_str(name);
+        digest.push('\u{3}');
+        // `Display` for a `serde_json::Value` is compact JSON.
+        digest.push_str(&value.to_string());
+    }
+
+    digest
+}
+
+/// Split a source path into its directory components and its last component.
+///
+/// Only `/` separates components: `filename` comes from `file!()`, which uses
+/// the separator the source was compiled with, and a backslash is a legal
+/// character in a path on the platforms this parses paths for.
+///
+/// An absolute path keeps its root as a component named `/`, so that `/a/b.rs`
+/// and `a/b.rs` do not share a directory. Empty components elsewhere -- from a
+/// doubled separator -- are dropped.
+fn split_path(path: &str) -> (Vec<&str>, &str) {
+    let Some((directories, name)) = path.rsplit_once('/') else {
+        return (Vec::new(), path);
+    };
+
+    let mut components = Vec::new();
+    for (i, component) in directories.split('/').enumerate() {
+        match component {
+            "" if i == 0 => components.push("/"),
+            "" => {}
+            component => components.push(component),
+        }
+    }
+
+    (components, name)
+}
+
+/// The timestamp format is chosen by the subscriber's timer, and only the
+/// default one is a parseable instant -- `Uptime` gives `"4.2s"`, which names
+/// no point in time on its own. Anything that is not RFC 3339 is dropped.
+fn parse_timestamp(timestamp: &str) -> Option<SystemTime> {
+    timestamp
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .map(SystemTime::from)
+}
+
+/// `threadId` is the `Debug` rendering of a `std::thread::ThreadId`, so it
+/// looks like `"ThreadId(1)"`.
+fn parse_thread_id(thread_id: &str) -> Option<u64> {
+    let digits = thread_id
+        .strip_prefix("ThreadId(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(thread_id);
+
+    digits.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    fn event(json: &str) -> json::Event {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn model(lines: &[&str]) -> Model {
+        lines.iter().map(|line| event(line)).collect()
+    }
+
+    const NESTED: &str = r#"{"timestamp":"2026-08-24T07:04:38.361148Z","level":"WARN","fields":{"message":"in two spans","count":3,"ok":true,"ratio":1.5},"target":"demo","filename":"src/main.rs","line_number":20,"span":{"user":"nrc","name":"inner"},"spans":[{"kind":"http","req_id":7,"name":"outer"},{"user":"nrc","name":"inner"}],"threadName":"main","threadId":"ThreadId(1)"}"#;
+
+    const FLATTENED: &str = r#"{"timestamp":"2026-08-24T07:04:38.361297Z","level":"WARN","message":"in two spans","count":3,"ok":true,"ratio":1.5,"target":"demo","filename":"src/main.rs","line_number":20,"span":{"user":"nrc","name":"inner"},"spans":[{"kind":"http","req_id":7,"name":"outer"},{"user":"nrc","name":"inner"}],"threadName":"main","threadId":"ThreadId(1)"}"#;
+
+    const MINIMAL: &str = r#"{"level":"INFO","fields":{"message":"minimal"}}"#;
+
+    #[test]
+    fn whole_event() {
+        let model = model(&[NESTED]);
+        assert_eq!(model.events.len(), 1);
+
+        let event = &model.events[0];
+        assert_eq!(event.level, Some(Level::Warn));
+        assert_eq!(event.target.as_deref(), Some("demo"));
+        assert_eq!(event.line_number, Some(20));
+        assert_eq!(
+            event.time,
+            Some(UNIX_EPOCH + Duration::new(1787555078, 361_148_000))
+        );
+
+        assert_eq!(
+            event.fields.as_deref().unwrap(),
+            [
+                ("count".to_owned(), Value::Int(3)),
+                (
+                    "message".to_owned(),
+                    Value::String("in two spans".to_owned())
+                ),
+                ("ok".to_owned(), Value::String("true".to_owned())),
+                ("ratio".to_owned(), Value::Float(1.5)),
+            ]
+        );
+
+        let file = event.file.unwrap();
+        assert_eq!(model.files[file.index()].name, "src/main.rs");
+        assert_eq!(model.files[file.index()].events, [EventId::from_index(0)]);
+
+        assert_eq!(
+            event.thread,
+            Some(Thread {
+                id: Some(1),
+                name: Some("main".to_owned())
+            })
+        );
+        assert_eq!(model.by_thread.len(), 1);
+        assert_eq!(model.by_thread[0].1, [EventId::from_index(0)]);
+    }
+
+    #[test]
+    fn span_path_becomes_a_tree() {
+        let model = model(&[NESTED]);
+        assert_eq!(model.spans.len(), 2);
+
+        let outer = &model.spans[0];
+        assert_eq!(outer.name, "outer");
+        assert_eq!(outer.parent, None);
+        assert_eq!(outer.children, [SpanId::from_index(1)]);
+        // Events hang off the span they were recorded in, not its ancestors.
+        assert!(outer.events.is_empty());
+        assert_eq!(
+            outer.fields.as_deref().unwrap(),
+            [
+                ("kind".to_owned(), Value::String("http".to_owned())),
+                ("req_id".to_owned(), Value::Int(7)),
+            ]
+        );
+
+        let inner = &model.spans[1];
+        assert_eq!(inner.name, "inner");
+        assert_eq!(inner.parent, Some(SpanId::from_index(0)));
+        assert_eq!(inner.events, [EventId::from_index(0)]);
+
+        assert_eq!(model.events[0].span, Some(SpanId::from_index(1)));
+        assert_eq!(model.root_spans, [SpanId::from_index(0)]);
+    }
+
+    #[test]
+    fn root_spans() {
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"a"},{"name":"a1"}]}"#,
+            // Same root, so it must not be listed twice.
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"a"},{"name":"a2"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"b"}]}"#,
+            // A span named like a root, but nested -- not a root.
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"b"},{"name":"a"}]}"#,
+        ]);
+
+        let names: Vec<_> = model
+            .root_spans
+            .iter()
+            .map(|id| model.spans[id.index()].name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(
+            model
+                .root_spans
+                .iter()
+                .all(|id| model.spans[id.index()].parent.is_none())
+        );
+    }
+
+    #[test]
+    fn identical_paths_are_one_span() {
+        let model = model(&[NESTED, FLATTENED]);
+
+        assert_eq!(model.events.len(), 2);
+        assert_eq!(model.spans.len(), 2);
+        assert_eq!(model.events[0].span, model.events[1].span);
+        assert_eq!(
+            model.spans[1].events,
+            [EventId::from_index(0), EventId::from_index(1)]
+        );
+        // The source file and thread are interned too.
+        assert_eq!(model.files.len(), 1);
+        assert_eq!(model.by_thread.len(), 1);
+    }
+
+    #[test]
+    fn differing_fields_are_different_spans() {
+        let a = r#"{"level":"INFO","fields":{},"spans":[{"req_id":1,"name":"outer"},{"name":"inner"}]}"#;
+        let b = r#"{"level":"INFO","fields":{},"spans":[{"req_id":2,"name":"outer"},{"name":"inner"}]}"#;
+        let model = model(&[a, b]);
+
+        // The two `inner` spans differ only in their parent, and must still be
+        // told apart -- that is what makes the key recursive.
+        assert_eq!(model.spans.len(), 4);
+        assert_ne!(model.events[0].span, model.events[1].span);
+        assert_eq!(model.spans[1].name, "inner");
+        assert_eq!(model.spans[3].name, "inner");
+        assert_eq!(model.spans[1].parent, Some(SpanId::from_index(0)));
+        assert_eq!(model.spans[3].parent, Some(SpanId::from_index(2)));
+    }
+
+    #[test]
+    fn field_order_does_not_split_a_span() {
+        let a = r#"{"level":"INFO","fields":{},"spans":[{"a":1,"b":2,"name":"s"}]}"#;
+        let b = r#"{"level":"INFO","fields":{},"spans":[{"b":2,"a":1,"name":"s"}]}"#;
+        let model = model(&[a, b]);
+
+        assert_eq!(model.spans.len(), 1);
+    }
+
+    #[test]
+    fn span_list_and_current_span_agree() {
+        // `with_span_list(false)` leaves only the innermost span, which has to
+        // interoperate with the same span seen as a one-element list.
+        let list = r#"{"level":"INFO","fields":{},"spans":[{"user":"nrc","name":"only"}]}"#;
+        let current = r#"{"level":"INFO","fields":{},"span":{"user":"nrc","name":"only"}}"#;
+        let model = model(&[list, current]);
+
+        assert_eq!(model.spans.len(), 1);
+        assert_eq!(model.events[0].span, model.events[1].span);
+    }
+
+    #[test]
+    fn first_time_is_the_earliest_on_the_path() {
+        let at = |t: &str| {
+            format!(
+                r#"{{"timestamp":"{t}","level":"INFO","fields":{{}},"spans":[{{"name":"outer"}},{{"name":"inner"}}]}}"#
+            )
+        };
+        // Out of order, so the later event must not overwrite the earlier one.
+        let model = model(&[
+            &at("2026-08-24T07:04:39Z"),
+            &at("2026-08-24T07:04:38Z"),
+            &at("2026-08-24T07:04:40Z"),
+        ]);
+
+        let expected = Some(UNIX_EPOCH + Duration::from_secs(1787555078));
+        assert_eq!(model.spans[0].first_time, expected);
+        assert_eq!(model.spans[1].first_time, expected);
+    }
+
+    #[test]
+    fn flattened_fields_are_found() {
+        let model = model(&[FLATTENED]);
+        let fields = model.events[0].fields.as_deref().unwrap();
+
+        assert!(fields.contains(&(
+            "message".to_owned(),
+            Value::String("in two spans".to_owned())
+        )));
+        assert!(fields.contains(&("count".to_owned(), Value::Int(3))));
+        // Declared keys are not fields.
+        assert!(!fields.iter().any(|(name, _)| name == "target"));
+        assert!(!fields.iter().any(|(name, _)| name == "spans"));
+    }
+
+    #[test]
+    fn unrecognised_top_level_keys_are_kept_as_fields() {
+        let model = model(&[r#"{"level":"INFO","fields":{"message":"hi"},"nonstandard":1}"#]);
+
+        assert_eq!(
+            model.events[0].fields.as_deref().unwrap(),
+            [
+                ("message".to_owned(), Value::String("hi".to_owned())),
+                ("nonstandard".to_owned(), Value::Int(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn minimal_event() {
+        let model = model(&[MINIMAL]);
+        let event = &model.events[0];
+
+        assert_eq!(event.span, None);
+        assert_eq!(event.file, None);
+        assert_eq!(event.thread, None);
+        assert_eq!(event.time, None);
+        assert!(model.spans.is_empty());
+        assert!(model.root_spans.is_empty());
+        assert!(model.files.is_empty());
+        assert!(model.by_thread.is_empty());
+    }
+
+    #[test]
+    fn span_field_error_becomes_err() {
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"spans":[{"field_error":"boom","name":"bad"}]}"#,
+        ]);
+
+        assert_eq!(model.spans[0].name, "bad");
+        assert_eq!(model.spans[0].fields, Err("boom".to_owned()));
+    }
+
+    #[test]
+    fn values() {
+        let model = model(&[
+            r#"{"level":"INFO","fields":{"n":null,"t":true,"f":false,"i":-7,"big":18446744073709551615,"x":0.5,"a":[1,"two"],"o":{"k":[]}}}"#,
+        ]);
+
+        let fields: HashMap<_, _> = model.events[0]
+            .fields
+            .clone()
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        assert_eq!(fields["n"], Value::Null);
+        // Booleans have no variant of their own, so they render as text.
+        assert_eq!(fields["t"], Value::String("true".to_owned()));
+        assert_eq!(fields["f"], Value::String("false".to_owned()));
+        assert_eq!(fields["i"], Value::Int(-7));
+        // Too big for an `i64`, and an `f64` would lose the low bits.
+        assert_eq!(
+            fields["big"],
+            Value::String("18446744073709551615".to_owned())
+        );
+        assert_eq!(fields["x"], Value::Float(0.5));
+        assert_eq!(
+            fields["a"],
+            Value::Array(vec![Value::Int(1), Value::String("two".to_owned())])
+        );
+        assert_eq!(
+            fields["o"],
+            Value::Object(vec![("k".to_owned(), Value::Array(Vec::new()))])
+        );
+    }
+
+    #[test]
+    fn threads() {
+        let one = r#"{"level":"INFO","fields":{},"threadName":"main","threadId":"ThreadId(1)"}"#;
+        let two = r#"{"level":"INFO","fields":{},"threadName":"worker","threadId":"ThreadId(2)"}"#;
+        let model = model(&[one, two, one]);
+
+        assert_eq!(model.by_thread.len(), 2);
+        assert_eq!(model.by_thread[0].0.id, Some(1));
+        assert_eq!(
+            model.by_thread[0].1,
+            [EventId::from_index(0), EventId::from_index(2)]
+        );
+        assert_eq!(model.by_thread[1].0.name.as_deref(), Some("worker"));
+        assert_eq!(model.by_thread[1].1, [EventId::from_index(1)]);
+    }
+
+    #[test]
+    fn thread_without_an_id_groups_by_name() {
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"threadName":"worker"}"#,
+            r#"{"level":"INFO","fields":{},"threadName":"worker"}"#,
+        ]);
+
+        assert_eq!(model.by_thread.len(), 1);
+        assert_eq!(model.by_thread[0].0.id, None);
+        assert_eq!(model.by_thread[0].1.len(), 2);
+    }
+
+    #[test]
+    fn unparseable_thread_id() {
+        let model = model(&[r#"{"level":"INFO","fields":{},"threadId":"tokio-runtime-worker"}"#]);
+
+        assert_eq!(
+            model.events[0].thread,
+            Some(Thread {
+                id: None,
+                name: None
+            })
+        );
+    }
+
+    #[test]
+    fn timestamps() {
+        let parse = |t: &str| {
+            model(&[&format!(
+                r#"{{"timestamp":"{t}","level":"INFO","fields":{{}}}}"#
+            )])
+            .events[0]
+                .time
+        };
+
+        assert_eq!(
+            parse("1970-01-01T00:00:01.5Z"),
+            Some(UNIX_EPOCH + Duration::new(1, 500_000_000))
+        );
+        // A non-`Z` offset still names an instant.
+        assert_eq!(parse("1970-01-01T01:00:00+01:00"), Some(UNIX_EPOCH));
+        // `Uptime` and `SystemTime` timers do not.
+        assert_eq!(parse("4.2s"), None);
+        assert_eq!(parse("Aug 24 07:04:38.361"), None);
+    }
+
+    /// The time of each event in `ids`, in list order.
+    fn times(model: &Model, ids: &[EventId]) -> Vec<Option<SystemTime>> {
+        ids.iter().map(|id| model.events[id.index()].time).collect()
+    }
+
+    fn at(time: &str) -> Option<SystemTime> {
+        parse_timestamp(time)
+    }
+
+    #[test]
+    fn events_are_ordered_by_time() {
+        // Same span, same source file and same thread, logged out of order.
+        let logged = |time: &str| {
+            format!(
+                r#"{{"timestamp":"{time}","level":"INFO","fields":{{}},"filename":"a.rs","spans":[{{"name":"s"}}],"threadId":"ThreadId(1)"}}"#
+            )
+        };
+        let model = model(&[
+            &logged("2026-08-24T07:00:03Z"),
+            &logged("2026-08-24T07:00:01Z"),
+            &logged("2026-08-24T07:00:04Z"),
+            &logged("2026-08-24T07:00:02Z"),
+        ]);
+
+        let expected = [
+            at("2026-08-24T07:00:01Z"),
+            at("2026-08-24T07:00:02Z"),
+            at("2026-08-24T07:00:03Z"),
+            at("2026-08-24T07:00:04Z"),
+        ];
+        assert_eq!(times(&model, &model.spans[0].events), expected);
+        assert_eq!(times(&model, &model.files[0].events), expected);
+        assert_eq!(times(&model, &model.by_thread[0].1), expected);
+
+        // Ordering the id lists must not disturb the arena the ids point into.
+        assert_eq!(
+            model.events[0].time,
+            at("2026-08-24T07:00:03Z"),
+            "events are stored in arrival order"
+        );
+    }
+
+    #[test]
+    fn events_sharing_a_time_keep_arrival_order() {
+        let logged = |message: &str| {
+            format!(
+                r#"{{"timestamp":"2026-08-24T07:00:00Z","level":"INFO","fields":{{"message":"{message}"}},"spans":[{{"name":"s"}}]}}"#
+            )
+        };
+        let model = model(&[&logged("first"), &logged("second"), &logged("third")]);
+
+        assert_eq!(
+            model.spans[0].events,
+            [
+                EventId::from_index(0),
+                EventId::from_index(1),
+                EventId::from_index(2)
+            ]
+        );
+    }
+
+    #[test]
+    fn events_without_a_time_sort_first() {
+        let model = model(&[
+            r#"{"timestamp":"2026-08-24T07:00:00Z","level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
+        ]);
+
+        assert_eq!(
+            times(&model, &model.spans[0].events),
+            [None, at("2026-08-24T07:00:00Z")]
+        );
+    }
+
+    #[test]
+    fn root_spans_are_ordered_by_first_time() {
+        let logged = |time: &str, span: &str| {
+            format!(
+                r#"{{"timestamp":"{time}","level":"INFO","fields":{{}},"spans":[{{"name":"{span}"}}]}}"#
+            )
+        };
+        // `late` is interned first but starts later, so it has to move once
+        // `early` shows up.
+        let model = model(&[
+            &logged("2026-08-24T07:00:09Z", "late"),
+            &logged("2026-08-24T07:00:05Z", "early"),
+            &logged("2026-08-24T07:00:07Z", "middle"),
+        ]);
+
+        let names: Vec<_> = model
+            .root_spans
+            .iter()
+            .map(|id| model.spans[id.index()].name.as_str())
+            .collect();
+        assert_eq!(names, ["early", "middle", "late"]);
+    }
+
+    #[test]
+    fn children_reorder_when_a_span_turns_out_to_be_earlier() {
+        let logged = |time: &str, child: &str| {
+            format!(
+                r#"{{"timestamp":"{time}","level":"INFO","fields":{{}},"spans":[{{"name":"root"}},{{"name":"{child}"}}]}}"#
+            )
+        };
+        let model = model(&[
+            &logged("2026-08-24T07:00:09Z", "b"),
+            &logged("2026-08-24T07:00:05Z", "a"),
+            // An out-of-order event drags `b` ahead of `a` after the fact.
+            &logged("2026-08-24T07:00:01Z", "b"),
+        ]);
+
+        let root = &model.spans[0];
+        let names: Vec<_> = root
+            .children
+            .iter()
+            .map(|id| model.spans[id.index()].name.as_str())
+            .collect();
+        assert_eq!(names, ["b", "a"]);
+        assert_eq!(root.first_time, at("2026-08-24T07:00:01Z"));
+        assert_eq!(model.root_spans, [SpanId::from_index(0)]);
+    }
+
+    #[test]
+    fn threads_are_ordered_by_id() {
+        let logged =
+            |id: u64| format!(r#"{{"level":"INFO","fields":{{}},"threadId":"ThreadId({id})"}}"#);
+        let model = model(&[&logged(3), &logged(1), &logged(10), &logged(2)]);
+
+        let ids: Vec<_> = model.by_thread.iter().map(|(t, _)| t.id).collect();
+        assert_eq!(ids, [Some(1), Some(2), Some(3), Some(10)]);
+    }
+
+    #[test]
+    fn threads_without_an_id_are_ordered_by_name() {
+        let named =
+            |name: &str| format!(r#"{{"level":"INFO","fields":{{}},"threadName":"{name}"}}"#);
+        let model = model(&[
+            &named("worker"),
+            &named("main"),
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(7)","threadName":"zzz"}"#,
+        ]);
+
+        let order: Vec<_> = model
+            .by_thread
+            .iter()
+            .map(|(t, _)| (t.id, t.name.as_deref()))
+            .collect();
+        // Unknown ids come before known ones rather than interleaving by name.
+        assert_eq!(
+            order,
+            [
+                (None, Some("main")),
+                (None, Some("worker")),
+                (Some(7), Some("zzz")),
+            ]
+        );
+    }
+
+    #[test]
+    fn thread_events_survive_reordering_of_by_thread() {
+        // Interning thread 1 second shifts thread 3's row along, so the
+        // `thread_ids` lookup has to be fixed up or the next event on thread 3
+        // lands in the wrong row.
+        let logged = |id: u64, message: &str| {
+            format!(
+                r#"{{"level":"INFO","fields":{{"message":"{message}"}},"threadId":"ThreadId({id})"}}"#
+            )
+        };
+        let model = model(&[
+            &logged(3, "a"),
+            &logged(1, "b"),
+            &logged(3, "c"),
+            &logged(2, "d"),
+            &logged(3, "e"),
+        ]);
+
+        let rows: Vec<_> = model
+            .by_thread
+            .iter()
+            .map(|(thread, events)| (thread.id, events.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some(1), vec![EventId::from_index(1)]),
+                (Some(2), vec![EventId::from_index(3)]),
+                (
+                    Some(3),
+                    vec![
+                        EventId::from_index(0),
+                        EventId::from_index(2),
+                        EventId::from_index(4)
+                    ]
+                ),
+            ]
+        );
+    }
+
+    /// Render the directory tree as indented lines, directories then files.
+    fn tree(model: &Model) -> Vec<String> {
+        fn walk(model: &Model, id: DirectoryId, depth: usize, out: &mut Vec<String>) {
+            let directory = &model.directories[id.index()];
+
+            for &file in &directory.files {
+                out.push(format!(
+                    "{:indent$}{}",
+                    "",
+                    model.files[file.index()].name,
+                    indent = depth * 2
+                ));
+            }
+            for &child in &directory.subdirectories {
+                out.push(format!(
+                    "{:indent$}{}/",
+                    "",
+                    // The root component is already named `/`.
+                    model.directories[child.index()].name.trim_end_matches('/'),
+                    indent = depth * 2
+                ));
+                walk(model, child, depth + 1, out);
+            }
+        }
+
+        let mut out = Vec::new();
+        walk(model, model.root_directory, 0, &mut out);
+        out
+    }
+
+    fn in_file(name: &str) -> String {
+        format!(r#"{{"level":"INFO","fields":{{}},"filename":"{name}"}}"#)
+    }
+
+    #[test]
+    fn empty_model_has_only_the_root_directory() {
+        let model = Model::new();
+
+        assert_eq!(model.directories.len(), 1);
+        assert_eq!(model.root_directory, DirectoryId::from_index(0));
+        assert_eq!(model.directories[0].parent, None);
+        assert!(tree(&model).is_empty());
+    }
+
+    #[test]
+    fn files_build_a_tree() {
+        let model = model(&[
+            &in_file("src/input/file.rs"),
+            &in_file("src/main.rs"),
+            &in_file("src/input/command.rs"),
+            &in_file("build.rs"),
+        ]);
+
+        assert_eq!(
+            tree(&model),
+            [
+                // A file with no directory hangs off the root.
+                "build.rs",
+                "src/",
+                "  src/main.rs",
+                "  input/",
+                "    src/input/command.rs",
+                "    src/input/file.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_directories_are_interned() {
+        let model = model(&[&in_file("a/b/one.rs"), &in_file("a/b/two.rs")]);
+
+        // root, `a`, `a/b` -- and nothing duplicated.
+        assert_eq!(model.directories.len(), 3);
+        assert_eq!(model.files.len(), 2);
+        assert_eq!(
+            model.files[0].directory, model.files[1].directory,
+            "both files are in a/b"
+        );
+
+        let b = model.files[0].directory;
+        assert_eq!(model.directories[b.index()].name, "b");
+        assert_eq!(
+            model.directories[b.index()].parent,
+            Some(DirectoryId::from_index(1))
+        );
+        assert_eq!(model.directories[1].name, "a");
+        assert_eq!(
+            model.directories[1].parent,
+            Some(model.root_directory),
+            "the first component hangs off the root"
+        );
+    }
+
+    #[test]
+    fn repeated_events_do_not_grow_the_tree() {
+        let model = model(&[&in_file("src/main.rs"), &in_file("src/main.rs")]);
+
+        assert_eq!(model.files.len(), 1);
+        assert_eq!(model.directories.len(), 2);
+        assert_eq!(model.directories[1].files.len(), 1);
+        assert_eq!(model.files[0].events.len(), 2);
+    }
+
+    #[test]
+    fn absolute_paths_keep_their_root() {
+        let model = model(&[&in_file("/a/one.rs"), &in_file("a/two.rs")]);
+
+        // The two `a`s are different directories.
+        assert_eq!(
+            tree(&model),
+            ["/", "  a/", "    /a/one.rs", "a/", "  a/two.rs"]
+        );
+        assert_ne!(model.files[0].directory, model.files[1].directory);
+    }
+
+    #[test]
+    fn directories_and_files_are_ordered_by_name() {
+        let model = model(&[
+            &in_file("z/z.rs"),
+            &in_file("m/b.rs"),
+            &in_file("a/q.rs"),
+            &in_file("m/a.rs"),
+        ]);
+
+        assert_eq!(
+            tree(&model),
+            [
+                "a/", "  a/q.rs", "m/", "  m/a.rs", "  m/b.rs", "z/", "  z/z.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn split_paths() {
+        assert_eq!(split_path("main.rs"), (Vec::new(), "main.rs"));
+        assert_eq!(split_path("src/main.rs"), (vec!["src"], "main.rs"));
+        assert_eq!(split_path("/src/main.rs"), (vec!["/", "src"], "main.rs"));
+        assert_eq!(split_path("/main.rs"), (vec!["/"], "main.rs"));
+        // A doubled separator adds no component.
+        assert_eq!(split_path("a//b/c.rs"), (vec!["a", "b"], "c.rs"));
+        // A trailing separator leaves an empty last component, as `file!()`
+        // never emits one.
+        assert_eq!(split_path("a/b/"), (vec!["a", "b"], ""));
+        assert_eq!(
+            split_path("a\\b.rs"),
+            (Vec::new(), "a\\b.rs"),
+            "a backslash is an ordinary character"
+        );
+    }
+
+    #[test]
+    fn push_returns_ids_in_arrival_order() {
+        let mut model = Model::new();
+        assert_eq!(model.push(&event(MINIMAL)), EventId::from_index(0));
+        assert_eq!(model.push(&event(NESTED)), EventId::from_index(1));
+        assert_eq!(model.events.len(), 2);
+    }
+
+    #[test]
+    fn a_new_model_is_empty() {
+        let model = Model::default();
+
+        assert!(model.events.is_empty());
+        assert!(model.spans.is_empty());
+        assert!(model.files.is_empty());
+        assert!(model.by_thread.is_empty());
+        assert!(model.root_spans.is_empty());
+        // Only the root, which is not a component of any path.
+        assert_eq!(model.directories.len(), 1);
+    }
+
+    #[test]
+    fn extending_adds_to_what_is_already_there() {
+        // Events arrive a batch at a time as the inputs are refreshed, so a
+        // second batch must extend the first rather than start afresh.
+        let mut model = Model::new();
+        model.extend([event(NESTED)]);
+        model.extend([event(FLATTENED)]);
+
+        assert_eq!(model.events.len(), 2);
+        // The second batch's spans were interned against the first batch's.
+        assert_eq!(model.spans.len(), 2);
+        assert_eq!(model.events[0].span, model.events[1].span);
+    }
+
+    #[test]
+    fn extending_by_reference_matches_extending_by_value() {
+        let owned: Model = vec![event(NESTED), event(MINIMAL)].into_iter().collect();
+        let borrowed: Model = [event(NESTED), event(MINIMAL)].iter().collect();
+
+        assert_eq!(owned.events, borrowed.events);
+        assert_eq!(owned.spans, borrowed.spans);
+        assert_eq!(owned.files, borrowed.files);
+
+        let mut by_ref = Model::new();
+        by_ref.extend(&[event(NESTED), event(MINIMAL)]);
+        assert_eq!(by_ref.events, owned.events);
+    }
+
+    #[test]
+    fn an_empty_span_list_falls_back_to_the_current_span() {
+        // `with_span_list(true)` emits `[]` for an event outside any span, so
+        // an empty list must not shadow the `span` key next to it.
+        let model = model(&[r#"{"level":"INFO","fields":{},"spans":[],"span":{"name":"only"}}"#]);
+
+        assert_eq!(model.spans.len(), 1);
+        assert_eq!(model.spans[0].name, "only");
+        assert_eq!(model.events[0].span, Some(SpanId::from_index(0)));
+    }
+
+    #[test]
+    fn an_empty_span_list_alone_leaves_the_event_unparented() {
+        let model = model(&[r#"{"level":"INFO","fields":{},"spans":[]}"#]);
+
+        assert_eq!(model.events[0].span, None);
+        assert!(model.spans.is_empty());
+        assert!(model.root_spans.is_empty());
+    }
+
+    #[test]
+    fn the_span_list_wins_over_the_current_span() {
+        // Both are emitted when both flags are on. The list is the whole
+        // stack, so it says strictly more than the innermost span alone.
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"outer"},{"name":"inner"}],"span":{"name":"inner"}}"#,
+        ]);
+
+        assert_eq!(model.spans.len(), 2);
+        let inner = model.events[0].span.unwrap();
+        assert_eq!(model.spans[inner.index()].name, "inner");
+        assert_eq!(
+            model.spans[inner.index()].parent,
+            Some(SpanId::from_index(0)),
+            "the event's span keeps the parent the list gave it"
+        );
+    }
+
+    #[test]
+    fn a_recursive_span_is_one_span_per_depth() {
+        let model = model(&[r#"{"level":"INFO","fields":{},"spans":[{"name":"f"},{"name":"f"}]}"#]);
+
+        // Same name and fields, but different depths, so not the same span.
+        assert_eq!(model.spans.len(), 2);
+        assert_eq!(model.spans[1].parent, Some(SpanId::from_index(0)));
+        assert_eq!(model.root_spans, [SpanId::from_index(0)]);
+    }
+
+    #[test]
+    fn a_field_error_tells_spans_apart() {
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"field_error":"boom","name":"s"}]}"#,
+            // The same failure again is the same span as the second.
+            r#"{"level":"INFO","fields":{},"spans":[{"field_error":"boom","name":"s"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"field_error":"other","name":"s"}]}"#,
+        ]);
+
+        assert_eq!(model.spans.len(), 3);
+        assert_eq!(model.spans[0].fields, Ok(Vec::new()));
+        assert_eq!(model.spans[1].fields, Err("boom".to_owned()));
+        assert_eq!(model.spans[2].fields, Err("other".to_owned()));
+        assert_eq!(model.spans[1].events.len(), 2);
+    }
+
+    #[test]
+    fn similar_field_maps_are_not_the_same_span() {
+        // The digest separates names from values, so these must not collide
+        // however the pieces are concatenated.
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"spans":[{"ab":1,"name":"s"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"a":"b1","name":"s"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"a":1,"b":2,"name":"s"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"a":"1b2","name":"s"}]}"#,
+        ]);
+
+        assert_eq!(model.spans.len(), 4);
+    }
+
+    #[test]
+    fn a_field_and_a_top_level_key_of_the_same_name_do_not_both_appear() {
+        // `fields` is in use, so the top-level `message` is an unrecognised
+        // key rather than the event's message; the real field keeps the name.
+        let model = model(&[r#"{"level":"INFO","fields":{"message":"real"},"message":"stray"}"#]);
+
+        assert_eq!(
+            model.events[0].fields.as_deref().unwrap(),
+            [("message".to_owned(), Value::String("real".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn thread_ids() {
+        assert_eq!(parse_thread_id("ThreadId(1)"), Some(1));
+        // A bare number, in case the formatter ever writes one.
+        assert_eq!(parse_thread_id("7"), Some(7));
+        assert_eq!(parse_thread_id("ThreadId( 7 )"), Some(7));
+        assert_eq!(parse_thread_id("ThreadId(-1)"), None);
+        assert_eq!(parse_thread_id("ThreadId()"), None);
+        assert_eq!(parse_thread_id("ThreadId(1"), None);
+        assert_eq!(parse_thread_id(""), None);
+        assert_eq!(parse_thread_id("tokio-runtime-worker"), None);
+    }
+
+    #[test]
+    fn a_thread_is_identified_by_its_id_not_its_name() {
+        // The name is whatever the first event on the thread carried, since
+        // the id is what makes two events the same thread. A later rename does
+        // not split the thread in two.
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"first"}"#,
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"second"}"#,
+        ]);
+
+        assert_eq!(model.by_thread.len(), 1);
+        assert_eq!(model.by_thread[0].0.name.as_deref(), Some("first"));
+        assert_eq!(model.by_thread[0].1.len(), 2);
+    }
+
+    #[test]
+    fn a_named_thread_and_an_identified_one_are_not_merged() {
+        // Without an id there is nothing to match the named thread to, so the
+        // two are kept apart rather than guessed at.
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"threadName":"main"}"#,
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"main"}"#,
+        ]);
+
+        assert_eq!(model.by_thread.len(), 2);
+        assert_eq!(model.by_thread[0].0.id, None);
+        assert_eq!(model.by_thread[1].0.id, Some(1));
+    }
+
+    #[test]
+    fn a_thread_name_cannot_be_mistaken_for_an_id() {
+        // The name key is prefixed, so a thread named `ThreadId(1)` is not the
+        // thread whose id is 1.
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)"}"#,
+            r#"{"level":"INFO","fields":{},"threadName":"ThreadId(1)"}"#,
+        ]);
+
+        assert_eq!(model.by_thread.len(), 2);
+    }
+
+    #[test]
+    fn events_with_no_thread_are_not_grouped_together() {
+        let model = model(&[MINIMAL, MINIMAL]);
+
+        assert!(model.by_thread.is_empty());
+        assert!(model.events.iter().all(|e| e.thread.is_none()));
+    }
+
+    #[test]
+    fn a_file_is_interned_by_its_whole_path() {
+        // The same basename in two directories is two files.
+        let model = model(&[&in_file("a/mod.rs"), &in_file("b/mod.rs")]);
+
+        assert_eq!(model.files.len(), 2);
+        assert_ne!(model.files[0].directory, model.files[1].directory);
+        assert_eq!(model.files[0].name, "a/mod.rs");
+    }
+
+    #[test]
+    fn a_path_that_is_only_a_directory() {
+        // `file!()` never emits one, but a trailing separator must not panic
+        // or lose the directories leading up to it.
+        let model = model(&[&in_file("a/b/")]);
+
+        assert_eq!(model.files.len(), 1);
+        assert_eq!(model.files[0].name, "a/b/");
+        assert_eq!(tree(&model), ["a/", "  b/", "    a/b/"]);
+    }
+
+    #[test]
+    fn split_degenerate_paths() {
+        assert_eq!(split_path(""), (Vec::new(), ""));
+        assert_eq!(split_path("/"), (vec!["/"], ""));
+        assert_eq!(split_path("//"), (vec!["/"], ""));
+        assert_eq!(split_path("a/"), (vec!["a"], ""));
+    }
+
+    #[test]
+    fn the_root_directory_is_not_a_path_component() {
+        let model = model(&[&in_file("main.rs")]);
+
+        // A file with no directory of its own hangs off the root, and the root
+        // stays nameless and parentless.
+        assert_eq!(model.files[0].directory, model.root_directory);
+        assert_eq!(model.directories.len(), 1);
+        assert!(model.directories[0].name.is_empty());
+        assert_eq!(model.directories[0].parent, None);
+    }
+
+    #[test]
+    fn file_events_are_ordered_across_refreshes() {
+        // Events for one file can arrive from several batches, out of order.
+        let logged = |time: &str| {
+            format!(r#"{{"timestamp":"{time}","level":"INFO","fields":{{}},"filename":"a.rs"}}"#)
+        };
+        let mut model = Model::new();
+        model.extend([event(&logged("2026-08-24T07:00:03Z"))]);
+        model.extend([event(&logged("2026-08-24T07:00:01Z"))]);
+
+        assert_eq!(
+            times(&model, &model.files[0].events),
+            [at("2026-08-24T07:00:01Z"), at("2026-08-24T07:00:03Z")]
+        );
+    }
+
+    #[test]
+    fn a_span_keeps_its_first_time_when_a_later_event_arrives() {
+        let logged = |time: &str| {
+            format!(
+                r#"{{"timestamp":"{time}","level":"INFO","fields":{{}},"spans":[{{"name":"s"}}]}}"#
+            )
+        };
+        let model = model(&[
+            &logged("2026-08-24T07:00:01Z"),
+            &logged("2026-08-24T07:00:09Z"),
+        ]);
+
+        assert_eq!(model.spans[0].first_time, at("2026-08-24T07:00:01Z"));
+        assert_eq!(model.root_spans, [SpanId::from_index(0)]);
+    }
+
+    #[test]
+    fn a_span_seen_only_without_a_time_keeps_none() {
+        let model = model(&[
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
+            r#"{"timestamp":"4.2s","level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
+        ]);
+
+        // An unparseable timestamp is no timestamp, so nothing to order by.
+        assert_eq!(model.spans[0].first_time, None);
+        assert_eq!(model.spans[0].events.len(), 2);
+    }
+
+    #[test]
+    fn an_event_field_map_may_be_empty() {
+        let model = model(&[r#"{"level":"INFO","fields":{}}"#]);
+        assert_eq!(model.events[0].fields, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn ids_index_their_arenas() {
+        // Ids are one-based inside, so that `Option<Id>` costs no more than an
+        // id; the round trip through `index` has to survive that.
+        for index in [0, 1, 7, usize::MAX - 1] {
+            assert_eq!(EventId::from_index(index).index(), index);
+            assert_eq!(SpanId::from_index(index).index(), index);
+            assert_eq!(FileId::from_index(index).index(), index);
+            assert_eq!(DirectoryId::from_index(index).index(), index);
+        }
+        assert_eq!(
+            std::mem::size_of::<Option<EventId>>(),
+            std::mem::size_of::<EventId>()
+        );
+    }
 }

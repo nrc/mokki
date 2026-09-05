@@ -248,4 +248,120 @@ mod tests {
         // Exiting does not discard what the command already produced.
         assert_eq!(input.next_event().unwrap().message(), Some("one"));
     }
+
+    /// Waits until `refresh` reports a problem, or gives up.
+    fn wait_for_error(input: &mut CommandInput) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Err(errors) = input.refresh() {
+                return errors;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for an error");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn unreadable_output_is_reported_and_reading_continues() {
+        // Output need not be UTF-8; a line that is not is a read error rather
+        // than a line that simply is not an event.
+        let mut input =
+            CommandInput::new(format!(r"printf 'a\377b\n'; printf '%s\n' '{ONE}'")).unwrap();
+
+        let errors = wait_for_error(&mut input);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("(stdout)"), "{}", errors[0]);
+        assert!(errors[0].contains("UTF-8"), "{}", errors[0]);
+
+        // The event after the bad line still arrives.
+        assert_eq!(wait_for_event(&mut input).message(), Some("one"));
+    }
+
+    #[test]
+    fn errors_accumulate_but_are_only_reported_once() {
+        let mut input = CommandInput::new(r"printf 'a\377b\n'").unwrap();
+
+        let errors = wait_for_error(&mut input);
+        assert_eq!(input.errors(), errors);
+
+        // A second refresh has nothing new to report, but the record of what
+        // went wrong is kept.
+        wait_for_exit(&mut input);
+        assert_eq!(input.errors().len(), 1);
+    }
+
+    #[test]
+    fn a_clean_run_reports_no_errors() {
+        let mut input = CommandInput::new(format!("printf '%s\\n' '{ONE}'")).unwrap();
+        wait_for_exit(&mut input);
+        assert!(input.errors().is_empty());
+        assert!(input.refresh().is_ok());
+    }
+
+    #[test]
+    fn has_exited_is_false_while_the_command_runs() {
+        let mut input = CommandInput::new("sleep 5").unwrap();
+        assert!(!input.has_exited());
+    }
+
+    #[test]
+    fn dropping_stops_a_command_that_would_run_on() {
+        // Without the kill in `Drop`, this would wait for `sleep` or leave it
+        // running with nobody to read it.
+        let start = Instant::now();
+        drop(CommandInput::new("sleep 30").unwrap());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "dropping waited for the command"
+        );
+    }
+
+    #[test]
+    fn output_from_both_pipes_is_merged() {
+        let mut input = CommandInput::new(format!(
+            "printf '%s\\n' '{ONE}' >&2; printf '%s\\n' '{TWO}'"
+        ))
+        .unwrap();
+        wait_for_exit(&mut input);
+
+        // Two threads race, so the order is not fixed -- only that both land.
+        let mut messages = vec![
+            input.next_event().unwrap().message().unwrap().to_owned(),
+            input.next_event().unwrap().message().unwrap().to_owned(),
+        ];
+        messages.sort();
+        assert_eq!(messages, ["one", "two"]);
+        assert!(input.next_event().is_none());
+    }
+
+    #[test]
+    fn a_command_that_produces_nothing_is_not_an_error() {
+        let mut input = CommandInput::new("true").unwrap();
+        wait_for_exit(&mut input);
+        assert!(input.has_exited());
+        assert!(input.next_event().is_none());
+        assert!(input.errors().is_empty());
+    }
+
+    #[test]
+    fn events_are_handed_out_in_the_order_they_were_written() {
+        let mut input = CommandInput::new(format!("printf '%s\\n%s\\n' '{ONE}' '{TWO}'")).unwrap();
+        wait_for_exit(&mut input);
+
+        // One pipe, so no race: the queue keeps the command's own order,
+        // whatever the timestamps say.
+        assert_eq!(input.next_event().unwrap().message(), Some("one"));
+        assert_eq!(input.next_event().unwrap().message(), Some("two"));
+    }
+
+    #[test]
+    fn the_command_gets_no_stdin() {
+        // stdin is null, so a command that reads it sees EOF instead of
+        // competing with the TUI for the terminal.
+        let mut input = CommandInput::new(format!(
+            "if [ -z \"$(cat)\" ]; then printf '%s\\n' '{ONE}'; fi"
+        ))
+        .unwrap();
+        assert_eq!(wait_for_event(&mut input).message(), Some("one"));
+    }
 }
