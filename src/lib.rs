@@ -8,9 +8,12 @@ mod session;
 mod tui;
 
 pub fn run_tui(opts: Options) -> Result<(), Vec<String>> {
+    // Nothing which can fail on startup may run once the TUI has the terminal,
+    // since an error message printed there would be wiped by the alternate
+    // screen (and, in raw mode, would not even start on a new line).
     opts.validate()?;
 
-    Ok(())
+    tui::run()
 }
 
 pub struct Options {
@@ -93,7 +96,9 @@ mod tests {
 
     #[test]
     fn run_tui_reports_invalid_options() {
+        // Only the failing case can be run here: on valid options `run_tui`
+        // takes over the terminal and waits for the user.
         assert!(run_tui(options(&[], None)).is_err());
-        assert!(run_tui(options(&["a.log"], None)).is_ok());
+        assert!(options(&["a.log"], None).validate().is_ok());
     }
 }
