@@ -153,6 +153,18 @@ impl Model {
         }
     }
 
+    /// How many events the model holds, for tests in other modules; the ones
+    /// here reach into the fields directly.
+    #[cfg(test)]
+    pub(crate) fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    // todo options/state
+    pub fn render(&self) -> String {
+        todo!()
+    }
+
     /// Add one deserialized event, interning its spans, source file and thread.
     pub fn push(&mut self, event: &json::Event) -> EventId {
         let id = EventId::from_index(self.events.len());

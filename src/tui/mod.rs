@@ -19,11 +19,14 @@
 //! else is driven from there.
 
 use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
+
+use crate::session::{Session, View, ViewState};
 
 /// Height of the status bar, in lines, borders included.
 const STATUS_BAR_HEIGHT: u16 = 3;
@@ -37,40 +40,15 @@ const SIDE_PANEL_PERCENT: u16 = 25;
 /// The prompt drawn at the start of the command input.
 const PROMPT: &str = "> ";
 
-/// Run the TUI until the user quits.
-///
-/// Takes over the terminal, so it must only be called once the program is sure
-/// it is going to run: anything which can fail on startup should have failed
-/// before we get here.
-pub fn run() -> Result<(), Vec<String>> {
-    // Puts the terminal into raw mode and the alternate screen, and installs a
-    // panic hook which restores both, so a panic below does not leave the
-    // user's terminal unusable.
-    let terminal = match ratatui::try_init() {
-        Ok(terminal) => terminal,
-        Err(e) => {
-            // Starting up is not all-or-nothing: raw mode can be on even
-            // though entering the alternate screen failed. Any error from
-            // undoing what was never done is not worth reporting over the
-            // error which actually stopped us.
-            let _ = ratatui::try_restore();
-            return Err(terminal_error(e));
-        }
-    };
-
-    let result = Tui::new().run(terminal);
-    ratatui::restore();
-
-    result.map_err(terminal_error)
-}
-
 /// Report a terminal failure in the same shape as the errors found on startup.
 fn terminal_error(e: io::Error) -> Vec<String> {
     vec![format!("terminal: {e}")]
 }
 
-/// The state of the TUI.
-struct Tui {
+/// The state of the TUI: the crate's one [`View`].
+pub struct Tui {
+    /// The session being displayed, which every command typed here runs against.
+    session: Arc<Mutex<Session>>,
     /// The text typed into the command input, without the [`PROMPT`].
     input: String,
     /// Whether the side panel is shown alongside the main panel.
@@ -80,16 +58,24 @@ struct Tui {
 }
 
 impl Tui {
-    fn new() -> Tui {
+    pub fn new(session: Arc<Mutex<Session>>) -> Tui {
         Tui {
+            session,
             input: String::new(),
             side_panel: false,
             quit: false,
         }
     }
 
+    /// The session, locked.
+    fn session(&self) -> MutexGuard<'_, Session> {
+        // A poisoned lock means something already panicked while holding the
+        // session; there is nothing useful left to display either way.
+        self.session.lock().expect("session lock poisoned")
+    }
+
     /// Draw, wait for an event, repeat, until the user quits.
-    fn run(mut self, mut terminal: DefaultTerminal) -> io::Result<()> {
+    fn event_loop(&mut self, mut terminal: DefaultTerminal) -> io::Result<()> {
         while !self.quit {
             terminal.draw(|frame| self.draw(frame))?;
             self.handle_event(event::read()?);
@@ -147,11 +133,20 @@ impl Tui {
         {
             self.handle_key(key);
         }
+
+        // A command ends the program by setting the session's terminate flag
+        // rather than by telling the key which ran it, so the loop has to ask.
+        let terminated = self.session().terminated();
+        self.quit |= terminated;
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
+            // The session records the exit as well, so anything watching it --
+            // a session file, another view -- sees the same ending as ctrl-c
+            // does through the `exit` command.
+            self.session().exit();
             return;
         }
 
@@ -167,10 +162,46 @@ impl Tui {
             KeyCode::Backspace if !modified => {
                 self.input.pop();
             }
-            // Nothing interprets commands yet, so submitting only clears the line.
+            // todo dispatch the line to `Session::handle_input`; until that is
+            // implemented, submitting only clears it.
             KeyCode::Enter if !modified => self.input.clear(),
             _ => {}
         }
+    }
+}
+
+impl View for Tui {
+    fn invalidate(&self, _state: &ViewState) {
+        // Nothing to do: the event loop redraws everything on every pass, so
+        // there is no cached rendering here to throw away.
+        // todo draw from the state rather than from placeholders
+    }
+
+    /// Run the TUI until the user quits.
+    ///
+    /// Takes over the terminal, so it must only be called once the program is
+    /// sure it is going to run: anything which can fail on startup should have
+    /// failed before we get here.
+    fn run(&mut self) -> Result<(), Vec<String>> {
+        // Puts the terminal into raw mode and the alternate screen, and installs
+        // a panic hook which restores both, so a panic below does not leave the
+        // user's terminal unusable.
+        let terminal = match ratatui::try_init() {
+            Ok(terminal) => terminal,
+            Err(e) => {
+                // Starting up is not all-or-nothing: raw mode can be on even
+                // though entering the alternate screen failed. Any error from
+                // undoing what was never done is not worth reporting over the
+                // error which actually stopped us.
+                let _ = ratatui::try_restore();
+                return Err(terminal_error(e));
+            }
+        };
+
+        let result = self.event_loop(terminal);
+        ratatui::restore();
+
+        result.map_err(terminal_error)
     }
 }
 
@@ -233,9 +264,26 @@ mod tests {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
+    /// The quit key.
+    fn ctrl_c() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+    }
+
+    /// A [`Tui`] over an empty session, and that session, so a test can look at
+    /// both sides of the seam.
+    fn bound() -> (Tui, Arc<Mutex<Session>>) {
+        let session = Arc::new(Mutex::new(Session::stub()));
+        (Tui::new(Arc::clone(&session)), session)
+    }
+
+    /// A [`Tui`] over an empty session, for the tests which never look at it.
+    fn tui() -> Tui {
+        bound().0
+    }
+
     /// Feed key presses to a fresh [`Tui`], as the event loop would.
     fn typed(codes: &[KeyCode]) -> Tui {
-        let mut tui = Tui::new();
+        let mut tui = tui();
         for &code in codes {
             tui.handle_event(press(code));
         }
@@ -338,11 +386,8 @@ mod tests {
 
     #[test]
     fn ctrl_c_quits() {
-        let mut tui = Tui::new();
-        tui.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
-        )));
+        let mut tui = tui();
+        tui.handle_event(ctrl_c());
 
         assert!(tui.quit);
         // The `c` is not also typed into the command input.
@@ -350,8 +395,40 @@ mod tests {
     }
 
     #[test]
+    fn a_terminated_session_ends_the_loop() {
+        // The `exit` command sets the flag and nothing else, so the loop only
+        // finds out by asking the session after the event which ran it.
+        let (mut tui, session) = bound();
+        session.lock().unwrap().exit();
+        assert!(!tui.quit);
+
+        tui.handle_event(press(KeyCode::Char('a')));
+        assert!(tui.quit);
+    }
+
+    #[test]
+    fn an_event_which_does_nothing_does_not_quit() {
+        // The terminate check runs after every event, including the ones no key
+        // is bound to, so it has to read the session rather than assume.
+        let (mut tui, _session) = bound();
+        tui.handle_event(press(KeyCode::F(2)));
+        tui.handle_event(Event::Resize(10, 10));
+
+        assert!(!tui.quit);
+    }
+
+    #[test]
+    fn ctrl_c_tells_the_session_to_exit() {
+        let (mut tui, session) = bound();
+        tui.handle_event(ctrl_c());
+
+        assert!(tui.quit);
+        assert!(session.lock().unwrap().terminated());
+    }
+
+    #[test]
     fn other_modified_keys_are_left_free_for_later() {
-        let mut tui = Tui::new();
+        let mut tui = tui();
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
             tui.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('a'), modifiers)));
             tui.handle_event(Event::Key(KeyEvent::new(KeyCode::Enter, modifiers)));
@@ -363,7 +440,7 @@ mod tests {
 
     #[test]
     fn shifted_characters_are_typed() {
-        let mut tui = Tui::new();
+        let mut tui = tui();
         tui.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Char('A'),
             KeyModifiers::SHIFT,
@@ -374,7 +451,7 @@ mod tests {
 
     #[test]
     fn only_key_presses_are_acted_on() {
-        let mut tui = Tui::new();
+        let mut tui = tui();
         let mut key = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
             key.kind = kind;
@@ -388,7 +465,7 @@ mod tests {
 
     #[test]
     fn the_side_panel_can_be_shown_and_hidden() {
-        let mut tui = Tui::new();
+        let mut tui = tui();
         assert!(!tui.side_panel);
 
         tui.toggle_side_panel();
@@ -399,7 +476,7 @@ mod tests {
 
     #[test]
     fn drawing_shows_every_panel() {
-        let mut tui = Tui::new();
+        let mut tui = tui();
         let full_width = drawn(&tui, 40, 16);
         assert!(full_width.contains("status"), "{full_width}");
         assert!(full_width.contains("main"), "{full_width}");
@@ -413,7 +490,7 @@ mod tests {
 
     #[test]
     fn the_command_input_is_drawn_after_the_prompt() {
-        let mut tui = Tui::new();
+        let mut tui = tui();
         tui.input = "hello".to_owned();
 
         assert!(drawn(&tui, 40, 16).contains("> hello"));
@@ -423,7 +500,7 @@ mod tests {
     fn drawing_survives_a_terminal_too_small_for_the_layout() {
         // Every panel is squeezed to nothing at some point on the way down, and
         // the cursor still has to land somewhere inside the screen.
-        let mut tui = Tui::new();
+        let mut tui = tui();
         tui.input = "a long command line".to_owned();
 
         for side_panel in [false, true] {
