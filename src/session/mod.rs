@@ -107,7 +107,8 @@ impl Session {
     }
 
     pub fn complete(&mut self, input: &str) -> Vec<String> {
-        todo!()
+        // todo
+        vec![]
     }
 
     // todo navigate history

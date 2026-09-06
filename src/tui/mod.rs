@@ -21,7 +21,11 @@
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
@@ -51,10 +55,34 @@ pub struct Tui {
     session: Arc<Mutex<Session>>,
     /// The text typed into the command input, without the [`PROMPT`].
     input: String,
+    /// Where in `input` the next character goes, as a byte index.
+    ///
+    /// A byte index rather than a character count so that inserting and
+    /// deleting are `String` operations; it is always on a character boundary,
+    /// which is what every move through it is careful to keep.
+    cursor: usize,
+    /// The completion being cycled through, while one is; see [`Cycle`].
+    cycle: Option<Cycle>,
     /// Whether the side panel is shown alongside the main panel.
     side_panel: bool,
     /// Set when the user asks to quit, which ends the event loop.
     quit: bool,
+}
+
+/// The candidates from [`Session::complete`], and which of them is on show.
+///
+/// Cycling replaces the whole prompt with a candidate as the user moves
+/// through the list, so the text the prompt held first has to be kept
+/// somewhere to put back if they give up on it.
+#[derive(Debug, Clone, PartialEq)]
+struct Cycle {
+    /// What the prompt held when the cycle started; `esc` puts it back.
+    original: String,
+    /// Every candidate, in the order the session gave them. Never fewer than
+    /// two -- one candidate is taken rather than cycled through.
+    candidates: Vec<String>,
+    /// Which candidate is in the prompt.
+    index: usize,
 }
 
 impl Tui {
@@ -62,6 +90,8 @@ impl Tui {
         Tui {
             session,
             input: String::new(),
+            cursor: 0,
+            cycle: None,
             side_panel: false,
             quit: false,
         }
@@ -82,6 +112,162 @@ impl Tui {
         }
 
         Ok(())
+    }
+
+    /// The byte index of the character before the cursor, or `None` at the
+    /// start of the input.
+    fn prev_boundary(&self) -> Option<usize> {
+        self.input[..self.cursor]
+            .chars()
+            .next_back()
+            .map(|c| self.cursor - c.len_utf8())
+    }
+
+    /// The byte index just past the character under the cursor, or `None` at
+    /// the end of the input.
+    fn next_boundary(&self) -> Option<usize> {
+        self.input[self.cursor..]
+            .chars()
+            .next()
+            .map(|c| self.cursor + c.len_utf8())
+    }
+
+    /// Type one character at the cursor.
+    fn insert(&mut self, c: char) {
+        self.input.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    /// Insert pasted text at the cursor.
+    ///
+    /// The prompt is one line, so the newlines a pasted log line or a wrapped
+    /// command brings with it would corrupt the drawing: those become spaces,
+    /// and the other control characters are dropped, leaving one line of text.
+    fn paste(&mut self, text: &str) {
+        let flattened: String = text
+            .chars()
+            .filter_map(|c| match c {
+                '\n' | '\r' | '\t' => Some(' '),
+                c if c.is_control() => None,
+                c => Some(c),
+            })
+            .collect();
+
+        self.input.insert_str(self.cursor, &flattened);
+        self.cursor += flattened.len();
+    }
+
+    /// Delete the character before the cursor, if there is one.
+    fn backspace(&mut self) {
+        if let Some(prev) = self.prev_boundary() {
+            self.input.remove(prev);
+            self.cursor = prev;
+        }
+    }
+
+    /// Delete the character under the cursor, if there is one.
+    fn delete(&mut self) {
+        if self.next_boundary().is_some() {
+            self.input.remove(self.cursor);
+        }
+    }
+
+    /// Move the cursor one character towards the start.
+    fn move_left(&mut self) {
+        if let Some(prev) = self.prev_boundary() {
+            self.cursor = prev;
+        }
+    }
+
+    /// Move the cursor one character towards the end.
+    fn move_right(&mut self) {
+        if let Some(next) = self.next_boundary() {
+            self.cursor = next;
+        }
+    }
+
+    /// Replace the whole prompt, leaving the cursor at the end of it.
+    fn set_input(&mut self, text: String) {
+        self.input = text;
+        self.cursor = self.input.len();
+    }
+
+    /// Hand the typed line to the session, and start a fresh one.
+    ///
+    /// The prompt is cleared first: the session may draw through the view
+    /// while handling the line, and what it draws is the next prompt, not the
+    /// line being run.
+    fn submit(&mut self) {
+        let line = std::mem::take(&mut self.input);
+        self.cursor = 0;
+        // `invalidate` deliberately takes no lock, so handing the session to
+        // itself here cannot deadlock against the guard this holds.
+        self.session().handle_input(&line, self);
+    }
+
+    /// Complete the prompt, asking the session what it could become.
+    fn complete(&mut self) {
+        let candidates = self.session().complete(&self.input);
+        self.complete_with(candidates);
+    }
+
+    /// Act on a list of completions: take the only one, cycle through several,
+    /// and leave the prompt alone when there are none.
+    ///
+    /// Split from [`Tui::complete`] so the tests can supply candidates without
+    /// a session which can produce them.
+    fn complete_with(&mut self, candidates: Vec<String>) {
+        match candidates.len() {
+            0 => {}
+            1 => {
+                let only = candidates.into_iter().next().expect("one candidate");
+                self.set_input(only);
+            }
+            _ => {
+                self.cycle = Some(Cycle {
+                    original: self.input.clone(),
+                    candidates,
+                    index: 0,
+                });
+                self.show_candidate();
+            }
+        }
+    }
+
+    /// Put the candidate the cycle has reached into the prompt.
+    fn show_candidate(&mut self) {
+        if let Some(cycle) = &self.cycle {
+            let shown = cycle.candidates[cycle.index].clone();
+            self.set_input(shown);
+        }
+    }
+
+    /// Move to the next candidate, or the previous one, wrapping at each end.
+    fn step_cycle(&mut self, forwards: bool) {
+        if let Some(cycle) = &mut self.cycle {
+            let len = cycle.candidates.len();
+            // Stepping back is `+ len - 1` rather than `- 1`, which would
+            // underflow at the first candidate instead of wrapping to the last.
+            cycle.index = if forwards {
+                (cycle.index + 1) % len
+            } else {
+                (cycle.index + len - 1) % len
+            };
+        }
+
+        self.show_candidate();
+    }
+
+    /// Leave the cycle, keeping the candidate on show.
+    fn accept_cycle(&mut self) {
+        self.cycle = None;
+    }
+
+    /// Leave the cycle, putting back what the prompt held before it started.
+    fn cancel_cycle(&mut self) {
+        if let Some(cycle) = self.cycle.take() {
+            self.set_input(cycle.original);
+        }
     }
 
     /// Show or hide the side panel.
@@ -113,25 +299,45 @@ impl Tui {
             return;
         }
 
-        // The cursor follows the end of the typed text. Counting characters is
-        // only right while the input is narrow enough to fit and plain enough
-        // for one column per character; scrolling and wide characters are for
-        // when the input actually does something.
-        let typed = u16::try_from(self.input.chars().count()).unwrap_or(u16::MAX);
+        if let Some(cycle) = &self.cycle {
+            // Which candidate of how many, against the right edge and drawn
+            // last so that a long candidate runs under it rather than over it.
+            let indicator = format!("{}/{}", cycle.index + 1, cycle.candidates.len());
+            let width = u16::try_from(indicator.chars().count())
+                .unwrap_or(u16::MAX)
+                .min(inner.width);
+            let area = Rect::new(inner.right() - width, inner.y, width, 1);
+            frame.render_widget(Paragraph::new(indicator).right_aligned(), area);
+
+            // No cursor while cycling: the prompt holds a candidate rather
+            // than anything the user typed, so there is nowhere in it to point
+            // at, and leaving the cursor behind would suggest otherwise.
+            return;
+        }
+
+        // Counting characters is only right while the input is narrow enough
+        // to fit and plain enough for one column per character; scrolling and
+        // wide characters are for when the input actually does something.
+        let before = u16::try_from(self.input[..self.cursor].chars().count()).unwrap_or(u16::MAX);
         let offset = u16::try_from(PROMPT.len())
             .unwrap_or(u16::MAX)
-            .saturating_add(typed);
+            .saturating_add(before);
         let x = inner.x.saturating_add(offset).min(inner.right() - 1);
         frame.set_cursor_position((x, inner.y));
     }
 
     fn handle_event(&mut self, event: Event) {
-        // Terminals which report key repeats and releases would otherwise type
-        // each key more than once.
-        if let Event::Key(key) = event
-            && key.kind == KeyEventKind::Press
-        {
-            self.handle_key(key);
+        match event {
+            // Terminals which report key repeats and releases would otherwise
+            // type each key more than once.
+            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+            // A paste is not a key press, but it is still the user putting
+            // text in the prompt, so it ends any cycle the way typing does.
+            Event::Paste(text) => {
+                self.accept_cycle();
+                self.paste(&text);
+            }
+            _ => {}
         }
 
         // A command ends the program by setting the session's terminate flag
@@ -152,19 +358,44 @@ impl Tui {
 
         // Everything else goes to the command input, the only part of the TUI
         // which takes input. Modified keys are left alone, to keep them free
-        // for commands bound later.
-        let modified = key
+        // for commands bound later -- including during a cycle, so that a
+        // chord aimed at a command yet to exist does not end one.
+        if key
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+
+        // While cycling, up and down walk the candidates and esc gives up on
+        // them; every other key takes the candidate on show and then does what
+        // it always does, so cycling never swallows a keystroke.
+        if self.cycle.is_some() {
+            match key.code {
+                KeyCode::Up => {
+                    self.step_cycle(false);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.step_cycle(true);
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.cancel_cycle();
+                    return;
+                }
+                _ => self.accept_cycle(),
+            }
+        }
 
         match key.code {
-            KeyCode::Char(c) if !modified => self.input.push(c),
-            KeyCode::Backspace if !modified => {
-                self.input.pop();
-            }
-            // todo dispatch the line to `Session::handle_input`; until that is
-            // implemented, submitting only clears it.
-            KeyCode::Enter if !modified => self.input.clear(),
+            KeyCode::Char(c) => self.insert(c),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left => self.move_left(),
+            KeyCode::Right => self.move_right(),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Tab => self.complete(),
             _ => {}
         }
     }
@@ -198,7 +429,20 @@ impl View for Tui {
             }
         };
 
+        // Bracketed paste is not part of ratatui's setup. Without it a paste
+        // arrives one key event at a time, which is both slow and
+        // indistinguishable from typing; a terminal which does not support it
+        // simply never sends `Event::Paste`, and pasting still types.
+        if let Err(e) = execute!(io::stdout(), EnableBracketedPaste) {
+            ratatui::restore();
+            return Err(terminal_error(e));
+        }
+
         let result = self.event_loop(terminal);
+        // Undone before `restore`, and separately from it: ratatui's panic
+        // hook does not know about bracketed paste, so leaving it on would
+        // outlive us and confuse whatever reads the terminal next.
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         ratatui::restore();
 
         result.map_err(terminal_error)
@@ -250,8 +494,11 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{self, AssertUnwindSafe};
+
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
 
     use super::*;
 
@@ -290,12 +537,47 @@ mod tests {
         tui
     }
 
+    /// Feed the characters of `text` to a [`Tui`], one key press each.
+    fn type_str(tui: &mut Tui, text: &str) {
+        for c in text.chars() {
+            tui.handle_event(press(KeyCode::Char(c)));
+        }
+    }
+
+    /// Candidates, as [`Session::complete`] would give them back.
+    fn candidates(names: &[&str]) -> Vec<String> {
+        names.iter().map(|&s| s.to_owned()).collect()
+    }
+
+    /// Check that something reached [`Session::handle_input`], rather than
+    /// returning.
+    ///
+    /// That method is still `todo!()`, so the panic is all a test can see of
+    /// the key bound to it; catching it leaves the [`Tui`] to be checked for
+    /// what happened on the way there.
+    fn reaches_the_session(f: impl FnOnce()) {
+        assert!(
+            panic::catch_unwind(AssertUnwindSafe(f)).is_err(),
+            "expected the session to be reached"
+        );
+    }
+
     /// Draw a [`Tui`] into a terminal of the given size, and give back what it
     /// looks like.
     fn drawn(tui: &Tui, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| tui.draw(frame)).unwrap();
         terminal.backend().to_string()
+    }
+
+    /// Draw a [`Tui`], and give back where the cursor landed -- `None` when it
+    /// is hidden.
+    fn cursor(tui: &Tui, width: u16, height: u16) -> Option<Position> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| tui.draw(frame)).unwrap();
+
+        let backend = terminal.backend();
+        backend.cursor_visible().then(|| backend.cursor_position())
     }
 
     #[test]
@@ -364,24 +646,231 @@ mod tests {
     fn backspace_deletes_the_last_character() {
         let tui = typed(&[KeyCode::Char('h'), KeyCode::Char('i'), KeyCode::Backspace]);
         assert_eq!(tui.input, "h");
+        assert_eq!(tui.cursor, 1);
 
         // Backspacing an empty input is not an error.
         let tui = typed(&[KeyCode::Backspace]);
         assert_eq!(tui.input, "");
-    }
-
-    #[test]
-    fn enter_clears_the_command_input() {
-        let tui = typed(&[KeyCode::Char('h'), KeyCode::Char('i'), KeyCode::Enter]);
-        assert_eq!(tui.input, "");
+        assert_eq!(tui.cursor, 0);
     }
 
     #[test]
     fn keys_with_nothing_bound_to_them_are_ignored() {
-        let tui = typed(&[KeyCode::Char('a'), KeyCode::Up, KeyCode::F(2), KeyCode::Tab]);
+        // `up` is bound only while cycling, and `home` not at all.
+        let tui = typed(&[
+            KeyCode::Char('a'),
+            KeyCode::Up,
+            KeyCode::F(2),
+            KeyCode::Home,
+        ]);
         assert_eq!(tui.input, "a");
         assert!(!tui.quit);
         assert!(!tui.side_panel);
+    }
+
+    #[test]
+    fn typing_inserts_at_the_cursor() {
+        let mut tui = tui();
+        type_str(&mut tui, "helo");
+        tui.handle_event(press(KeyCode::Left));
+        type_str(&mut tui, "l");
+
+        assert_eq!(tui.input, "hello");
+        // The typed character pushes the cursor along with it, so the rest of
+        // a word can be typed in without moving right again.
+        assert_eq!(tui.cursor, 4);
+    }
+
+    #[test]
+    fn the_cursor_stops_at_both_ends() {
+        let mut tui = tui();
+        type_str(&mut tui, "hi");
+
+        for _ in 0..5 {
+            tui.handle_event(press(KeyCode::Left));
+        }
+        assert_eq!(tui.cursor, 0);
+
+        for _ in 0..5 {
+            tui.handle_event(press(KeyCode::Right));
+        }
+        assert_eq!(tui.cursor, 2);
+    }
+
+    #[test]
+    fn backspace_and_delete_take_the_characters_either_side_of_the_cursor() {
+        let mut tui = tui();
+        type_str(&mut tui, "abc");
+        tui.handle_event(press(KeyCode::Left));
+
+        // Cursor between `b` and `c`: backspace takes the `b`, delete the `c`.
+        tui.handle_event(press(KeyCode::Backspace));
+        assert_eq!((tui.input.as_str(), tui.cursor), ("ac", 1));
+
+        tui.handle_event(press(KeyCode::Delete));
+        assert_eq!((tui.input.as_str(), tui.cursor), ("a", 1));
+
+        // Delete at the end of the input has nothing to take.
+        tui.handle_event(press(KeyCode::Delete));
+        assert_eq!((tui.input.as_str(), tui.cursor), ("a", 1));
+    }
+
+    #[test]
+    fn editing_moves_a_whole_character_at_a_time() {
+        // The cursor is a byte index, so a character which is more than one
+        // byte would leave it mid-character if it moved by bytes.
+        let mut tui = tui();
+        type_str(&mut tui, "é中");
+        assert_eq!(tui.cursor, 5);
+
+        tui.handle_event(press(KeyCode::Left));
+        assert_eq!(tui.cursor, 2);
+        tui.handle_event(press(KeyCode::Backspace));
+        assert_eq!((tui.input.as_str(), tui.cursor), ("中", 0));
+
+        tui.handle_event(press(KeyCode::Delete));
+        assert_eq!((tui.input.as_str(), tui.cursor), ("", 0));
+    }
+
+    #[test]
+    fn pasted_text_lands_at_the_cursor() {
+        let mut tui = tui();
+        type_str(&mut tui, "ac");
+        tui.handle_event(press(KeyCode::Left));
+        tui.handle_event(Event::Paste("b".to_owned()));
+
+        assert_eq!((tui.input.as_str(), tui.cursor), ("abc", 2));
+    }
+
+    #[test]
+    fn a_paste_is_flattened_onto_the_one_line_of_the_prompt() {
+        // Copying a log line brings its newline along, and the prompt has only
+        // the one line to put it on.
+        let mut tui = tui();
+        tui.handle_event(Event::Paste("one\ntwo\u{7}\n".to_owned()));
+
+        assert_eq!(tui.input, "one two ");
+        assert_eq!(tui.cursor, tui.input.len());
+    }
+
+    #[test]
+    fn enter_submits_the_line_to_the_session() {
+        let mut tui = tui();
+        type_str(&mut tui, "help");
+
+        reaches_the_session(|| tui.handle_event(press(KeyCode::Enter)));
+
+        // Cleared before the session sees the line, so a redraw from inside
+        // `handle_input` shows the next prompt rather than the line running.
+        assert_eq!(tui.input, "");
+        assert_eq!(tui.cursor, 0);
+    }
+
+    #[test]
+    fn tab_asks_the_session_for_completions() {
+        // `Session::complete` is still a stub which finds nothing, so what tab
+        // does end to end is all this can show: the prompt is left as it was.
+        let mut tui = tui();
+        type_str(&mut tui, "he");
+        tui.handle_event(press(KeyCode::Tab));
+
+        assert_eq!((tui.input.as_str(), tui.cursor), ("he", 2));
+        assert!(tui.cycle.is_none());
+    }
+
+    #[test]
+    fn no_completions_leave_the_prompt_alone() {
+        let mut tui = tui();
+        type_str(&mut tui, "xyz");
+        tui.complete_with(candidates(&[]));
+
+        assert_eq!((tui.input.as_str(), tui.cursor), ("xyz", 3));
+        assert!(tui.cycle.is_none());
+    }
+
+    #[test]
+    fn a_single_completion_replaces_the_prompt() {
+        let mut tui = tui();
+        type_str(&mut tui, "he");
+        tui.complete_with(candidates(&["help"]));
+
+        assert_eq!(tui.input, "help");
+        // Ready to keep typing where the completion left off.
+        assert_eq!(tui.cursor, 4);
+        // Nothing to cycle through, so nothing to leave.
+        assert!(tui.cycle.is_none());
+    }
+
+    #[test]
+    fn several_completions_are_cycled_through() {
+        let mut tui = tui();
+        type_str(&mut tui, "e");
+        tui.complete_with(candidates(&["exit", "export", "echo"]));
+        assert_eq!(tui.input, "exit");
+
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(tui.input, "export");
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(tui.input, "echo");
+
+        // Both directions wrap, so a list can be walked either way round.
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(tui.input, "exit");
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(tui.input, "echo");
+    }
+
+    #[test]
+    fn esc_puts_back_what_was_typed_before_the_cycle() {
+        let mut tui = tui();
+        type_str(&mut tui, "e");
+        tui.complete_with(candidates(&["exit", "export"]));
+        tui.handle_event(press(KeyCode::Down));
+
+        tui.handle_event(press(KeyCode::Esc));
+        assert_eq!((tui.input.as_str(), tui.cursor), ("e", 1));
+        assert!(tui.cycle.is_none());
+    }
+
+    #[test]
+    fn any_other_key_takes_the_candidate_and_is_still_handled() {
+        let mut tui = tui();
+        tui.complete_with(candidates(&["exit", "export"]));
+
+        // The keystroke which ends the cycle is not swallowed by ending it.
+        tui.handle_event(press(KeyCode::Char('!')));
+        assert_eq!(tui.input, "exit!");
+        assert!(tui.cycle.is_none());
+
+        // And the candidate stays put once the cycle is over: esc no longer
+        // has anything to go back to.
+        tui.handle_event(press(KeyCode::Esc));
+        assert_eq!(tui.input, "exit!");
+    }
+
+    #[test]
+    fn a_paste_ends_a_cycle_as_typing_does() {
+        let mut tui = tui();
+        tui.complete_with(candidates(&["exit", "export"]));
+        tui.handle_event(Event::Paste(" now".to_owned()));
+
+        assert_eq!(tui.input, "exit now");
+        assert!(tui.cycle.is_none());
+    }
+
+    #[test]
+    fn a_modified_key_does_not_end_a_cycle() {
+        // Chords are being kept for commands bound later; ending the cycle on
+        // one would make those commands change the prompt as a side effect.
+        let mut tui = tui();
+        tui.complete_with(candidates(&["exit", "export"]));
+        tui.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::ALT,
+        )));
+
+        assert_eq!(tui.input, "exit");
+        assert!(tui.cycle.is_some());
     }
 
     #[test]
@@ -491,9 +980,63 @@ mod tests {
     #[test]
     fn the_command_input_is_drawn_after_the_prompt() {
         let mut tui = tui();
-        tui.input = "hello".to_owned();
+        tui.set_input("hello".to_owned());
 
         assert!(drawn(&tui, 40, 16).contains("> hello"));
+    }
+
+    #[test]
+    fn the_cursor_follows_the_text_it_is_in() {
+        let mut tui = tui();
+        tui.set_input("hello".to_owned());
+        let end = cursor(&tui, 40, 16).expect("the cursor is shown while typing");
+
+        tui.handle_event(press(KeyCode::Left));
+        let moved = cursor(&tui, 40, 16).expect("the cursor is shown while typing");
+        assert_eq!(moved.x + 1, end.x);
+        assert_eq!(moved.y, end.y);
+    }
+
+    #[test]
+    fn cycling_shows_which_candidate_of_how_many() {
+        let mut tui = tui();
+        tui.complete_with(candidates(&["exit", "export", "echo"]));
+
+        let first = drawn(&tui, 40, 16);
+        assert!(first.contains("> exit"), "{first}");
+        // Against the right edge, just inside the border.
+        assert!(first.contains("1/3│"), "{first}");
+
+        tui.handle_event(press(KeyCode::Down));
+        assert!(drawn(&tui, 40, 16).contains("2/3│"));
+
+        // Gone once the cycle is over, along with the candidate count it was
+        // counting.
+        tui.handle_event(press(KeyCode::Esc));
+        assert!(!drawn(&tui, 40, 16).contains("2/3"));
+    }
+
+    #[test]
+    fn cycling_hides_the_cursor() {
+        let mut tui = tui();
+        tui.complete_with(candidates(&["exit", "export"]));
+        assert_eq!(cursor(&tui, 40, 16), None);
+
+        // Back once the prompt is the user's own text again.
+        tui.handle_event(press(KeyCode::Esc));
+        assert!(cursor(&tui, 40, 16).is_some());
+    }
+
+    #[test]
+    fn the_indicator_fits_a_terminal_too_narrow_for_it() {
+        // The indicator is placed from the right edge inwards, so a screen
+        // narrower than it must not push it off the left one.
+        let mut tui = tui();
+        tui.complete_with(candidates(&["exit", "export"]));
+
+        for width in [1, 2, 3, 4, 5, 40] {
+            drawn(&tui, width, 16);
+        }
     }
 
     #[test]
@@ -501,7 +1044,7 @@ mod tests {
         // Every panel is squeezed to nothing at some point on the way down, and
         // the cursor still has to land somewhere inside the screen.
         let mut tui = tui();
-        tui.input = "a long command line".to_owned();
+        tui.set_input("a long command line".to_owned());
 
         for side_panel in [false, true] {
             tui.side_panel = side_panel;
