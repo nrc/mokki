@@ -102,8 +102,8 @@ impl Session {
         // history
         // dispatch
         // update state
-        // invalidate view
-        todo!()
+
+        view.invalidate(&self.view_state);
     }
 
     pub fn complete(&mut self, input: &str) -> Vec<String> {
@@ -127,7 +127,7 @@ pub struct State {
 
 pub struct ViewState {
     content: String,
-    status: Status,
+    pub status: Status,
     side_bar: Option<Box<dyn SidebarController>>,
 
     shown_init_msg: bool,
@@ -172,6 +172,22 @@ pub struct Status {
     input: String,
     summary: String,
     message: StatusMessage,
+}
+
+impl Status {
+    pub fn title(&self) -> String {
+        "Sawmill".to_owned()
+    }
+
+    pub fn display(&self) -> String {
+        let mut result = self.summary.clone();
+        result.push_str("\n  <- ");
+        result.push_str(&self.input);
+        result.push_str("\n");
+        result.push_str(&self.message.to_string());
+
+        result
+    }
 }
 
 enum StatusMessage {
