@@ -4,10 +4,7 @@ pub struct Dispatcher {}
 
 impl Dispatcher {
     pub fn dispatch(&self, cmd: ParsedCmd) -> Result<CmdFn, String> {
-        let matched: Vec<_> = COMMANDS
-            .iter()
-            .filter(|c| c.name.starts_with(&cmd.name))
-            .collect();
+        let matched: Vec<_> = COMMANDS.iter().filter(|c| c.matches(&cmd.name)).collect();
         if matched.len() != 1 {
             // todo better error message
             return Err(format!("{} possible matching commands", matched.len()));
@@ -42,6 +39,9 @@ pub type CmdFn = &'static dyn Fn(State, ViewState) -> Result<(State, ViewState),
 
 struct Command {
     name: &'static str,
+    /// Other names the command answers to. Matched exactly like `name` is, so a
+    /// prefix of an alias finds the command too -- `q` reaches `exit` via `quit`.
+    aliases: &'static [&'static str],
     help: &'static str,
     exec: CmdFn,
     // todo args & signature
@@ -50,6 +50,12 @@ struct Command {
 const COMMANDS: [Command; 2] = [Command::help(), Command::exit()];
 
 impl Command {
+    /// Whether a typed word names this command, as a prefix of its name or of
+    /// any of its aliases.
+    fn matches(&self, typed: &str) -> bool {
+        self.name.starts_with(typed) || self.aliases.iter().any(|a| a.starts_with(typed))
+    }
+
     const fn help() -> Self {
         fn show_help(state: State, view: ViewState) -> Result<(State, ViewState), String> {
             Ok((state, view.show_sidebar(Box::new(HelpSidebar::new()))))
@@ -57,6 +63,7 @@ impl Command {
 
         Command {
             name: "help",
+            aliases: &[],
             help: "Display this help message, or detailed help for any command.",
             exec: &show_help,
         }
@@ -71,6 +78,7 @@ impl Command {
 
         Command {
             name: "exit",
+            aliases: &["quit"],
             help: "Exit Sawmill (ctrl + c).",
             exec: &exit,
         }
@@ -130,6 +138,38 @@ mod tests {
         for (i, command) in COMMANDS.iter().enumerate() {
             assert!(!command.name.is_empty());
             assert!(!COMMANDS[..i].iter().any(|c| c.name == command.name));
+        }
+    }
+
+    #[test]
+    fn no_alias_collides_with_a_name_or_another_alias() {
+        // An alias is matched exactly as a name is, so one shared by two
+        // commands is ambiguous however much of it is typed -- the dispatcher
+        // would reject it rather than pick one.
+        let names = || {
+            COMMANDS
+                .iter()
+                .flat_map(|c| [c.name].into_iter().chain(c.aliases.iter().copied()))
+        };
+        for (i, name) in names().enumerate() {
+            assert!(!name.is_empty());
+            assert!(
+                !names().take(i).any(|n| n == name),
+                "duplicate name `{name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_is_found_by_an_alias_as_well_as_by_its_name() {
+        // `q` is a prefix of no command name at all; it only reaches `exit`
+        // through the alias.
+        for typed in ["exit", "e", "quit", "q"] {
+            let cmd = parse(typed).unwrap();
+            let exec = Dispatcher {}.dispatch(cmd).unwrap();
+            let view_state = ViewState::new(&NoInput, &Model::new());
+            let (_, view) = exec(State {}, view_state).unwrap();
+            assert!(view.terminate, "`{typed}` did not reach exit");
         }
     }
 
