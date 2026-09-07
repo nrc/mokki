@@ -1,8 +1,13 @@
-use std::{collections::HashMap, num::NonZeroUsize, time::SystemTime};
+use std::{collections::HashMap, num::NonZeroUsize};
 
+use jiff::Timestamp;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::json::{self, Level};
+use crate::{
+    display,
+    json::{self, Level},
+    session::State,
+};
 
 pub struct Model {
     events: Vec<Event>,
@@ -32,13 +37,24 @@ pub struct DirectoryId(NonZeroUsize);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
     span: Option<SpanId>,
-    pub time: Option<SystemTime>,
+    pub time: Option<Timestamp>,
     pub level: Option<Level>,
     pub target: Option<String>,
     file: Option<FileId>,
     pub line_number: Option<u32>,
     pub thread: Option<Thread>,
     pub fields: Result<Vec<(String, Value)>, String>,
+}
+
+impl Event {
+    fn message(&self) -> Option<String> {
+        self.fields
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|(f, _)| f == "message")
+            .and_then(|(_, v)| Some(v.string()?.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +86,7 @@ pub struct Span {
     pub name: String,
     pub fields: Result<Vec<(String, Value)>, String>,
 
-    first_time: Option<SystemTime>,
+    first_time: Option<Timestamp>,
     parent: Option<SpanId>,
     children: Vec<SpanId>,
     events: Vec<EventId>,
@@ -99,6 +115,15 @@ pub enum Value {
     Float(f64),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
+}
+
+impl Value {
+    fn string(&self) -> Option<&String> {
+        match self {
+            Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 // Ids are one-based so that `Option<Id>` is the same size as `Id`.
@@ -153,6 +178,10 @@ impl Model {
         }
     }
 
+    fn span(&self, id: SpanId) -> &Span {
+        &self.spans[id.0.get() - 1]
+    }
+
     /// How many events the model holds, for tests in other modules; the ones
     /// here reach into the fields directly.
     #[cfg(test)]
@@ -160,10 +189,49 @@ impl Model {
         self.events.len()
     }
 
-    // todo options/state
-    pub fn render(&self) -> String {
-        // todo
-        String::new()
+    pub fn render(&self, _state: &State) -> display::Data {
+        if self.events.is_empty() {
+            return display::Data::None;
+        }
+
+        let headers = vec![
+            "time".to_owned(),
+            "message".to_owned(),
+            "span".to_owned(),
+            "level".to_owned(),
+            "target".to_owned(),
+        ];
+
+        let mut events: Vec<_> = self
+            .events
+            .iter()
+            .map(|e| {
+                (
+                    e.time,
+                    e.message(),
+                    e.span.map(|s| &self.span(s).name),
+                    e.level,
+                    &e.target,
+                )
+            })
+            .collect();
+        events.sort_by_key(|e| (e.0, e.2));
+
+        let rows = events
+            .into_iter()
+            .map(|e| {
+                vec![
+                    e.0.map(|t| t.strftime("%T.%6f").to_string())
+                        .unwrap_or_default(),
+                    e.1.unwrap_or_default(),
+                    e.2.map(|s| s.to_owned()).unwrap_or_default(),
+                    e.3.map(|s| s.to_string()).unwrap_or_default(),
+                    e.4.to_owned().unwrap_or_default(),
+                ]
+            })
+            .collect();
+
+        display::Data::Table(display::Table { headers, rows })
     }
 
     /// Add one deserialized event, interning its spans, source file and thread.
@@ -199,11 +267,7 @@ impl Model {
     }
 
     /// Intern every span on the event's stack and return the innermost.
-    fn intern_span_path(
-        &mut self,
-        event: &json::Event,
-        time: Option<SystemTime>,
-    ) -> Option<SpanId> {
+    fn intern_span_path(&mut self, event: &json::Event, time: Option<Timestamp>) -> Option<SpanId> {
         // `spans` is the full stack, root first; `span` is only the innermost.
         // Which of them is present depends on the formatter's `with_span_list`
         // and `with_current_span` flags.
@@ -329,7 +393,7 @@ impl Model {
         &mut self,
         event: &json::Event,
         id: EventId,
-        time: Option<SystemTime>,
+        time: Option<Timestamp>,
     ) -> Option<Thread> {
         // Prefer the id, which is unique; fall back to the name, which at least
         // groups events when the formatter emits names but not ids. The prefix
@@ -377,7 +441,7 @@ impl Model {
     /// A span is interned the first time an event names it, but its
     /// `first_time` only settles as more events arrive, so the sibling list it
     /// sits in has to be corrected rather than just appended to.
-    fn lower_first_time(&mut self, id: SpanId, time: SystemTime) {
+    fn lower_first_time(&mut self, id: SpanId, time: Timestamp) {
         if self.spans[id.index()]
             .first_time
             .is_some_and(|first| first <= time)
@@ -413,12 +477,12 @@ impl Model {
     /// Where `time` belongs in a list of events ordered by time. Ties keep the
     /// order they arrived in, which for events sharing a timestamp is the order
     /// they were logged in.
-    fn event_position(&self, events: &[EventId], time: Option<SystemTime>) -> usize {
+    fn event_position(&self, events: &[EventId], time: Option<Timestamp>) -> usize {
         events.partition_point(|id| self.events[id.index()].time <= time)
     }
 
     /// Where `first_time` belongs in a list of spans ordered by first event.
-    fn span_position(&self, spans: &[SpanId], first_time: Option<SystemTime>) -> usize {
+    fn span_position(&self, spans: &[SpanId], first_time: Option<Timestamp>) -> usize {
         spans.partition_point(|id| self.spans[id.index()].first_time <= first_time)
     }
 }
@@ -553,11 +617,8 @@ fn split_path(path: &str) -> (Vec<&str>, &str) {
 /// The timestamp format is chosen by the subscriber's timer, and only the
 /// default one is a parseable instant -- `Uptime` gives `"4.2s"`, which names
 /// no point in time on its own. Anything that is not RFC 3339 is dropped.
-fn parse_timestamp(timestamp: &str) -> Option<SystemTime> {
-    timestamp
-        .parse::<jiff::Timestamp>()
-        .ok()
-        .map(SystemTime::from)
+fn parse_timestamp(timestamp: &str) -> Option<Timestamp> {
+    timestamp.parse::<jiff::Timestamp>().ok()
 }
 
 /// `threadId` is the `Debug` rendering of a `std::thread::ThreadId`, so it
@@ -573,8 +634,6 @@ fn parse_thread_id(thread_id: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
     use super::*;
 
     fn event(json: &str) -> json::Event {
@@ -600,9 +659,12 @@ mod tests {
         assert_eq!(event.level, Some(Level::Warn));
         assert_eq!(event.target.as_deref(), Some("demo"));
         assert_eq!(event.line_number, Some(20));
+        // Seconds and nanoseconds since the epoch, rather than the string
+        // parsed again: what is being checked is that the timestamp was read,
+        // not that it round-trips.
         assert_eq!(
             event.time,
-            Some(UNIX_EPOCH + Duration::new(1787555078, 361_148_000))
+            Some(Timestamp::new(1787555078, 361_148_000).unwrap())
         );
 
         assert_eq!(
@@ -753,7 +815,7 @@ mod tests {
             &at("2026-08-24T07:04:40Z"),
         ]);
 
-        let expected = Some(UNIX_EPOCH + Duration::from_secs(1787555078));
+        let expected = Some(Timestamp::from_second(1787555078).unwrap());
         assert_eq!(model.spans[0].first_time, expected);
         assert_eq!(model.spans[1].first_time, expected);
     }
@@ -898,21 +960,24 @@ mod tests {
 
         assert_eq!(
             parse("1970-01-01T00:00:01.5Z"),
-            Some(UNIX_EPOCH + Duration::new(1, 500_000_000))
+            Some(Timestamp::new(1, 500_000_000).unwrap())
         );
         // A non-`Z` offset still names an instant.
-        assert_eq!(parse("1970-01-01T01:00:00+01:00"), Some(UNIX_EPOCH));
+        assert_eq!(
+            parse("1970-01-01T01:00:00+01:00"),
+            Some(Timestamp::UNIX_EPOCH)
+        );
         // `Uptime` and `SystemTime` timers do not.
         assert_eq!(parse("4.2s"), None);
         assert_eq!(parse("Aug 24 07:04:38.361"), None);
     }
 
     /// The time of each event in `ids`, in list order.
-    fn times(model: &Model, ids: &[EventId]) -> Vec<Option<SystemTime>> {
+    fn times(model: &Model, ids: &[EventId]) -> Vec<Option<Timestamp>> {
         ids.iter().map(|id| model.events[id.index()].time).collect()
     }
 
-    fn at(time: &str) -> Option<SystemTime> {
+    fn at(time: &str) -> Option<Timestamp> {
         parse_timestamp(time)
     }
 

@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::{Options, cmd::Dispatcher, input::Input, model::Model, tui::Tui};
+use crate::{Options, cmd::Dispatcher, display, input::Input, model::Model, tui::Tui};
 
 pub struct Runtime {
     view: Box<dyn View>,
@@ -45,9 +45,10 @@ pub struct Session {
 
 impl Session {
     pub(crate) fn new(input: &dyn Input, model: Model) -> Self {
+        let state = State {};
         Session {
-            state: State {},
-            view_state: ViewState::new(input, &model),
+            view_state: ViewState::new(input, model.render(&state)),
+            state,
             history: History::default(),
             model,
             commands: Dispatcher {},
@@ -88,13 +89,14 @@ impl Session {
         &self.view_state
     }
 
-    /// Set the main panel's text, for tests in other modules.
+    /// Set what the main panel shows, for tests in other modules.
     ///
-    /// Only [`Model::render`] fills this in in earnest, and it still renders
-    /// nothing, so a test with something to draw has to put it here.
+    /// [`Model::render`] is what fills this in in earnest, and it renders the
+    /// events the model happens to hold; a test with a particular table to
+    /// draw has to put it here.
     #[cfg(test)]
-    pub(crate) fn set_content(&mut self, content: &str) {
-        self.view_state.content = content.to_owned();
+    pub(crate) fn set_content(&mut self, content: display::Data) {
+        self.view_state.content = content;
     }
 
     /// Set the input panel's message, for tests in other modules.
@@ -136,7 +138,7 @@ impl Session {
             Ok((state, view_state)) => {
                 self.state = state;
                 self.view_state = view_state;
-                self.view_state.content = self.model.render();
+                self.view_state.content = self.model.render(&self.state);
                 view.invalidate(&self.view_state);
             }
             Err(e) => {
@@ -181,7 +183,7 @@ pub struct State {
 
 #[derive(Default)]
 pub struct ViewState {
-    pub content: String,
+    pub content: display::Data,
     pub status: Status,
     pub input_message: String,
     pub side_bar: Option<Box<dyn SidebarController>>,
@@ -191,9 +193,9 @@ pub struct ViewState {
 }
 
 impl ViewState {
-    pub(crate) fn new(input: &dyn Input, model: &Model) -> Self {
+    pub(crate) fn new(input: &dyn Input, content: display::Data) -> Self {
         ViewState {
-            content: model.render(),
+            content,
             status: Status {
                 input: input.to_string(),
                 summary: String::new(),

@@ -6,8 +6,9 @@ use crate::{
 };
 
 mod cmd;
+mod display;
 mod input;
-pub mod json;
+mod json;
 mod model;
 mod run;
 mod session;

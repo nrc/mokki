@@ -147,12 +147,12 @@ impl SidebarController for HelpSidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{input::NoInput, model::Model};
+    use crate::input::NoInput;
 
     /// Run a command against the state of a session which has read nothing,
     /// as the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
-        let view_state = ViewState::new(&NoInput, &Model::new());
+        let view_state = ViewState::new(&NoInput, crate::display::Data::None);
         (command.exec)(State {}, view_state).unwrap()
     }
 
@@ -192,7 +192,7 @@ mod tests {
         for typed in ["exit", "e", "quit", "q"] {
             let cmd = parse(typed).unwrap().expect("a word is a command");
             let exec = Dispatcher {}.dispatch(cmd).unwrap();
-            let view_state = ViewState::new(&NoInput, &Model::new());
+            let view_state = ViewState::new(&NoInput, crate::display::Data::None);
             let (_, view) = exec(State {}, view_state).unwrap();
             assert!(view.terminate, "`{typed}` did not reach exit");
         }

@@ -21,7 +21,7 @@
 //! The command input is the only area which takes keyboard input; everything
 //! else is driven from there.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -30,10 +30,15 @@ use ratatui::crossterm::event::{
     KeyModifiers,
 };
 use ratatui::crossterm::execute;
-use ratatui::layout::Rect;
-use ratatui::widgets::Paragraph;
+use ratatui::layout::{Constraint, Margin, Rect};
+use ratatui::style::Stylize;
+use ratatui::text::Line;
+use ratatui::widgets::{
+    Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
+};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::display::{self, Data};
 use crate::session::{Session, View, ViewState};
 
 mod screen;
@@ -44,6 +49,74 @@ use wrap::wrap;
 
 /// The prompt drawn at the start of the command input.
 const PROMPT: &str = "> ";
+
+/// The columns left blank between one table column and the next.
+const COLUMN_GAP: u16 = 2;
+
+/// Which rows of a table are on show, for the panel's bottom border, or
+/// `None` when there is no row to name.
+///
+/// Counted from one, and inclusive at both ends: this is read against the rows
+/// on the screen, not used to index anything.
+fn scroll_label(offset: usize, visible: u16, total: usize) -> Option<String> {
+    if total == 0 {
+        return None;
+    }
+
+    // At least the row at the offset, however little room the panel has: a
+    // label which counted backwards would be worse than none.
+    let last = offset
+        .saturating_add(usize::from(visible))
+        .clamp(offset + 1, total);
+
+    Some(format!(" {}-{} of {} ", offset + 1, last, total))
+}
+
+/// How wide to draw each of a table's columns, in the width the panel has.
+///
+/// Every column asks for the widest thing in it, header included. When they do
+/// not all fit, no column is cut to less than the widest one which does: the
+/// same cap is put on all of them and lowered until the table fits, so the
+/// columns which lose room are the ones with most of it.
+///
+/// A table too wide even then -- more columns than the panel has columns -- is
+/// left to the renderer, which cuts it off at the right edge.
+fn column_widths(table: &display::Table, width: u16) -> impl Iterator<Item = u16> {
+    let mut natural: Vec<u16> = table
+        .headers
+        .iter()
+        .map(|header| text_width(header))
+        .collect();
+    for row in &table.rows {
+        // A row longer than the header row has no column to be drawn in, so
+        // the cells past the end are not measured either.
+        for (width, cell) in natural.iter_mut().zip(row) {
+            *width = (*width).max(text_width(cell));
+        }
+    }
+
+    let gaps = COLUMN_GAP.saturating_mul(natural.len().saturating_sub(1) as u16);
+    let room = u32::from(width.saturating_sub(gaps));
+    let total = |cap: u16| {
+        natural
+            .iter()
+            .map(|w| u32::from((*w).min(cap)))
+            .sum::<u32>()
+    };
+
+    let mut cap = natural.iter().copied().max().unwrap_or(0);
+    while cap > 1 && total(cap) > room {
+        cap -= 1;
+    }
+
+    natural.into_iter().map(move |w| w.min(cap))
+}
+
+/// The columns a cell takes, counted as the wrapping and the cursor count
+/// them: one per character.
+fn text_width(text: &str) -> u16 {
+    u16::try_from(text.chars().count()).unwrap_or(u16::MAX)
+}
 
 /// Report a terminal failure in the same shape as the errors found on startup.
 fn terminal_error(e: io::Error) -> Vec<String> {
@@ -68,6 +141,17 @@ pub struct Tui {
     previous: String,
     /// The completion being cycled through, while one is; see [`Cycle`].
     cycle: Option<Cycle>,
+    /// The first row of the main panel's table which is drawn: what the up and
+    /// down keys move.
+    scroll: usize,
+    /// How many rows of the table the last frame had room for, the header's
+    /// row not counted.
+    ///
+    /// Kept so that scrolling can stop with the last row at the foot of the
+    /// panel rather than run on into empty rows. Only drawing knows how tall
+    /// the panel is, and a frame is drawn before every key is read, so what it
+    /// leaves here is what the next key press works from.
+    body_height: Cell<u16>,
     /// What the session last said to draw; see [`Shown`].
     shown: RefCell<Shown>,
 }
@@ -79,10 +163,10 @@ pub struct Tui {
 /// in a `RefCell` because `invalidate` takes `&self`: the session calls it from
 /// inside `Session::handle_input`, so it is already locked and the view cannot
 /// take it again to reach a `&mut self`.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 struct Shown {
     /// The main panel's text.
-    content: String,
+    content: crate::display::Data,
     /// The status bar's border label.
     status_title: String,
     /// The status bar's text. Always there, unlike the side bar's: the bar is
@@ -97,6 +181,15 @@ struct Shown {
 }
 
 impl Shown {
+    /// How many rows the main panel has to show, which is none unless it is
+    /// showing a table.
+    fn rows(&self) -> usize {
+        match &self.content {
+            Data::Table(table) => table.rows.len(),
+            Data::Tree | Data::None => 0,
+        }
+    }
+
     fn new(state: &ViewState) -> Shown {
         Shown {
             content: state.content.clone(),
@@ -109,6 +202,18 @@ impl Shown {
             input_message: state.input_message.clone(),
         }
     }
+}
+
+/// How far one press of a scrolling key moves the main panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Scroll {
+    Up,
+    Down,
+    /// A whole panel's worth of rows, so that the row after the last one on
+    /// show becomes the first: nothing is stepped over, and nothing is read
+    /// twice.
+    PageUp,
+    PageDown,
 }
 
 /// The candidates from [`Session::complete`], and which of them is on show.
@@ -140,6 +245,8 @@ impl Tui {
             cursor: 0,
             previous: String::new(),
             cycle: None,
+            scroll: 0,
+            body_height: Cell::new(0),
             shown: RefCell::new(shown),
         }
     }
@@ -343,10 +450,7 @@ impl Tui {
         );
         // No title on the main panel: it is what the screen is for, and a label
         // would only spend part of the border saying so.
-        frame.render_widget(
-            Paragraph::new(shown.content.as_str()).block(panel_block()),
-            screen.main_panel,
-        );
+        self.draw_main(frame, screen.main_panel, &shown.content);
         // The side panel is labelled, since what is in it changes: the label is
         // the controller's own title, so a side bar names itself.
         if let Some((area, (title, text))) = screen.side_panel.zip(shown.side_bar.as_ref()) {
@@ -361,6 +465,108 @@ impl Tui {
         }
 
         self.draw_input(frame, screen.input);
+    }
+
+    /// Draw whatever the session has rendered into the main panel.
+    fn draw_main(&self, frame: &mut Frame, area: Rect, content: &Data) {
+        match content {
+            Data::Table(table) => self.draw_table(frame, area, table),
+            // todo the tree
+            Data::Tree | Data::None => {
+                self.body_height.set(0);
+                frame.render_widget(panel_block(), area);
+            }
+        }
+    }
+
+    /// Draw a table, with its header held still above the rows the scroll has
+    /// reached, and both marks of where in it those rows are.
+    fn draw_table(&self, frame: &mut Frame, area: Rect, table: &display::Table) {
+        let block = panel_block();
+        let inner = block.inner(area);
+        // One row of the panel goes to the header, which is drawn in place of
+        // the first row rather than above the panel: what is left is the body.
+        let visible = inner.height.saturating_sub(1);
+        self.body_height.set(visible);
+
+        // Clamped again here, and not only where the keys move it: the content
+        // can be replaced by a shorter table while the scroll stays where it
+        // was, which would otherwise leave the panel empty.
+        let total = table.rows.len();
+        let offset = self.scroll.min(total.saturating_sub(1));
+
+        // Which rows are on show, in the bottom border: the bar beside them
+        // says how far down the table they are, and this says which they are
+        // and how many there are in all.
+        let block = match scroll_label(offset, visible, total) {
+            Some(label) => block.title_bottom(Line::from(label).right_aligned()),
+            None => block,
+        };
+        frame.render_widget(block, area);
+
+        if inner.is_empty() {
+            return;
+        }
+
+        let widths = column_widths(table, inner.width).map(Constraint::Length);
+        let header = Row::new(table.headers.iter().map(String::as_str)).bold();
+        let rows = table
+            .rows
+            .iter()
+            .map(|row| Row::new(row.iter().map(String::as_str)));
+
+        let mut state = TableState::new().with_offset(offset);
+        frame.render_stateful_widget(
+            Table::new(rows, widths)
+                .header(header)
+                .column_spacing(COLUMN_GAP),
+            inner,
+            &mut state,
+        );
+
+        // Only when there is something to scroll: a bar which fills its whole
+        // track says nothing, and would draw a track down a panel which is
+        // showing everything it has.
+        if total > usize::from(visible) {
+            // Drawn into the right border, inset a row at each end so that the
+            // corners and the label along the bottom are left alone.
+            let mut state = ScrollbarState::new(total)
+                .position(offset)
+                .viewport_content_length(usize::from(visible));
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None),
+                area.inner(Margin::new(0, 1)),
+                &mut state,
+            );
+        }
+    }
+
+    /// Move the main panel up or down, as far as the table allows.
+    fn scroll_main(&mut self, by: Scroll) {
+        // A page is what the last frame had room for; a panel too short for
+        // even one row still moves by one, or the keys would do nothing at all.
+        let visible = usize::from(self.body_height.get()).max(1);
+        let (down, step) = match by {
+            Scroll::Up => (false, 1),
+            Scroll::Down => (true, 1),
+            Scroll::PageUp => (false, visible),
+            Scroll::PageDown => (true, visible),
+        };
+
+        if !down {
+            self.scroll = self.scroll.saturating_sub(step);
+            return;
+        }
+
+        // Down stops with the last row at the foot of the panel: scrolling on
+        // into rows which are not there would only empty the panel.
+        let rows = self.shown.borrow().rows();
+        self.scroll = self
+            .scroll
+            .saturating_add(step)
+            .min(rows.saturating_sub(visible));
     }
 
     fn draw_input(&self, frame: &mut Frame, area: Rect) {
@@ -512,6 +718,12 @@ impl Tui {
             KeyCode::Delete => self.delete(),
             KeyCode::Left => self.move_left(),
             KeyCode::Right => self.move_right(),
+            // The main panel is the only thing which scrolls, so the arrows
+            // and the page keys do not have to be aimed at it first.
+            KeyCode::Up => self.scroll_main(Scroll::Up),
+            KeyCode::Down => self.scroll_main(Scroll::Down),
+            KeyCode::PageUp => self.scroll_main(Scroll::PageUp),
+            KeyCode::PageDown => self.scroll_main(Scroll::PageDown),
             KeyCode::Enter => self.submit(),
             KeyCode::Tab => self.complete(),
             // Esc reaches the session only once nothing here has a use for it:
@@ -585,6 +797,10 @@ mod tests {
     use crate::model::Model;
     use crate::session::SidebarController;
 
+    /// The scrollbar's thumb, as ratatui draws it: what the tests look for to
+    /// tell a bar which is there from one which is not.
+    const THUMB: &str = "\u{2588}";
+
     /// A key press with no modifiers.
     fn press(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -632,6 +848,62 @@ mod tests {
         fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
     }
 
+    /// A table to draw, from headers and rows written out as strings.
+    fn table(headers: &[&str], rows: &[&[&str]]) -> Data {
+        Data::Table(display::Table {
+            headers: headers.iter().map(|h| (*h).to_owned()).collect(),
+            rows: rows
+                .iter()
+                .map(|row| row.iter().map(|c| (*c).to_owned()).collect())
+                .collect(),
+        })
+    }
+
+    /// A table of `count` rows, numbered so that a test can tell which of them
+    /// the panel is showing.
+    fn numbered(count: usize) -> Data {
+        let rows: Vec<Vec<String>> = (0..count).map(|i| vec![format!("row{i}")]).collect();
+        Data::Table(display::Table {
+            headers: vec!["head".to_owned()],
+            rows,
+        })
+    }
+
+    /// Put a table in the main panel, and tell the view, as a command would.
+    fn show_content(tui: &Tui, session: &Arc<Mutex<Session>>, content: Data) {
+        let mut session = session.lock().unwrap();
+        session.set_content(content);
+        tui.invalidate(session.view_state());
+    }
+
+    /// Put a table written out as strings in the main panel.
+    fn show_table(tui: &Tui, session: &Arc<Mutex<Session>>, headers: &[&str], rows: &[&[&str]]) {
+        show_content(tui, session, table(headers, rows));
+    }
+
+    /// The rows of the main panel, top to bottom, with the borders and the
+    /// padding taken off.
+    fn main_panel(tui: &Tui, width: u16, height: u16) -> Vec<String> {
+        let screen = Screen::new(Rect::new(0, 0, width, height), false);
+        let inner = panel_block().inner(screen.main_panel);
+        drawn(tui, width, height)
+            .lines()
+            .skip(usize::from(inner.y))
+            .take(usize::from(inner.height))
+            .map(|line| {
+                // Each row is drawn quoted; the border and the padding are one
+                // column each side of the text.
+                let row: Vec<char> = line.chars().collect();
+                let start = usize::from(inner.x) + 1;
+                row[start..start + usize::from(inner.width)]
+                    .iter()
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
     /// Show a side bar on the session, and tell the view about it, as running a
     /// command would.
     fn show_side_bar(
@@ -643,6 +915,16 @@ mod tests {
         let mut session = session.lock().unwrap();
         session.show_sidebar(Box::new(FakeSidebar { title, text }));
         tui.invalidate(session.view_state());
+    }
+
+    /// Draw a frame and then feed a key press, in the order the event loop
+    /// does them.
+    ///
+    /// Scrolling is clamped against the height of the last frame drawn, so a
+    /// key which arrives before anything has been drawn has no panel to go on.
+    fn press_after_drawing(tui: &mut Tui, code: KeyCode) {
+        drawn(tui, 40, 20);
+        tui.handle_event(press(code));
     }
 
     /// Feed key presses to a fresh [`Tui`], as the event loop would.
@@ -1126,11 +1408,13 @@ mod tests {
 
     #[test]
     fn invalidate_takes_the_content_for_the_main_panel() {
+        // 20 rows rather than 16: the main panel is what is left over, and at
+        // 16 it has room for the header and one row.
         let (tui, session) = bound();
-        session.lock().unwrap().set_content("one\ntwo");
-        tui.invalidate(session.lock().unwrap().view_state());
+        show_table(&tui, &session, &["head"], &[&["one"], &["two"]]);
 
-        let drawn = drawn(&tui, 40, 16);
+        let drawn = drawn(&tui, 40, 20);
+        assert!(drawn.contains("head"), "{drawn}");
         assert!(drawn.contains("one"), "{drawn}");
         assert!(drawn.contains("two"), "{drawn}");
     }
@@ -1141,10 +1425,274 @@ mod tests {
         // `invalidate` to fill the panels would show an empty screen until the
         // user typed something.
         let session = session();
-        session.lock().unwrap().set_content("already here");
+        session
+            .lock()
+            .unwrap()
+            .set_content(table(&["head"], &[&["already here"]]));
         let tui = Tui::new(Arc::clone(&session));
 
         assert!(drawn(&tui, 40, 16).contains("already here"));
+    }
+
+    /// The widths `column_widths` gives a table written out as strings, in the
+    /// width the panel has inside its border.
+    fn widths(headers: &[&str], rows: &[&[&str]], width: u16) -> Vec<u16> {
+        let Data::Table(table) = table(headers, rows) else {
+            unreachable!("`table` builds a table")
+        };
+        column_widths(&table, width).collect()
+    }
+
+    #[test]
+    fn every_column_asks_for_the_widest_thing_in_it() {
+        // Which is a cell in the first column and the header in the second.
+        assert_eq!(widths(&["time", "msg"], &[&["00:01", "up"]], 40), [5, 3]);
+    }
+
+    #[test]
+    fn the_column_with_the_most_room_is_the_one_which_gives_it_up() {
+        // 36 columns, less the 2 of the gap, leaves 34 to share. The narrow
+        // column is under the cap wherever the cap lands, so it keeps all 4
+        // and the wide one takes what is left.
+        let wide = "w".repeat(60);
+        assert_eq!(widths(&["a", "b"], &[&["1234", &wide]], 36), [4, 30]);
+    }
+
+    #[test]
+    fn a_panel_with_no_room_still_leaves_every_column_a_column() {
+        // The cap stops at one rather than at nothing: a column of no width
+        // would be a column the renderer draws nothing in at all.
+        let wide = "w".repeat(60);
+        assert_eq!(widths(&["a", "b"], &[&["1234", &wide]], 0), [1, 1]);
+    }
+
+    #[test]
+    fn a_table_with_no_columns_asks_for_no_widths() {
+        assert!(widths(&[], &[], 40).is_empty());
+    }
+
+    #[test]
+    fn a_table_is_drawn_with_its_header_over_its_rows() {
+        let (tui, session) = bound();
+        show_table(
+            &tui,
+            &session,
+            &["time", "message"],
+            &[&["00:01", "started"], &["00:02", "stopped"]],
+        );
+
+        // Two columns, each as wide as the widest thing in it, with a gap
+        // between them: `time` is five wide, `message` seven.
+        assert_eq!(
+            main_panel(&tui, 40, 20),
+            [
+                "time   message",
+                "00:01  started",
+                "00:02  stopped",
+                "",
+                "",
+                "",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_column_is_only_as_wide_as_it_has_to_be() {
+        let (tui, session) = bound();
+        show_table(&tui, &session, &["a", "b"], &[&["x", "yyyy"]]);
+
+        // The header names the column when the header is the widest thing in
+        // it, and a cell does when the cell is.
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["a  b", "x  yyyy"]);
+    }
+
+    #[test]
+    fn a_table_too_wide_for_the_panel_gives_up_its_widest_columns_first() {
+        // 40 columns leaves the panel 36, and the gap takes 2 of those: the
+        // narrow column keeps all 4 while the wide one is cut to 30.
+        let wide = "w".repeat(60);
+        let (tui, session) = bound();
+        show_table(&tui, &session, &["a", "b"], &[&["1234", &wide]]);
+
+        let rows = main_panel(&tui, 40, 20);
+        assert_eq!(rows[1], format!("1234  {}", "w".repeat(30)));
+    }
+
+    #[test]
+    fn the_arrows_scroll_the_rows_under_a_header_which_stays_put() {
+        // The panel holds a header and five rows at this size.
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+        assert_eq!(main_panel(&tui, 40, 20)[..3], ["head", "row0", "row1"]);
+
+        press_after_drawing(&mut tui, KeyCode::Down);
+        press_after_drawing(&mut tui, KeyCode::Down);
+        // The header is not a row, so it does not scroll away with them.
+        assert_eq!(main_panel(&tui, 40, 20)[..3], ["head", "row2", "row3"]);
+
+        press_after_drawing(&mut tui, KeyCode::Up);
+        assert_eq!(main_panel(&tui, 40, 20)[..3], ["head", "row1", "row2"]);
+    }
+
+    #[test]
+    fn scrolling_up_stops_at_the_first_row() {
+        // And keeps no debt: pressing up at the top must not have to be undone
+        // by as many presses of down before anything moves.
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+        for _ in 0..5 {
+            press_after_drawing(&mut tui, KeyCode::Up);
+        }
+        assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
+
+        press_after_drawing(&mut tui, KeyCode::Down);
+        assert_eq!(main_panel(&tui, 40, 20)[1], "row1");
+    }
+
+    #[test]
+    fn scrolling_down_stops_with_the_last_row_at_the_foot_of_the_panel() {
+        // Five rows fit, so the eight-row table stops with rows 3 to 7 shown
+        // rather than scrolling on into an empty panel.
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(8));
+        for _ in 0..20 {
+            press_after_drawing(&mut tui, KeyCode::Down);
+        }
+
+        let rows = main_panel(&tui, 40, 20);
+        assert_eq!(rows, ["head", "row3", "row4", "row5", "row6", "row7"]);
+    }
+
+    #[test]
+    fn a_table_which_fits_does_not_scroll_at_all() {
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(2));
+        press_after_drawing(&mut tui, KeyCode::Down);
+
+        assert_eq!(main_panel(&tui, 40, 20)[..3], ["head", "row0", "row1"]);
+    }
+
+    #[test]
+    fn a_shorter_table_is_shown_from_a_row_it_has() {
+        // The scroll is where the last table left it, which the new one may
+        // have no row at; the panel shows its last row rather than nothing.
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+        for _ in 0..10 {
+            press_after_drawing(&mut tui, KeyCode::Down);
+        }
+
+        show_content(&tui, &session, numbered(3));
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row2"]);
+    }
+
+    #[test]
+    fn the_page_keys_move_a_whole_panel_at_a_time() {
+        // Five rows fit, so a page down puts the row after the last one on
+        // show at the top: nothing is stepped over, and nothing is read twice.
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+
+        press_after_drawing(&mut tui, KeyCode::PageDown);
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row5"]);
+
+        press_after_drawing(&mut tui, KeyCode::PageDown);
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row10"]);
+
+        press_after_drawing(&mut tui, KeyCode::PageUp);
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row5"]);
+    }
+
+    #[test]
+    fn the_page_keys_stop_at_the_ends_like_the_arrows_do() {
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(8));
+        for _ in 0..5 {
+            press_after_drawing(&mut tui, KeyCode::PageDown);
+        }
+        // Eight rows and room for five: the last page is rows 4 to 8.
+        assert_eq!(main_panel(&tui, 40, 20)[1], "row3");
+
+        for _ in 0..5 {
+            press_after_drawing(&mut tui, KeyCode::PageUp);
+        }
+        assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
+    }
+
+    #[test]
+    fn the_bottom_border_says_which_rows_are_on_show() {
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+        assert!(drawn(&tui, 40, 20).contains("1-5 of 20"));
+
+        press_after_drawing(&mut tui, KeyCode::PageDown);
+        assert!(drawn(&tui, 40, 20).contains("6-10 of 20"));
+    }
+
+    #[test]
+    fn the_bar_is_drawn_only_when_there_is_more_than_the_panel_holds() {
+        // The thumb is what says where in the table the rows on show are; a
+        // table which is all on show has nowhere to say.
+        let (tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+        assert!(drawn(&tui, 40, 20).contains(THUMB), "no bar for 20 rows");
+
+        show_content(&tui, &session, numbered(3));
+        let drawn = drawn(&tui, 40, 20);
+        assert!(!drawn.contains(THUMB), "{drawn}");
+        // The count is still there: it is what says how many rows there are.
+        assert!(drawn.contains("1-3 of 3"), "{drawn}");
+    }
+
+    #[test]
+    fn an_empty_panel_is_left_unmarked() {
+        // Nothing to scroll and nothing to count, for a table with no rows in
+        // it and for the panels which are not tables at all.
+        let (tui, session) = bound();
+        for content in [table(&["head"], &[]), Data::Tree, Data::None] {
+            show_content(&tui, &session, content);
+            let drawn = drawn(&tui, 40, 20);
+            assert!(!drawn.contains(THUMB), "{drawn}");
+            assert!(!drawn.contains(" of "), "{drawn}");
+        }
+    }
+
+    #[test]
+    fn the_label_counts_the_rows_from_one_and_stops_at_the_last() {
+        // The last page is short, so the count has to end at the table rather
+        // than a panel's worth past the offset.
+        assert_eq!(scroll_label(0, 5, 20).unwrap(), " 1-5 of 20 ");
+        assert_eq!(scroll_label(15, 5, 20).unwrap(), " 16-20 of 20 ");
+        assert_eq!(scroll_label(18, 5, 20).unwrap(), " 19-20 of 20 ");
+        // A table which fits is still counted, so the total is always on show.
+        assert_eq!(scroll_label(0, 5, 3).unwrap(), " 1-3 of 3 ");
+        // No rows, nothing to say.
+        assert_eq!(scroll_label(0, 5, 0), None);
+        // A panel with no room for a row still names the row at the offset,
+        // rather than counting backwards from it.
+        assert_eq!(scroll_label(4, 0, 20).unwrap(), " 5-5 of 20 ");
+    }
+
+    #[test]
+    fn the_arrows_walk_the_candidates_rather_than_the_rows_while_cycling() {
+        // Both are bound to up and down, and the cycle has the keys first.
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+        tui.complete_with(candidates(&["exit", "export"]));
+
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(tui.input, "export");
+        assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
+    }
+
+    #[test]
+    fn nothing_is_drawn_in_the_main_panel_for_a_tree_or_for_nothing() {
+        // The tree is still to come; `None` is a session with nothing to show.
+        let (tui, session) = bound();
+        for content in [Data::Tree, Data::None] {
+            show_content(&tui, &session, content);
+            assert!(main_panel(&tui, 40, 20).iter().all(String::is_empty));
+        }
     }
 
     #[test]
@@ -1191,7 +1739,7 @@ mod tests {
     #[test]
     fn every_panel_keeps_a_space_between_its_border_and_its_text() {
         let (tui, session) = bound();
-        session.lock().unwrap().set_content("content");
+        show_table(&tui, &session, &["head"], &[&["content"]]);
         show_side_bar(&tui, &session, "help", "text");
         let mut tui = tui;
         tui.set_input("hello".to_owned());

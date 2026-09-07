@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -58,6 +60,7 @@ impl Event {
     }
 
     /// The conventional `message` field, if it is present and a string.
+    #[cfg(test)]
     pub fn message(&self) -> Option<&str> {
         self.fields().get("message")?.as_str()
     }
@@ -103,6 +106,18 @@ pub enum Level {
     Warn,
     #[serde(rename = "ERROR", alias = "error")]
     Error,
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Level::Trace => write!(f, "trace"),
+            Level::Debug => write!(f, "debug"),
+            Level::Info => write!(f, "info"),
+            Level::Warn => write!(f, "warn"),
+            Level::Error => write!(f, "error"),
+        }
+    }
 }
 
 #[cfg(test)]
