@@ -189,40 +189,40 @@ impl ViewState {
         self.status.message = StatusMessage::None;
     }
 
-     /// The main panel's text.
-     pub fn content(&self) -> &str {
-         &self.content
-     }
- 
-     /// The side bar to show, or `None` when there is none: the view shows its
-     /// side panel exactly when this is `Some`.
-     pub fn side_bar(&self) -> Option<&dyn SidebarController> {
-         self.side_bar.as_deref()
-     }
- 
-     /// An empty view state, for tests in other modules.
-     ///
-     /// [`ViewState::new`] cannot be used from a test yet: it renders the model,
-     /// and [`Model::render`] is still unimplemented.
-     #[cfg(test)]
-     pub(crate) fn stub() -> ViewState {
-         ViewState {
-             content: String::new(),
-             status: Status {
-                 input: String::new(),
-                 summary: String::new(),
-                 message: StatusMessage::None,
-             },
-             input_message: String::new(),
-             side_bar: None,
- 
-             shown_init_sidebar_msg: false,
-             terminate: false,
-         }
-     }
+    /// The main panel's text.
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    /// The side bar to show, or `None` when there is none: the view shows its
+    /// side panel exactly when this is `Some`.
+    pub fn side_bar(&self) -> Option<&dyn SidebarController> {
+        self.side_bar.as_deref()
+    }
+
+    /// An empty view state, for tests in other modules.
+    ///
+    /// [`ViewState::new`] cannot be used from a test yet: it renders the model,
+    /// and [`Model::render`] is still unimplemented.
+    #[cfg(test)]
+    pub(crate) fn stub() -> ViewState {
+        ViewState {
+            content: String::new(),
+            status: Status {
+                input: String::new(),
+                summary: String::new(),
+                message: StatusMessage::None,
+            },
+            input_message: String::new(),
+            side_bar: None,
+
+            shown_init_sidebar_msg: false,
+            terminate: false,
+        }
+    }
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Status {
     input: String,
     summary: String,
@@ -245,7 +245,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 enum StatusMessage {
     #[default]
     None,

@@ -35,7 +35,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::{Block, Padding, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::session::{Session, SidebarController, View, ViewState};
+use crate::session::{Session, SidebarController, Status, View, ViewState};
 
 /// Height of the status bar's text, in lines. The border is outside it, so
 /// the bar takes [`BORDER_HEIGHT`] rows more than this on the screen.
@@ -193,6 +193,9 @@ pub struct Tui {
 struct Shown {
     /// The main panel's text.
     content: String,
+    /// What the status bar says about the session. Always there, unlike the
+    /// side bar: the bar is drawn whether or not it has anything in it.
+    status: Status,
     /// The side bar, or `None` when there is none. The side panel is shown
     /// exactly when the session has one.
     side_bar: Option<SideBar>,
@@ -221,6 +224,7 @@ impl Shown {
     fn new(state: &ViewState) -> Shown {
         Shown {
             content: state.content.clone(),
+            status: state.status.clone(),
             side_bar: state.side_bar.as_deref().map(SideBar::new),
             terminate: state.terminate,
         }
@@ -441,8 +445,14 @@ impl Tui {
         let shown = self.shown.borrow();
         let screen = Screen::new(frame.area(), shown.side_bar.is_some());
 
-        // The status bar is still a placeholder; the panels below it are not.
-        frame.render_widget(panel_block().title("status"), screen.status_bar);
+        // Unwrapped, unlike the side bar: `Status::display` gives exactly the
+        // three lines the bar is tall, so wrapping a long one would push the
+        // lines below it off the bar altogether. A line too wide for the
+        // screen is truncated instead.
+        frame.render_widget(
+            Paragraph::new(shown.status.display()).block(panel_block().title(shown.status.title())),
+            screen.status_bar,
+        );
         // No title on the main panel: it is what the screen is for, and a label
         // would only spend part of the border saying so.
         frame.render_widget(
@@ -1271,6 +1281,31 @@ mod tests {
     }
 
     #[test]
+    fn the_status_bar_shows_what_the_session_s_status_says() {
+        // Both lines of it which have anything in them for a fresh session:
+        // the input it was started on, and the opening message.
+        let tui = tui();
+        let drawn = drawn(&tui, 80, 16);
+        assert!(drawn.contains("<- No input"), "{drawn}");
+        assert!(drawn.contains("Type `help` for help"), "{drawn}");
+    }
+
+    #[test]
+    fn invalidate_takes_the_status_as_well_as_the_content() {
+        // The status changes without the user typing anything into it -- here
+        // by a side bar being shown and hidden again -- so the bar has to be
+        // redrawn from each `invalidate`, not just taken once at startup.
+        let (tui, session) = bound();
+
+        show_side_bar(&tui, &session, "help", "the help text");
+        assert!(drawn(&tui, 80, 16).contains("<esc> to hide side bar"));
+
+        session.lock().unwrap().close();
+        tui.invalidate(session.lock().unwrap().view_state());
+        assert!(!drawn(&tui, 80, 16).contains("<esc> to hide side bar"));
+    }
+
+    #[test]
     fn invalidate_takes_the_content_for_the_main_panel() {
         let (tui, session) = bound();
         session.lock().unwrap().set_content("one\ntwo");
@@ -1309,11 +1344,19 @@ mod tests {
     fn drawing_shows_every_panel() {
         let (tui, session) = bound();
         let full_width = drawn(&tui, 40, 16);
-        assert!(full_width.contains("status"), "{full_width}");
+        // The status bar wears the session's own title.
+        assert!(full_width.contains("Sawmill"), "{full_width}");
         // Only the status bar and the side bar are labelled, so the borders
         // around the main panel and the command input carry no text at all.
-        assert!(!full_width.contains("main"), "{full_width}");
-        assert!(!full_width.contains("command"), "{full_width}");
+        // Looked for along the borders alone rather than anywhere on the
+        // screen: the status bar's opening message talks about commands.
+        let borders = full_width
+            .lines()
+            .filter(|line| line.contains('┌') || line.contains('└'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!borders.contains("main"), "{borders}");
+        assert!(!borders.contains("command"), "{borders}");
 
         // Both short enough for a side panel a quarter of 40 columns wide,
         // which is all this is looking at.
