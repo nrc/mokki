@@ -162,7 +162,8 @@ impl Model {
 
     // todo options/state
     pub fn render(&self) -> String {
-        todo!()
+        // todo
+        String::new()
     }
 
     /// Add one deserialized event, interning its spans, source file and thread.

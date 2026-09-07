@@ -31,6 +31,25 @@ pub trait Input: fmt::Display {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct NoInput;
+
+impl fmt::Display for NoInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "No input")
+    }
+}
+
+impl Input for NoInput {
+    fn refresh(&mut self) -> Result<(), Vec<String>> {
+        Ok(())
+    }
+
+    fn next_event(&mut self) -> Option<Event> {
+        None
+    }
+}
+
 impl<I: Input + ?Sized> Input for &mut I {
     fn refresh(&mut self) -> Result<(), Vec<String>> {
         (**self).refresh()

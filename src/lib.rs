@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    input::{CommandInput, FileInput, Input},
+    input::{CommandInput, FileInput, Input, NoInput},
     model::Model,
 };
 
@@ -33,13 +33,11 @@ impl Options {
     fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
-        match (self.input_files.is_empty(), self.cmd_line.is_some()) {
-            (true, false) => {
-                errors.push("expected either input files or a command line".to_owned())
-            }
-            (false, true) => errors
-                .push("expected either input files or a command line, but not both".to_owned()),
-            _ => {}
+        // Naming neither is allowed: the session opens on [`NoInput`] and waits
+        // for whatever is typed at the prompt. Naming both is still a mistake,
+        // since there is no order in which to read them.
+        if !self.input_files.is_empty() && self.cmd_line.is_some() {
+            errors.push("expected either input files or a command line, but not both".to_owned());
         }
 
         if errors.is_empty() {
@@ -49,8 +47,8 @@ impl Options {
         }
     }
 
-    /// Open whichever input the options describe: the listed files, or the
-    /// command line.
+    /// Open whichever input the options describe: the listed files, the
+    /// command line, or nothing at all.
     ///
     /// Opening happens here, before the TUI starts, because this is the last
     /// point at which a failure can be printed: an error reported once the TUI
@@ -60,6 +58,10 @@ impl Options {
     fn input(&self) -> Result<Box<dyn Input>, Vec<String>> {
         if let Some(cmd_line) = &self.cmd_line {
             Ok(Box::new(CommandInput::new(cmd_line)?))
+        } else if self.input_files.is_empty() {
+            // Nothing named, so nothing to read or to fail on -- an empty
+            // session, which a command typed at the prompt can still fill.
+            Ok(Box::new(NoInput))
         } else {
             // Strict: a file which cannot be read, or a line which is not a
             // tracing event, stops us here.
@@ -150,9 +152,10 @@ mod tests {
     }
 
     #[test]
-    fn neither_input_is_an_error() {
-        let errors = options(&[], None).validate().unwrap_err();
-        assert_eq!(errors, ["expected either input files or a command line"]);
+    fn neither_input_is_valid() {
+        // Starting with nothing to read is a way to use the tool, not a
+        // mistake: the session opens empty and waits to be told what to read.
+        assert!(options(&[], None).validate().is_ok());
     }
 
     #[test]
@@ -205,6 +208,22 @@ mod tests {
     }
 
     #[test]
+    fn no_input_opens_on_nothing() {
+        let input = options(&[], None).input().unwrap();
+        assert_eq!(input.to_string(), "No input");
+    }
+
+    #[test]
+    fn an_empty_input_gives_an_empty_model() {
+        // The whole startup path over `NoInput`: nothing to read is not an
+        // error anywhere along it.
+        let opts = options(&[], None);
+        opts.validate().unwrap();
+        let model = parse_input(&mut opts.input().unwrap());
+        assert_eq!(model.event_count(), 0);
+    }
+
+    #[test]
     fn a_command_line_is_run() {
         // `true` produces no events, which is enough: the input names the
         // command line it was given.
@@ -238,7 +257,6 @@ mod tests {
     fn run_tui_reports_invalid_options() {
         // Only the failing case can be run here: on valid options `run_tui`
         // takes over the terminal and waits for the user.
-        assert!(run_tui(options(&[], None)).is_err());
-        assert!(options(&["a.log"], None).validate().is_ok());
+        assert!(run_tui(options(&["a.log"], Some("cargo run"))).is_err());
     }
 }

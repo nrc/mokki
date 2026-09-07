@@ -12,7 +12,7 @@ impl Dispatcher {
             // todo better error message
             return Err(format!("{} possible matching commands", matched.len()));
         }
-        let matched = matched[1];
+        let matched = matched[0];
         // todo args
         Ok(matched.exec)
     }

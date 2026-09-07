@@ -79,11 +79,29 @@ impl Session {
         self.view_state.side_bar.is_some()
     }
 
+    /// What the view should be drawing.
+    ///
+    /// The view is handed this by [`View::invalidate`] whenever a command
+    /// changes it; this is for the times it has to ask, such as after a key
+    /// which changed the state without going through a command.
+    pub fn view_state(&self) -> &ViewState {
+        &self.view_state
+    }
+
+    /// Set the main panel's text, for tests in other modules.
+    ///
+    /// Only [`Model::render`] fills this in in earnest, and it is still
+    /// unimplemented.
+    #[cfg(test)]
+    pub(crate) fn set_content(&mut self, content: &str) {
+        self.view_state.content = content.to_owned();
+    }
+
     /// Whether the session has been asked to end, by `exit` or by ctrl-c.
     ///
-    /// The view checks this after every event: a command ends the program by
-    /// setting the flag, not by returning anything to the key which ran it.
-    // todo may not need this since should be able to use the state passed by invalidate?
+    /// The view does not need this any more -- it stops on the `terminate` it
+    /// is handed by [`View::invalidate`] -- so this is for anything else which
+    /// has to ask, such as a session file being written on the way out.
     pub fn terminated(&self) -> bool {
         self.view_state.terminate
     }
@@ -182,6 +200,17 @@ impl ViewState {
     fn hide_sidebar(&mut self) {
         self.side_bar = None;
         self.status.message = StatusMessage::None;
+    }
+
+    /// The main panel's text.
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    /// The side bar to show, or `None` when there is none: the view shows its
+    /// side panel exactly when this is `Some`.
+    pub fn side_bar(&self) -> Option<&dyn SidebarController> {
+        self.side_bar.as_deref()
     }
 
     /// An empty view state, for tests in other modules.

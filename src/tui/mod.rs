@@ -18,6 +18,7 @@
 //! The command input is the only area which takes keyboard input; everything
 //! else is driven from there.
 
+use std::cell::RefCell;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -63,10 +64,36 @@ pub struct Tui {
     cursor: usize,
     /// The completion being cycled through, while one is; see [`Cycle`].
     cycle: Option<Cycle>,
-    /// Whether the side panel is shown alongside the main panel.
-    side_panel: bool,
-    /// Set when the user asks to quit, which ends the event loop.
-    quit: bool,
+    /// What the session last said to draw; see [`Shown`].
+    shown: RefCell<Shown>,
+}
+
+/// The parts of a [`ViewState`] the TUI draws, as of the last
+/// [`View::invalidate`].
+///
+/// Copied out of the session rather than read from it while drawing, and held
+/// in a `RefCell` because `invalidate` takes `&self`: the session calls it from
+/// inside `Session::handle_input`, so it is already locked and the view cannot
+/// take it again to reach a `&mut self`.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Shown {
+    /// The main panel's text.
+    content: String,
+    /// The side bar's text, or `None` when there is no side bar. The side
+    /// panel is shown exactly when the session has one.
+    side_bar: Option<String>,
+    /// Set once the session has ended, which stops the event loop.
+    terminate: bool,
+}
+
+impl Shown {
+    fn new(state: &ViewState) -> Shown {
+        Shown {
+            content: state.content().to_owned(),
+            side_bar: state.side_bar().map(|bar| bar.display()),
+            terminate: state.terminate,
+        }
+    }
 }
 
 /// The candidates from [`Session::complete`], and which of them is on show.
@@ -87,13 +114,17 @@ struct Cycle {
 
 impl Tui {
     pub fn new(session: Arc<Mutex<Session>>) -> Tui {
+        // Taken now rather than left empty until the first command: the first
+        // frame is drawn before any event arrives, and the session already has
+        // the model it was built around.
+        let shown = Shown::new(session.lock().expect("session lock poisoned").view_state());
+
         Tui {
             session,
             input: String::new(),
             cursor: 0,
             cycle: None,
-            side_panel: false,
-            quit: false,
+            shown: RefCell::new(shown),
         }
     }
 
@@ -104,9 +135,14 @@ impl Tui {
         self.session.lock().expect("session lock poisoned")
     }
 
+    /// Whether the session has ended, which is the only way the loop stops.
+    fn terminated(&self) -> bool {
+        self.shown.borrow().terminate
+    }
+
     /// Draw, wait for an event, repeat, until the user quits.
     fn event_loop(&mut self, mut terminal: DefaultTerminal) -> io::Result<()> {
-        while !self.quit {
+        while !self.terminated() {
             terminal.draw(|frame| self.draw(frame))?;
             self.handle_event(event::read()?);
         }
@@ -270,20 +306,22 @@ impl Tui {
         }
     }
 
-    /// Show or hide the side panel.
-    #[allow(dead_code, reason = "no key is bound to this yet")]
-    fn toggle_side_panel(&mut self) {
-        self.side_panel = !self.side_panel;
-    }
-
     fn draw(&self, frame: &mut Frame) {
-        let screen = Screen::new(frame.area(), self.side_panel);
+        let shown = self.shown.borrow();
+        let screen = Screen::new(frame.area(), shown.side_bar.is_some());
 
-        // Placeholder contents; the panels have nothing to show yet.
+        // The status bar is still a placeholder; the panels below it are not.
         frame.render_widget(Block::bordered().title("status"), screen.status_bar);
-        frame.render_widget(Block::bordered().title("main"), screen.main_panel);
+        frame.render_widget(
+            Paragraph::new(shown.content.as_str()).block(Block::bordered().title("main")),
+            screen.main_panel,
+        );
         if let Some(area) = screen.side_panel {
-            frame.render_widget(Block::bordered().title("side"), area);
+            let side_bar = shown.side_bar.as_deref().unwrap_or_default();
+            frame.render_widget(
+                Paragraph::new(side_bar).block(Block::bordered().title("side")),
+                area,
+            );
         }
 
         self.draw_input(frame, screen.input);
@@ -340,18 +378,20 @@ impl Tui {
             _ => {}
         }
 
-        // A command ends the program by setting the session's terminate flag
-        // rather than by telling the key which ran it, so the loop has to ask.
-        let terminated = self.session().terminated();
-        self.quit |= terminated;
+        // Commands hand the view its new state through `invalidate`, but the
+        // keys handled here change the session without running one -- ctrl-c
+        // ends it, esc closes the side bar -- so the state is taken again
+        // after every event, through the same one place which reads it.
+        let session = self.session();
+        self.invalidate(session.view_state());
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.quit = true;
-            // The session records the exit as well, so anything watching it --
-            // a session file, another view -- sees the same ending as ctrl-c
-            // does through the `exit` command.
+            // Ending goes through the session rather than straight to a flag
+            // here, so that ctrl-c ends the program the same way the `exit`
+            // command does, and anything else watching the session -- a
+            // session file, another view -- sees the same ending.
             self.session().exit();
             return;
         }
@@ -405,10 +445,13 @@ impl Tui {
 }
 
 impl View for Tui {
-    fn invalidate(&self, _state: &ViewState) {
-        // Nothing to do: the event loop redraws everything on every pass, so
-        // there is no cached rendering here to throw away.
-        // todo draw from the state rather than from placeholders
+    /// Take a copy of everything the TUI draws from.
+    ///
+    /// Deliberately does not touch the session: this is called from inside
+    /// `Session::handle_input`, which holds the session's lock, so asking for
+    /// it here would deadlock.
+    fn invalidate(&self, state: &ViewState) {
+        *self.shown.borrow_mut() = Shown::new(state);
     }
 
     /// Run the TUI until the user quits.
@@ -502,10 +545,8 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::layout::Position;
 
-    use std::panic::{self, AssertUnwindSafe};
-
     use super::*;
-    use crate::cmd::HelpSidebar;
+    use crate::session::SidebarController;
 
     fn screen(width: u16, height: u16, side_panel: bool) -> Screen {
         Screen::new(Rect::new(0, 0, width, height), side_panel)
@@ -533,6 +574,25 @@ mod tests {
         bound().0
     }
 
+    /// A side bar with fixed contents, so that a test can see one drawn.
+    struct FakeSidebar(&'static str);
+
+    impl SidebarController for FakeSidebar {
+        fn display(&self) -> String {
+            self.0.to_owned()
+        }
+
+        fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
+    }
+
+    /// Show a side bar on the session, and tell the view about it, as running a
+    /// command would.
+    fn show_side_bar(tui: &Tui, session: &Arc<Mutex<Session>>, text: &'static str) {
+        let mut session = session.lock().unwrap();
+        session.show_sidebar(Box::new(FakeSidebar(text)));
+        tui.invalidate(session.view_state());
+    }
+
     /// Feed key presses to a fresh [`Tui`], as the event loop would.
     fn typed(codes: &[KeyCode]) -> Tui {
         let mut tui = tui();
@@ -552,20 +612,6 @@ mod tests {
     /// Candidates, as [`Session::complete`] would give them back.
     fn candidates(names: &[&str]) -> Vec<String> {
         names.iter().map(|&s| s.to_owned()).collect()
-    }
-
-    /// Check that something reached [`Session::handle_input`], rather than
-    /// returning.
-    ///
-    /// That method runs the line through [`crate::cmd::parse`], which is still
-    /// `todo!()`, so the panic is all a test can see of the key bound to it;
-    /// catching it leaves the [`Tui`] to be checked for what happened on the
-    /// way there.
-    fn reaches_the_session(f: impl FnOnce()) {
-        assert!(
-            panic::catch_unwind(AssertUnwindSafe(f)).is_err(),
-            "expected the session to be reached"
-        );
     }
 
     /// Draw a [`Tui`] into a terminal of the given size, and give back what it
@@ -670,8 +716,8 @@ mod tests {
             KeyCode::Home,
         ]);
         assert_eq!(tui.input, "a");
-        assert!(!tui.quit);
-        assert!(!tui.side_panel);
+        assert!(!tui.terminated());
+        assert!(tui.shown.borrow().side_bar.is_none());
     }
 
     #[test]
@@ -761,15 +807,19 @@ mod tests {
 
     #[test]
     fn enter_submits_the_line_to_the_session() {
-        let mut tui = tui();
+        let (mut tui, session) = bound();
         type_str(&mut tui, "help");
 
-        reaches_the_session(|| tui.handle_event(press(KeyCode::Enter)));
+        tui.handle_event(press(KeyCode::Enter));
 
         // Cleared before the session sees the line, so a redraw from inside
         // `handle_input` shows the next prompt rather than the line running.
         assert_eq!(tui.input, "");
         assert_eq!(tui.cursor, 0);
+        // The line ran, and what it did came back through `invalidate`
+        // rather than being read from the session afterwards.
+        assert!(session.lock().unwrap().has_sidebar());
+        assert!(tui.shown.borrow().side_bar.is_some());
     }
 
     #[test]
@@ -860,7 +910,7 @@ mod tests {
         session
             .lock()
             .unwrap()
-            .show_sidebar(Box::new(HelpSidebar::new()));
+            .show_sidebar(Box::new(FakeSidebar("help")));
         type_str(&mut tui, "help");
 
         tui.handle_event(press(KeyCode::Esc));
@@ -879,7 +929,7 @@ mod tests {
         session
             .lock()
             .unwrap()
-            .show_sidebar(Box::new(HelpSidebar::new()));
+            .show_sidebar(Box::new(FakeSidebar("help")));
         type_str(&mut tui, "e");
         tui.complete_with(candidates(&["exit", "export"]));
 
@@ -923,7 +973,7 @@ mod tests {
         let mut tui = tui();
         tui.handle_event(ctrl_c());
 
-        assert!(tui.quit);
+        assert!(tui.terminated());
         // The `c` is not also typed into the command input.
         assert_eq!(tui.input, "");
     }
@@ -934,10 +984,10 @@ mod tests {
         // finds out by asking the session after the event which ran it.
         let (mut tui, session) = bound();
         session.lock().unwrap().exit();
-        assert!(!tui.quit);
+        assert!(!tui.terminated());
 
         tui.handle_event(press(KeyCode::Char('a')));
-        assert!(tui.quit);
+        assert!(tui.terminated());
     }
 
     #[test]
@@ -948,7 +998,7 @@ mod tests {
         tui.handle_event(press(KeyCode::F(2)));
         tui.handle_event(Event::Resize(10, 10));
 
-        assert!(!tui.quit);
+        assert!(!tui.terminated());
     }
 
     #[test]
@@ -956,7 +1006,7 @@ mod tests {
         let (mut tui, session) = bound();
         tui.handle_event(ctrl_c());
 
-        assert!(tui.quit);
+        assert!(tui.terminated());
         assert!(session.lock().unwrap().terminated());
     }
 
@@ -969,7 +1019,7 @@ mod tests {
         }
 
         assert_eq!(tui.input, "");
-        assert!(!tui.quit);
+        assert!(!tui.terminated());
     }
 
     #[test]
@@ -998,26 +1048,65 @@ mod tests {
     }
 
     #[test]
-    fn the_side_panel_can_be_shown_and_hidden() {
-        let mut tui = tui();
-        assert!(!tui.side_panel);
+    fn the_side_panel_follows_the_session_s_side_bar() {
+        // The panel is not the view's to show or hide: it is there for as long
+        // as the session has a side bar to put in it.
+        let (tui, session) = bound();
+        assert!(tui.shown.borrow().side_bar.is_none());
 
-        tui.toggle_side_panel();
-        assert!(tui.side_panel);
-        tui.toggle_side_panel();
-        assert!(!tui.side_panel);
+        show_side_bar(&tui, &session, "help");
+        assert_eq!(tui.shown.borrow().side_bar.as_deref(), Some("help"));
+
+        session.lock().unwrap().close();
+        tui.invalidate(session.lock().unwrap().view_state());
+        assert!(tui.shown.borrow().side_bar.is_none());
+    }
+
+    #[test]
+    fn invalidate_takes_the_content_for_the_main_panel() {
+        let (tui, session) = bound();
+        session.lock().unwrap().set_content("one\ntwo");
+        tui.invalidate(session.lock().unwrap().view_state());
+
+        let drawn = drawn(&tui, 40, 16);
+        assert!(drawn.contains("one"), "{drawn}");
+        assert!(drawn.contains("two"), "{drawn}");
+    }
+
+    #[test]
+    fn invalidate_ends_the_loop_when_the_session_has_terminated() {
+        // The `exit` command sets the flag on the view state it hands back, so
+        // this is how the loop learns to stop.
+        let (tui, session) = bound();
+        assert!(!tui.terminated());
+
+        session.lock().unwrap().exit();
+        tui.invalidate(session.lock().unwrap().view_state());
+        assert!(tui.terminated());
+    }
+
+    #[test]
+    fn a_new_tui_shows_the_session_as_it_stands() {
+        // The first frame is drawn before any event, so waiting for an
+        // `invalidate` to fill the panels would show an empty screen until the
+        // user typed something.
+        let session = Arc::new(Mutex::new(Session::stub()));
+        session.lock().unwrap().set_content("already here");
+        let tui = Tui::new(Arc::clone(&session));
+
+        assert!(drawn(&tui, 40, 16).contains("already here"));
     }
 
     #[test]
     fn drawing_shows_every_panel() {
-        let mut tui = tui();
+        let (tui, session) = bound();
         let full_width = drawn(&tui, 40, 16);
         assert!(full_width.contains("status"), "{full_width}");
         assert!(full_width.contains("main"), "{full_width}");
         assert!(full_width.contains("command"), "{full_width}");
         assert!(!full_width.contains("side"), "{full_width}");
 
-        tui.toggle_side_panel();
+        show_side_bar(&tui, &session, "sidebar text");
         let with_side = drawn(&tui, 40, 16);
         assert!(with_side.contains("side"), "{with_side}");
     }
@@ -1091,8 +1180,8 @@ mod tests {
         let mut tui = tui();
         tui.set_input("a long command line".to_owned());
 
-        for side_panel in [false, true] {
-            tui.side_panel = side_panel;
+        for side_bar in [None, Some("side bar text".to_owned())] {
+            tui.shown.borrow_mut().side_bar = side_bar;
             for width in [1, 2, 10, 40] {
                 for height in [1, 3, 8, 16] {
                     drawn(&tui, width, height);
