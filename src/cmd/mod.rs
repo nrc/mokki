@@ -90,13 +90,20 @@ impl HelpSidebar {
 
     fn render() -> String {
         let mut result = String::new();
-        for c in &COMMANDS {}
+        for c in &COMMANDS {
+            result.push_str(&c.name);
+            result.push('\n');
+        }
 
         result
     }
 }
 
 impl SidebarController for HelpSidebar {
+    fn title(&self) -> String {
+        "help".to_owned()
+    }
+
     fn display(&self) -> String {
         self.text.clone()
     }
@@ -107,10 +114,13 @@ impl SidebarController for HelpSidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{input::NoInput, model::Model};
 
-    /// Run a command against empty state, as the dispatcher will.
+    /// Run a command against the state of a session which has read nothing,
+    /// as the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
-        (command.exec)(State {}, ViewState::stub()).unwrap()
+        let view_state = ViewState::new(&NoInput, &Model::new());
+        (command.exec)(State {}, view_state).unwrap()
     }
 
     #[test]

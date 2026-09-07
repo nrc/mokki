@@ -31,7 +31,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::session::{Session, View, ViewState};
+use crate::session::{Session, SidebarController, View, ViewState};
 
 /// Height of the status bar, in lines, borders included.
 const STATUS_BAR_HEIGHT: u16 = 3;
@@ -79,18 +79,35 @@ pub struct Tui {
 struct Shown {
     /// The main panel's text.
     content: String,
-    /// The side bar's text, or `None` when there is no side bar. The side
-    /// panel is shown exactly when the session has one.
-    side_bar: Option<String>,
+    /// The side bar, or `None` when there is none. The side panel is shown
+    /// exactly when the session has one.
+    side_bar: Option<SideBar>,
     /// Set once the session has ended, which stops the event loop.
     terminate: bool,
+}
+
+/// A side bar as the TUI draws it: what its controller calls itself, and what
+/// it has to say.
+#[derive(Debug, Clone, PartialEq)]
+struct SideBar {
+    title: String,
+    text: String,
+}
+
+impl SideBar {
+    fn new(controller: &dyn SidebarController) -> SideBar {
+        SideBar {
+            title: controller.title(),
+            text: controller.display(),
+        }
+    }
 }
 
 impl Shown {
     fn new(state: &ViewState) -> Shown {
         Shown {
-            content: state.content().to_owned(),
-            side_bar: state.side_bar().map(|bar| bar.display()),
+            content: state.content.clone(),
+            side_bar: state.side_bar.as_deref().map(SideBar::new),
             terminate: state.terminate,
         }
     }
@@ -312,14 +329,18 @@ impl Tui {
 
         // The status bar is still a placeholder; the panels below it are not.
         frame.render_widget(Block::bordered().title("status"), screen.status_bar);
+        // No title on the main panel: it is what the screen is for, and a label
+        // would only spend part of the border saying so.
         frame.render_widget(
-            Paragraph::new(shown.content.as_str()).block(Block::bordered().title("main")),
+            Paragraph::new(shown.content.as_str()).block(Block::bordered()),
             screen.main_panel,
         );
-        if let Some(area) = screen.side_panel {
-            let side_bar = shown.side_bar.as_deref().unwrap_or_default();
+        // The side panel is labelled, since what is in it changes: the label is
+        // the controller's own title, so a side bar names itself.
+        if let Some((area, side_bar)) = screen.side_panel.zip(shown.side_bar.as_ref()) {
             frame.render_widget(
-                Paragraph::new(side_bar).block(Block::bordered().title("side")),
+                Paragraph::new(side_bar.text.as_str())
+                    .block(Block::bordered().title(side_bar.title.as_str())),
                 area,
             );
         }
@@ -328,7 +349,9 @@ impl Tui {
     }
 
     fn draw_input(&self, frame: &mut Frame, area: Rect) {
-        let block = Block::bordered().title("command");
+        // Untitled, like the main panel: the prompt inside it already says what
+        // it is.
+        let block = Block::bordered();
         let inner = block.inner(area);
         frame.render_widget(block, area);
         frame.render_widget(Paragraph::new(format!("{PROMPT}{}", self.input)), inner);
@@ -546,6 +569,8 @@ mod tests {
     use ratatui::layout::Position;
 
     use super::*;
+    use crate::input::NoInput;
+    use crate::model::Model;
     use crate::session::SidebarController;
 
     fn screen(width: u16, height: u16, side_panel: bool) -> Screen {
@@ -562,10 +587,16 @@ mod tests {
         Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
     }
 
+    /// A session which has read nothing, as one started with no input files
+    /// and no command line.
+    fn session() -> Arc<Mutex<Session>> {
+        Arc::new(Mutex::new(Session::new(&NoInput, Model::new())))
+    }
+
     /// A [`Tui`] over an empty session, and that session, so a test can look at
     /// both sides of the seam.
     fn bound() -> (Tui, Arc<Mutex<Session>>) {
-        let session = Arc::new(Mutex::new(Session::stub()));
+        let session = session();
         (Tui::new(Arc::clone(&session)), session)
     }
 
@@ -574,12 +605,20 @@ mod tests {
         bound().0
     }
 
-    /// A side bar with fixed contents, so that a test can see one drawn.
-    struct FakeSidebar(&'static str);
+    /// A side bar with a fixed title and contents, so that a test can see one
+    /// drawn.
+    struct FakeSidebar {
+        title: &'static str,
+        text: &'static str,
+    }
 
     impl SidebarController for FakeSidebar {
+        fn title(&self) -> String {
+            self.title.to_owned()
+        }
+
         fn display(&self) -> String {
-            self.0.to_owned()
+            self.text.to_owned()
         }
 
         fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
@@ -587,9 +626,14 @@ mod tests {
 
     /// Show a side bar on the session, and tell the view about it, as running a
     /// command would.
-    fn show_side_bar(tui: &Tui, session: &Arc<Mutex<Session>>, text: &'static str) {
+    fn show_side_bar(
+        tui: &Tui,
+        session: &Arc<Mutex<Session>>,
+        title: &'static str,
+        text: &'static str,
+    ) {
         let mut session = session.lock().unwrap();
-        session.show_sidebar(Box::new(FakeSidebar(text)));
+        session.show_sidebar(Box::new(FakeSidebar { title, text }));
         tui.invalidate(session.view_state());
     }
 
@@ -907,10 +951,10 @@ mod tests {
     #[test]
     fn esc_closes_the_side_bar() {
         let (mut tui, session) = bound();
-        session
-            .lock()
-            .unwrap()
-            .show_sidebar(Box::new(FakeSidebar("help")));
+        session.lock().unwrap().show_sidebar(Box::new(FakeSidebar {
+            title: "help",
+            text: "the help text",
+        }));
         type_str(&mut tui, "help");
 
         tui.handle_event(press(KeyCode::Esc));
@@ -926,10 +970,10 @@ mod tests {
         // Cycling has its own use for esc -- putting back the text a candidate
         // replaced -- and that use comes first, so the side bar stays open.
         let (mut tui, session) = bound();
-        session
-            .lock()
-            .unwrap()
-            .show_sidebar(Box::new(FakeSidebar("help")));
+        session.lock().unwrap().show_sidebar(Box::new(FakeSidebar {
+            title: "help",
+            text: "the help text",
+        }));
         type_str(&mut tui, "e");
         tui.complete_with(candidates(&["exit", "export"]));
 
@@ -979,9 +1023,22 @@ mod tests {
     }
 
     #[test]
+    fn the_exit_command_ends_the_loop() {
+        // The command's flag reaches the view through `invalidate`, which the
+        // session calls while it is still handling the line.
+        let (mut tui, _session) = bound();
+        type_str(&mut tui, "exit");
+        assert!(!tui.terminated());
+
+        tui.handle_event(press(KeyCode::Enter));
+        assert!(tui.terminated());
+    }
+
+    #[test]
     fn a_terminated_session_ends_the_loop() {
-        // The `exit` command sets the flag and nothing else, so the loop only
-        // finds out by asking the session after the event which ran it.
+        // A session which ended without a command to invalidate the view --
+        // reloaded that way, or ended by something else holding it -- is only
+        // noticed when the view takes its state after the next event.
         let (mut tui, session) = bound();
         session.lock().unwrap().exit();
         assert!(!tui.terminated());
@@ -1054,8 +1111,14 @@ mod tests {
         let (tui, session) = bound();
         assert!(tui.shown.borrow().side_bar.is_none());
 
-        show_side_bar(&tui, &session, "help");
-        assert_eq!(tui.shown.borrow().side_bar.as_deref(), Some("help"));
+        show_side_bar(&tui, &session, "help", "the help text");
+        assert_eq!(
+            tui.shown.borrow().side_bar,
+            Some(SideBar {
+                title: "help".to_owned(),
+                text: "the help text".to_owned(),
+            })
+        );
 
         session.lock().unwrap().close();
         tui.invalidate(session.lock().unwrap().view_state());
@@ -1090,7 +1153,7 @@ mod tests {
         // The first frame is drawn before any event, so waiting for an
         // `invalidate` to fill the panels would show an empty screen until the
         // user typed something.
-        let session = Arc::new(Mutex::new(Session::stub()));
+        let session = session();
         session.lock().unwrap().set_content("already here");
         let tui = Tui::new(Arc::clone(&session));
 
@@ -1102,13 +1165,19 @@ mod tests {
         let (tui, session) = bound();
         let full_width = drawn(&tui, 40, 16);
         assert!(full_width.contains("status"), "{full_width}");
-        assert!(full_width.contains("main"), "{full_width}");
-        assert!(full_width.contains("command"), "{full_width}");
-        assert!(!full_width.contains("side"), "{full_width}");
+        // Only the status bar and the side bar are labelled, so the borders
+        // around the main panel and the command input carry no text at all.
+        assert!(!full_width.contains("main"), "{full_width}");
+        assert!(!full_width.contains("command"), "{full_width}");
 
-        show_side_bar(&tui, &session, "sidebar text");
+        // Both short enough for a side panel a quarter of 40 columns wide,
+        // which is all this is looking at.
+        show_side_bar(&tui, &session, "help", "text");
         let with_side = drawn(&tui, 40, 16);
-        assert!(with_side.contains("side"), "{with_side}");
+        // The side panel wears the controller's own title, and shows what the
+        // controller displays.
+        assert!(with_side.contains("help"), "{with_side}");
+        assert!(with_side.contains("text"), "{with_side}");
     }
 
     #[test]
@@ -1180,7 +1249,12 @@ mod tests {
         let mut tui = tui();
         tui.set_input("a long command line".to_owned());
 
-        for side_bar in [None, Some("side bar text".to_owned())] {
+        let side_bar = SideBar {
+            // Longer than the panel is wide, so the title is squeezed too.
+            title: "a long side bar title".to_owned(),
+            text: "side bar text".to_owned(),
+        };
+        for side_bar in [None, Some(side_bar)] {
             tui.shown.borrow_mut().side_bar = side_bar;
             for width in [1, 2, 10, 40] {
                 for height in [1, 3, 8, 16] {

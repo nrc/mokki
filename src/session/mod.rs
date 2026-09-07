@@ -44,7 +44,7 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(input: &dyn Input, model: Model) -> Self {
+    pub(crate) fn new(input: &dyn Input, model: Model) -> Self {
         Session {
             state: State {},
             view_state: ViewState::new(input, &model),
@@ -65,11 +65,13 @@ impl Session {
 
     /// Show a side bar, for tests in other modules.
     ///
-    /// Nothing shows one this way in earnest: the commands which do take the
-    /// view state by value and hand it back, which only the dispatcher can.
+    /// The `help` command shows one for real, and a test can run it, but
+    /// [`HelpSidebar`](crate::cmd::HelpSidebar) renders nothing yet -- so a
+    /// test which needs to see side bar text has to supply its own.
     #[cfg(test)]
     pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
-        let view_state = std::mem::replace(&mut self.view_state, ViewState::stub());
+        let empty = ViewState::new(&crate::input::NoInput, &Model::new());
+        let view_state = std::mem::replace(&mut self.view_state, empty);
         self.view_state = view_state.show_sidebar(sidebar);
     }
 
@@ -90,8 +92,8 @@ impl Session {
 
     /// Set the main panel's text, for tests in other modules.
     ///
-    /// Only [`Model::render`] fills this in in earnest, and it is still
-    /// unimplemented.
+    /// Only [`Model::render`] fills this in in earnest, and it still renders
+    /// nothing, so a test with something to draw has to put it here.
     #[cfg(test)]
     pub(crate) fn set_content(&mut self, content: &str) {
         self.view_state.content = content.to_owned();
@@ -104,21 +106,6 @@ impl Session {
     /// has to ask, such as a session file being written on the way out.
     pub fn terminated(&self) -> bool {
         self.view_state.terminate
-    }
-
-    /// A session over an empty model, for tests in other modules.
-    ///
-    /// [`Session::new`] cannot be used from a test yet: it renders the model,
-    /// and [`Model::render`] is still unimplemented.
-    #[cfg(test)]
-    pub(crate) fn stub() -> Session {
-        Session {
-            state: State {},
-            view_state: ViewState::stub(),
-            history: History::default(),
-            model: Model::new(),
-            commands: Dispatcher {},
-        }
     }
 
     pub fn handle_input(&mut self, input: &str, view: &dyn View) {
@@ -161,17 +148,17 @@ pub struct State {
 
 #[derive(Default)]
 pub struct ViewState {
-    content: String,
+    pub content: String,
     pub status: Status,
     input_message: String,
-    side_bar: Option<Box<dyn SidebarController>>,
+    pub side_bar: Option<Box<dyn SidebarController>>,
 
     shown_init_sidebar_msg: bool,
     pub terminate: bool,
 }
 
 impl ViewState {
-    fn new(input: &dyn Input, model: &Model) -> Self {
+    pub(crate) fn new(input: &dyn Input, model: &Model) -> Self {
         ViewState {
             content: model.render(),
             status: Status {
@@ -202,37 +189,37 @@ impl ViewState {
         self.status.message = StatusMessage::None;
     }
 
-    /// The main panel's text.
-    pub fn content(&self) -> &str {
-        &self.content
-    }
-
-    /// The side bar to show, or `None` when there is none: the view shows its
-    /// side panel exactly when this is `Some`.
-    pub fn side_bar(&self) -> Option<&dyn SidebarController> {
-        self.side_bar.as_deref()
-    }
-
-    /// An empty view state, for tests in other modules.
-    ///
-    /// [`ViewState::new`] cannot be used from a test yet: it renders the model,
-    /// and [`Model::render`] is still unimplemented.
-    #[cfg(test)]
-    pub(crate) fn stub() -> ViewState {
-        ViewState {
-            content: String::new(),
-            status: Status {
-                input: String::new(),
-                summary: String::new(),
-                message: StatusMessage::None,
-            },
-            input_message: String::new(),
-            side_bar: None,
-
-            shown_init_sidebar_msg: false,
-            terminate: false,
-        }
-    }
+     /// The main panel's text.
+     pub fn content(&self) -> &str {
+         &self.content
+     }
+ 
+     /// The side bar to show, or `None` when there is none: the view shows its
+     /// side panel exactly when this is `Some`.
+     pub fn side_bar(&self) -> Option<&dyn SidebarController> {
+         self.side_bar.as_deref()
+     }
+ 
+     /// An empty view state, for tests in other modules.
+     ///
+     /// [`ViewState::new`] cannot be used from a test yet: it renders the model,
+     /// and [`Model::render`] is still unimplemented.
+     #[cfg(test)]
+     pub(crate) fn stub() -> ViewState {
+         ViewState {
+             content: String::new(),
+             status: Status {
+                 input: String::new(),
+                 summary: String::new(),
+                 message: StatusMessage::None,
+             },
+             input_message: String::new(),
+             side_bar: None,
+ 
+             shown_init_sidebar_msg: false,
+             terminate: false,
+         }
+     }
 }
 
 #[derive(Clone, Default)]
@@ -299,6 +286,7 @@ pub trait View {
 /// `Send`, as everything reachable from a [`Session`] has to be: the session is
 /// shared with the view behind an `Arc<Mutex<..>>`.
 pub trait SidebarController: Send {
+    fn title(&self) -> String;
     fn display(&self) -> String;
     fn on_press(&mut self, c: char, session: &mut Session, view: &dyn View);
 }

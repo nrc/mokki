@@ -85,8 +85,8 @@ mod tests {
 
     #[test]
     fn no_text_gives_neither_input() {
-        // `run_tui` rejects this; the conversion itself must not invent an
-        // empty command line for it to reject as a command line instead.
+        // `run_tui` opens on nothing at all; the conversion must not invent an
+        // empty command line for it to run instead.
         let opts = options(&[]);
         assert!(opts.input_files.is_empty());
         assert_eq!(opts.cmd_line, None);

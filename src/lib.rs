@@ -214,13 +214,12 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_input_gives_an_empty_model() {
-        // The whole startup path over `NoInput`: nothing to read is not an
-        // error anywhere along it.
+    fn a_runtime_is_built_from_options_with_no_input() {
+        // The whole startup path, stopping just short of taking the terminal:
+        // nothing to read is not an error anywhere along it.
         let opts = options(&[], None);
         opts.validate().unwrap();
-        let model = parse_input(&mut opts.input().unwrap());
-        assert_eq!(model.event_count(), 0);
+        assert!(session::Runtime::init(opts).is_ok());
     }
 
     #[test]
