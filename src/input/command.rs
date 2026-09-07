@@ -7,6 +7,7 @@ use std::thread;
 
 use super::Input;
 use crate::json::Event;
+use crate::unless_errors;
 
 /// Runs a command and reads events from its output as they arrive.
 ///
@@ -120,12 +121,7 @@ fn spawn_reader(pipe: impl Read + Send + 'static, name: &str, sender: Sender<Mes
 
 impl Input for CommandInput {
     fn refresh(&mut self) -> Result<(), Vec<String>> {
-        let errors = self.drain();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        unless_errors((), self.drain())
     }
 
     fn next_event(&mut self) -> Option<Event> {

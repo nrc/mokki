@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::Input;
 use crate::json::Event;
+use crate::unless_errors;
 
 /// Reads events from a fixed set of files, merged into a single sequence.
 ///
@@ -27,11 +28,7 @@ impl FileInput {
     /// [`new_lossy`]: FileInput::new_lossy
     pub fn new(paths: Vec<PathBuf>) -> Result<FileInput, Vec<String>> {
         let (input, errors) = FileInput::new_lossy(paths);
-        if errors.is_empty() {
-            Ok(input)
-        } else {
-            Err(errors)
-        }
+        unless_errors(input, errors)
     }
 
     /// Like [`new`](FileInput::new), but hands back the input alongside any
@@ -99,12 +96,7 @@ fn parse_file(path: &Path, contents: &str, events: &mut Vec<Event>, errors: &mut
 
 impl Input for FileInput {
     fn refresh(&mut self) -> Result<(), Vec<String>> {
-        let errors = self.reread();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        unless_errors((), self.reread())
     }
 
     fn next_event(&mut self) -> Option<Event> {

@@ -1,30 +1,47 @@
+use std::sync::LazyLock;
+
 use crate::session::{Session, SidebarController, State, View, ViewState};
 
 pub struct Dispatcher {}
 
 impl Dispatcher {
+    /// Find the one command a parsed line names, by its name or an alias.
+    ///
+    /// Matching on a prefix means a short word can name more than one command;
+    /// which ones is what the user has to know to type more, so the error
+    /// lists them rather than counting them.
     pub fn dispatch(&self, cmd: ParsedCmd) -> Result<CmdFn, String> {
         let matched: Vec<_> = COMMANDS.iter().filter(|c| c.matches(&cmd.name)).collect();
-        if matched.len() != 1 {
-            // todo better error message
-            return Err(format!("{} possible matching commands", matched.len()));
-        }
-        let matched = matched[0];
         // todo args
-        Ok(matched.exec)
+        match matched.as_slice() {
+            [command] => Ok(command.exec),
+            [] => Err(format!("no command matches `{}`", cmd.name)),
+            _ => {
+                let names: Vec<_> = matched.iter().map(|c| c.name).collect();
+                Err(format!(
+                    "`{}` could be any of: {}",
+                    cmd.name,
+                    names.join(", ")
+                ))
+            }
+        }
     }
 }
 
-pub fn parse(input: &str) -> Result<ParsedCmd, Vec<String>> {
+/// Read a typed line as a command, or `None` when there is no command in it.
+///
+/// A blank line is not a mistake to report -- pressing enter at an empty
+/// prompt is how a user looks at what is already on the screen -- so it comes
+/// back as `None` rather than as an error.
+pub fn parse(input: &str) -> Result<Option<ParsedCmd>, Vec<String>> {
     let input = input.trim();
     match input.split_whitespace().next() {
         // todo args, shortcut names
-        Some(s) => Ok(ParsedCmd {
+        Some(s) => Ok(Some(ParsedCmd {
             name: s.to_owned(),
             args: Vec::new(),
-        }),
-        // todo handle empty lines without error
-        None => Err(vec!["No command specified".to_owned()]),
+        })),
+        None => Ok(None),
     }
 }
 
@@ -44,7 +61,7 @@ struct Command {
     aliases: &'static [&'static str],
     help: &'static str,
     exec: CmdFn,
-    // todo args & signature
+    // todo args & signature help
 }
 
 const COMMANDS: [Command; 2] = [Command::help(), Command::exit()];
@@ -57,8 +74,10 @@ impl Command {
     }
 
     const fn help() -> Self {
-        fn show_help(state: State, view: ViewState) -> Result<(State, ViewState), String> {
-            Ok((state, view.show_sidebar(Box::new(HelpSidebar::new()))))
+        fn show_help(state: State, mut view: ViewState) -> Result<(State, ViewState), String> {
+            view.show_sidebar(Box::new(HelpSidebar::new()));
+
+            Ok((state, view))
         }
 
         Command {
@@ -85,15 +104,15 @@ impl Command {
     }
 }
 
-pub struct HelpSidebar {
-    text: String,
-}
+/// The help text, rendered by the first side bar to ask for it and kept for
+/// the rest of the run.
+static HELP_TEXT: LazyLock<String> = LazyLock::new(HelpSidebar::render);
+
+pub struct HelpSidebar;
 
 impl HelpSidebar {
     pub fn new() -> Self {
-        HelpSidebar {
-            text: Self::render(),
-        }
+        HelpSidebar
     }
 
     fn render() -> String {
@@ -119,7 +138,7 @@ impl SidebarController for HelpSidebar {
     }
 
     fn display(&self) -> String {
-        self.text.clone()
+        HELP_TEXT.clone()
     }
 
     fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
@@ -171,11 +190,49 @@ mod tests {
         // `q` is a prefix of no command name at all; it only reaches `exit`
         // through the alias.
         for typed in ["exit", "e", "quit", "q"] {
-            let cmd = parse(typed).unwrap();
+            let cmd = parse(typed).unwrap().expect("a word is a command");
             let exec = Dispatcher {}.dispatch(cmd).unwrap();
             let view_state = ViewState::new(&NoInput, &Model::new());
             let (_, view) = exec(State {}, view_state).unwrap();
             assert!(view.terminate, "`{typed}` did not reach exit");
+        }
+    }
+
+    #[test]
+    fn a_line_with_no_command_in_it_parses_as_nothing() {
+        // Enter at an empty prompt, or on a line of spaces: there is nothing
+        // to run, and nothing the user did wrong.
+        for typed in ["", "   ", "\t "] {
+            assert!(parse(typed).unwrap().is_none(), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_which_names_no_command_is_reported_with_the_word() {
+        // A command is a function, which is not `Debug`, so the error comes
+        // out by pattern rather than through `unwrap_err`.
+        let cmd = parse("zzz").unwrap().unwrap();
+        let Err(error) = Dispatcher {}.dispatch(cmd) else {
+            panic!("`zzz` names no command");
+        };
+        assert_eq!(error, "no command matches `zzz`");
+    }
+
+    #[test]
+    fn a_word_which_names_several_commands_lists_them() {
+        // The empty name is a prefix of every command, which is the only way
+        // to be ambiguous while no two commands share a prefix. It cannot be
+        // typed -- `parse` gives back nothing for a blank line -- so the
+        // command is built here rather than parsed.
+        let cmd = ParsedCmd {
+            name: String::new(),
+            args: Vec::new(),
+        };
+        let Err(error) = Dispatcher {}.dispatch(cmd) else {
+            panic!("the empty name matches every command");
+        };
+        for command in &COMMANDS {
+            assert!(error.contains(command.name), "{error}");
         }
     }
 

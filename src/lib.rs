@@ -29,6 +29,18 @@ pub struct Options {
     pub session_file: Option<PathBuf>,
 }
 
+/// `Ok(value)`, unless problems were collected on the way to it.
+///
+/// Every path which can fail here gathers all of its problems rather than
+/// stopping at the first, so every one of them ends this way.
+fn unless_errors<T>(value: T, errors: Vec<String>) -> Result<T, Vec<String>> {
+    if errors.is_empty() {
+        Ok(value)
+    } else {
+        Err(errors)
+    }
+}
+
 impl Options {
     fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
@@ -40,11 +52,7 @@ impl Options {
             errors.push("expected either input files or a command line, but not both".to_owned());
         }
 
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        unless_errors((), errors)
     }
 
     /// Open whichever input the options describe: the listed files, the
@@ -139,6 +147,13 @@ mod tests {
             cmd_line: cmd_line.map(str::to_owned),
             session_file: None,
         }
+    }
+
+    #[test]
+    fn a_result_is_ok_only_when_nothing_was_collected() {
+        assert_eq!(unless_errors(1, Vec::new()), Ok(1));
+        let bad = vec!["broken".to_owned()];
+        assert_eq!(unless_errors(1, bad.clone()), Err(bad));
     }
 
     #[test]

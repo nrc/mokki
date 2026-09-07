@@ -70,9 +70,7 @@ impl Session {
     /// test which needs to see side bar text has to supply its own.
     #[cfg(test)]
     pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
-        let empty = ViewState::new(&crate::input::NoInput, &Model::new());
-        let view_state = std::mem::replace(&mut self.view_state, empty);
-        self.view_state = view_state.show_sidebar(sidebar);
+        self.view_state.show_sidebar(sidebar);
     }
 
     /// Whether a side bar is shown, for tests in other modules.
@@ -109,23 +107,48 @@ impl Session {
     }
 
     pub fn handle_input(&mut self, input: &str, view: &dyn View) {
-        //todo handle errors
-        let command = crate::cmd::parse(input).unwrap();
+        let command = match crate::cmd::parse(input) {
+            // A blank line: nothing to run, and nothing to say about it.
+            Ok(None) => return,
+            Ok(Some(command)) => command,
+            Err(errors) => return self.fail(errors.join("; "), view),
+        };
+
+        let f = match self.commands.dispatch(command) {
+            Ok(f) => f,
+            Err(e) => return self.fail(e, view),
+        };
 
         self.history.states.push(self.state.clone());
+        self.view_state.status.message = StatusMessage::None;
 
-        //todo handle errors
-        let f = self.commands.dispatch(command).unwrap();
-        let (state, view_state) = f(take(&mut self.state), take(&mut self.view_state)).unwrap();
-        self.state = state;
-        self.view_state = view_state;
-        self.view_state.content = self.model.render();
+        match f(take(&mut self.state), take(&mut self.view_state)) {
+            Ok((state, view_state)) => {
+                self.state = state;
+                self.view_state = view_state;
+                self.view_state.content = self.model.render();
+                view.invalidate(&self.view_state);
+            }
+            Err(e) => {
+                // todo restore view_state
+                self.state = self.history.states.pop().unwrap_or_default();
+                self.fail(e, view);
+            }
+        }
+    }
 
+    /// Put a problem where the user will see it: the status bar, on the next
+    /// draw.
+    fn fail(&mut self, message: String, view: &dyn View) {
+        // todo report errors better
+        self.view_state.status.message = StatusMessage::Error(message);
         view.invalidate(&self.view_state);
     }
 
     pub fn complete(&mut self, input: &str) -> Vec<String> {
-        let command = crate::cmd::parse(input).unwrap();
+        let Ok(command) = crate::cmd::parse(input) else {
+            return vec![];
+        };
         // todo
         vec![]
     }
@@ -174,51 +197,17 @@ impl ViewState {
         }
     }
 
-    pub(crate) fn show_sidebar(mut self, sidebar: Box<dyn SidebarController>) -> Self {
+    pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
         self.side_bar = Some(sidebar);
         if !self.shown_init_sidebar_msg {
             self.status.message = StatusMessage::InitSidebar;
             self.shown_init_sidebar_msg = true;
         }
-
-        self
     }
 
     fn hide_sidebar(&mut self) {
         self.side_bar = None;
         self.status.message = StatusMessage::None;
-    }
-
-    /// The main panel's text.
-    pub fn content(&self) -> &str {
-        &self.content
-    }
-
-    /// The side bar to show, or `None` when there is none: the view shows its
-    /// side panel exactly when this is `Some`.
-    pub fn side_bar(&self) -> Option<&dyn SidebarController> {
-        self.side_bar.as_deref()
-    }
-
-    /// An empty view state, for tests in other modules.
-    ///
-    /// [`ViewState::new`] cannot be used from a test yet: it renders the model,
-    /// and [`Model::render`] is still unimplemented.
-    #[cfg(test)]
-    pub(crate) fn stub() -> ViewState {
-        ViewState {
-            content: String::new(),
-            status: Status {
-                input: String::new(),
-                summary: String::new(),
-                message: StatusMessage::None,
-            },
-            input_message: String::new(),
-            side_bar: None,
-
-            shown_init_sidebar_msg: false,
-            terminate: false,
-        }
     }
 }
 
@@ -289,4 +278,97 @@ pub trait SidebarController: Send {
     fn title(&self) -> String;
     fn display(&self) -> String;
     fn on_press(&mut self, c: char, session: &mut Session, view: &dyn View);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::{input::NoInput, model::Model};
+
+    /// A view which records what it is shown, so a session can be driven
+    /// without a terminal.
+    ///
+    /// It keeps the status message rather than the whole state: `ViewState`
+    /// holds a boxed side bar and cannot be copied, and the message is what
+    /// every test here is looking at.
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<StatusMessage>>);
+
+    impl View for Recorder {
+        fn invalidate(&self, state: &ViewState) {
+            self.0.borrow_mut().push(state.status.message.clone());
+        }
+
+        fn run(&mut self) -> Result<(), Vec<String>> {
+            Ok(())
+        }
+    }
+
+    fn session() -> Session {
+        Session::new(&NoInput, Model::new())
+    }
+
+    /// Run a line against a fresh session, and give back both sides.
+    fn handle(input: &str) -> (Session, Recorder) {
+        let mut session = session();
+        let view = Recorder::default();
+        session.handle_input(input, &view);
+
+        (session, view)
+    }
+
+    #[test]
+    fn a_blank_line_runs_nothing_and_says_nothing() {
+        // Enter at an empty prompt is how a user looks at the screen without
+        // asking for anything, so it must not reach a command, report a
+        // problem, or wipe the message already there.
+        for input in ["", "  ", "\t"] {
+            let (session, view) = handle(input);
+            assert_eq!(session.view_state.status.message, StatusMessage::Init);
+            assert!(session.history.states.is_empty(), "{input:?}");
+            assert!(view.0.borrow().is_empty(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_which_names_no_command_goes_to_the_status_bar() {
+        // The session carries on: the line is the user's mistake, not ours.
+        let (session, view) = handle("zzz");
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Error("no command matches `zzz`".to_owned())
+        );
+        // The view is told, or the bar would not be redrawn to show it.
+        assert_eq!(view.0.borrow().len(), 1);
+        assert!(!session.terminated());
+        // Nothing ran, so there is nothing to undo.
+        assert!(session.history.states.is_empty());
+    }
+
+    #[test]
+    fn a_command_which_runs_clears_the_message_before_it() {
+        // The opening message is a hint for a user who has not typed anything
+        // yet; running a command answers it.
+        let mut session = session();
+        let view = Recorder::default();
+        session.handle_input("zzz", &view);
+        session.handle_input("help", &view);
+
+        // `help` replaces it with its own message rather than leaving the
+        // error up, which is the case the clearing has to happen before the
+        // command for.
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::InitSidebar
+        );
+    }
+
+    #[test]
+    fn a_command_which_runs_is_recorded_in_the_history() {
+        let (session, _) = handle("exit");
+        assert_eq!(session.history.states.len(), 1);
+        assert!(session.terminated());
+    }
 }

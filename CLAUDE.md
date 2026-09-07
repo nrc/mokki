@@ -7,7 +7,7 @@ or from a command's output as it runs.
 ## Commands
 
 ```
-cargo test                       # 147 tests
+cargo test                       # 211 tests
 cargo clippy --all-targets
 cargo +nightly fmt
 cargo run -- -f a.log b.log      # read files
@@ -36,7 +36,7 @@ input (files, or a command's stdout+stderr)
 | `json.rs` | `Event`, `Span`, `Level`: the wire format. Every field is `Option` because the JSON formatter gates each one behind a builder flag. |
 | `model.rs` | `Model`: events, spans, source files and directories, threads. |
 | `input/` | The `Input` trait; `FileInput` (reread from disk) and `CommandInput` (`sh -c`, a reader thread per pipe). |
-| `tui/` | `Tui` state and event loop, `Screen` layout. ratatui with the crossterm backend, reached through `ratatui::crossterm`. |
+| `tui/` | `Tui` state and event loop, in `mod.rs`; `Screen` layout and the panel block in `screen.rs`; line wrapping in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. |
 | `session/`, `run.rs` | Empty stubs. |
 
 Worth knowing before touching `model.rs`:
