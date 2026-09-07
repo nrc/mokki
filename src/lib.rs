@@ -5,6 +5,7 @@ use crate::{
     model::Model,
 };
 
+mod cmd;
 mod input;
 pub mod json;
 mod model;

@@ -1,9 +1,10 @@
 use std::{
     fmt,
+    mem::take,
     sync::{Arc, Mutex},
 };
 
-use crate::{Options, input::Input, model::Model, tui::Tui};
+use crate::{Options, cmd::Dispatcher, input::Input, model::Model, tui::Tui};
 
 pub struct Runtime {
     view: Box<dyn View>,
@@ -54,11 +55,28 @@ impl Session {
     }
 
     pub fn exit(&mut self) {
+        // todo remove the exit flag from tui
         self.view_state.terminate = true;
     }
 
     pub fn close(&mut self) {
         self.view_state.hide_sidebar();
+    }
+
+    /// Show a side bar, for tests in other modules.
+    ///
+    /// Nothing shows one this way in earnest: the commands which do take the
+    /// view state by value and hand it back, which only the dispatcher can.
+    #[cfg(test)]
+    pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
+        let view_state = std::mem::replace(&mut self.view_state, ViewState::stub());
+        self.view_state = view_state.show_sidebar(sidebar);
+    }
+
+    /// Whether a side bar is shown, for tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn has_sidebar(&self) -> bool {
+        self.view_state.side_bar.is_some()
     }
 
     /// Whether the session has been asked to end, by `exit` or by ctrl-c.
@@ -78,19 +96,7 @@ impl Session {
     pub(crate) fn stub() -> Session {
         Session {
             state: State {},
-            view_state: ViewState {
-                content: String::new(),
-                status: Status {
-                    input: String::new(),
-                    summary: String::new(),
-                    message: StatusMessage::None,
-                },
-                side_bar: None,
-
-                shown_init_msg: false,
-                shown_init_sidebar_msg: false,
-                terminate: false,
-            },
+            view_state: ViewState::stub(),
             history: History::default(),
             model: Model::new(),
             commands: Dispatcher {},
@@ -98,15 +104,23 @@ impl Session {
     }
 
     pub fn handle_input(&mut self, input: &str, view: &dyn View) {
-        // parse
-        // history
-        // dispatch
-        // update state
+        //todo handle errors
+        let command = crate::cmd::parse(input).unwrap();
+
+        self.history.states.push(self.state.clone());
+
+        //todo handle errors
+        let f = self.commands.dispatch(command).unwrap();
+        let (state, view_state) = f(take(&mut self.state), take(&mut self.view_state)).unwrap();
+        self.state = state;
+        self.view_state = view_state;
+        self.view_state.content = self.model.render();
 
         view.invalidate(&self.view_state);
     }
 
     pub fn complete(&mut self, input: &str) -> Vec<String> {
+        let command = crate::cmd::parse(input).unwrap();
         // todo
         vec![]
     }
@@ -116,21 +130,24 @@ impl Session {
 
 #[derive(Default)]
 pub struct History {
+    // todo command inputs
     states: Vec<State>,
     // todo abandoned forks
 }
 
+#[derive(Clone, Default)]
 pub struct State {
     // display mode
     // filter
 }
 
+#[derive(Default)]
 pub struct ViewState {
     content: String,
     pub status: Status,
+    input_message: String,
     side_bar: Option<Box<dyn SidebarController>>,
 
-    shown_init_msg: bool,
     shown_init_sidebar_msg: bool,
     pub terminate: bool,
 }
@@ -142,17 +159,17 @@ impl ViewState {
             status: Status {
                 input: input.to_string(),
                 summary: String::new(),
-                message: StatusMessage::None,
+                message: StatusMessage::Init,
             },
+            input_message: String::new(),
             side_bar: None,
 
-            shown_init_msg: false,
             shown_init_sidebar_msg: false,
             terminate: false,
         }
     }
 
-    fn show_sidebar(mut self, sidebar: Box<dyn SidebarController>) -> Self {
+    pub(crate) fn show_sidebar(mut self, sidebar: Box<dyn SidebarController>) -> Self {
         self.side_bar = Some(sidebar);
         if !self.shown_init_sidebar_msg {
             self.status.message = StatusMessage::InitSidebar;
@@ -166,8 +183,30 @@ impl ViewState {
         self.side_bar = None;
         self.status.message = StatusMessage::None;
     }
+
+    /// An empty view state, for tests in other modules.
+    ///
+    /// [`ViewState::new`] cannot be used from a test yet: it renders the model,
+    /// and [`Model::render`] is still unimplemented.
+    #[cfg(test)]
+    pub(crate) fn stub() -> ViewState {
+        ViewState {
+            content: String::new(),
+            status: Status {
+                input: String::new(),
+                summary: String::new(),
+                message: StatusMessage::None,
+            },
+            input_message: String::new(),
+            side_bar: None,
+
+            shown_init_sidebar_msg: false,
+            terminate: false,
+        }
+    }
 }
 
+#[derive(Clone, Default)]
 pub struct Status {
     input: String,
     summary: String,
@@ -190,7 +229,9 @@ impl Status {
     }
 }
 
+#[derive(Clone, Default)]
 enum StatusMessage {
+    #[default]
     None,
     Init,
     InitSidebar,
@@ -231,70 +272,4 @@ pub trait View {
 pub trait SidebarController: Send {
     fn display(&self) -> String;
     fn on_press(&mut self, c: char, session: &mut Session, view: &dyn View);
-}
-
-pub struct HelpSidebar {
-    text: String,
-}
-
-impl HelpSidebar {
-    pub fn new() -> Self {
-        HelpSidebar {
-            text: Self::render(),
-        }
-    }
-
-    fn render() -> String {
-        let mut result = String::new();
-        for c in &COMMANDS {}
-
-        result
-    }
-}
-
-impl SidebarController for HelpSidebar {
-    fn display(&self) -> String {
-        self.text.clone()
-    }
-
-    fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
-}
-
-pub struct Dispatcher {}
-
-pub struct Command {
-    name: &'static str,
-    help: &'static str,
-    exec: &'static dyn Fn(State, ViewState) -> Result<(State, ViewState), String>,
-    // todo args & signature
-}
-
-pub const COMMANDS: [Command; 2] = [Command::help(), Command::exit()];
-
-impl Command {
-    const fn help() -> Self {
-        fn show_help(state: State, mut view: ViewState) -> Result<(State, ViewState), String> {
-            Ok((state, view.show_sidebar(Box::new(HelpSidebar::new()))))
-        }
-
-        Command {
-            name: "help",
-            help: "Display this help message, or detailed help for any command.",
-            exec: &show_help,
-        }
-    }
-
-    const fn exit() -> Self {
-        fn exit(state: State, mut view: ViewState) -> Result<(State, ViewState), String> {
-            view.terminate = true;
-
-            Ok((state, view))
-        }
-
-        Command {
-            name: "exit",
-            help: "Exit Sawmill (ctrl + c).",
-            exec: &exit,
-        }
-    }
 }

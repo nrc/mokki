@@ -396,6 +396,9 @@ impl Tui {
             KeyCode::Right => self.move_right(),
             KeyCode::Enter => self.submit(),
             KeyCode::Tab => self.complete(),
+            // Esc reaches the session only once nothing here has a use for it:
+            // a cycle takes it first, above, and closing is what is left.
+            KeyCode::Esc => self.session().close(),
             _ => {}
         }
     }
@@ -494,13 +497,15 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{self, AssertUnwindSafe};
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Position;
 
+    use std::panic::{self, AssertUnwindSafe};
+
     use super::*;
+    use crate::cmd::HelpSidebar;
 
     fn screen(width: u16, height: u16, side_panel: bool) -> Screen {
         Screen::new(Rect::new(0, 0, width, height), side_panel)
@@ -552,9 +557,10 @@ mod tests {
     /// Check that something reached [`Session::handle_input`], rather than
     /// returning.
     ///
-    /// That method is still `todo!()`, so the panic is all a test can see of
-    /// the key bound to it; catching it leaves the [`Tui`] to be checked for
-    /// what happened on the way there.
+    /// That method runs the line through [`crate::cmd::parse`], which is still
+    /// `todo!()`, so the panic is all a test can see of the key bound to it;
+    /// catching it leaves the [`Tui`] to be checked for what happened on the
+    /// way there.
     fn reaches_the_session(f: impl FnOnce()) {
         assert!(
             panic::catch_unwind(AssertUnwindSafe(f)).is_err(),
@@ -846,6 +852,45 @@ mod tests {
         // has anything to go back to.
         tui.handle_event(press(KeyCode::Esc));
         assert_eq!(tui.input, "exit!");
+    }
+
+    #[test]
+    fn esc_closes_the_side_bar() {
+        let (mut tui, session) = bound();
+        session
+            .lock()
+            .unwrap()
+            .show_sidebar(Box::new(HelpSidebar::new()));
+        type_str(&mut tui, "help");
+
+        tui.handle_event(press(KeyCode::Esc));
+
+        assert!(!session.lock().unwrap().has_sidebar());
+        // Closing is all esc does: the line being typed is not the side bar,
+        // and is still there to finish.
+        assert_eq!((tui.input.as_str(), tui.cursor), ("help", 4));
+    }
+
+    #[test]
+    fn esc_does_not_close_the_side_bar_while_cycling() {
+        // Cycling has its own use for esc -- putting back the text a candidate
+        // replaced -- and that use comes first, so the side bar stays open.
+        let (mut tui, session) = bound();
+        session
+            .lock()
+            .unwrap()
+            .show_sidebar(Box::new(HelpSidebar::new()));
+        type_str(&mut tui, "e");
+        tui.complete_with(candidates(&["exit", "export"]));
+
+        tui.handle_event(press(KeyCode::Esc));
+
+        assert_eq!(tui.input, "e");
+        assert!(session.lock().unwrap().has_sidebar());
+
+        // The cycle is over, so the next esc closes as usual.
+        tui.handle_event(press(KeyCode::Esc));
+        assert!(!session.lock().unwrap().has_sidebar());
     }
 
     #[test]
