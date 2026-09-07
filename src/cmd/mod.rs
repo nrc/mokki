@@ -97,9 +97,15 @@ impl HelpSidebar {
     }
 
     fn render() -> String {
-        let mut result = String::new();
+        let mut result = "Commands:\n\n".to_owned();
         for c in &COMMANDS {
-            result.push_str(&c.name);
+            result.push('`');
+            result.push_str(c.name);
+            result.push('`');
+            if let Some(summary) = c.help.lines().next() {
+                result.push_str(": ");
+                result.push_str(summary);
+            }
             result.push('\n');
         }
 
@@ -109,7 +115,7 @@ impl HelpSidebar {
 
 impl SidebarController for HelpSidebar {
     fn title(&self) -> String {
-        "help".to_owned()
+        "Help".to_owned()
     }
 
     fn display(&self) -> String {

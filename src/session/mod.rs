@@ -238,7 +238,7 @@ impl Status {
         let mut result = self.summary.clone();
         result.push_str("\n  <- ");
         result.push_str(&self.input);
-        result.push_str("\n");
+        result.push('\n');
         result.push_str(&self.message.to_string());
 
         result
