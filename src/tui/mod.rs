@@ -62,6 +62,10 @@ pub struct Tui {
     /// deleting are `String` operations; it is always on a character boundary,
     /// which is what every move through it is careful to keep.
     cursor: usize,
+    /// The line last handed to the session, drawn above the prompt so that
+    /// what the screen shows has the line which asked for it in view. Empty
+    /// until something has been run.
+    previous: String,
     /// The completion being cycled through, while one is; see [`Cycle`].
     cycle: Option<Cycle>,
     /// What the session last said to draw; see [`Shown`].
@@ -87,6 +91,9 @@ struct Shown {
     /// The side bar's title and its text, or `None` when there is no side bar.
     /// The side panel is shown exactly when the session has one.
     side_bar: Option<(String, String)>,
+    /// What the session has to say about the line last run, drawn in the input
+    /// panel under it. Empty when there is nothing to say.
+    input_message: String,
 }
 
 impl Shown {
@@ -99,6 +106,7 @@ impl Shown {
                 .side_bar
                 .as_deref()
                 .map(|side_bar| (side_bar.title(), side_bar.display())),
+            input_message: state.input_message.clone(),
         }
     }
 }
@@ -130,6 +138,7 @@ impl Tui {
             session,
             input: String::new(),
             cursor: 0,
+            previous: String::new(),
             cycle: None,
             shown: RefCell::new(shown),
         }
@@ -243,6 +252,12 @@ impl Tui {
     fn submit(&mut self) {
         let line = std::mem::take(&mut self.input);
         self.cursor = 0;
+        // A blank line runs nothing, so it does not take the place above the
+        // prompt either -- pressing enter to look at the screen must not wipe
+        // the line which put it there.
+        if !line.trim().is_empty() {
+            self.previous = line.clone();
+        }
         // `invalidate` deliberately takes no lock, so handing the session to
         // itself here cannot deadlock against the guard this holds.
         self.session().handle_input(&line, self);
@@ -354,20 +369,30 @@ impl Tui {
         let block = panel_block();
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        frame.render_widget(Paragraph::new(format!("{PROMPT}{}", self.input)), inner);
 
         if inner.is_empty() {
             return;
         }
 
+        let lines = self.input_lines(inner.width);
+        // The prompt is the last line, and the one the user is looking at, so
+        // it is the top of the panel which is given up when there are more
+        // lines than rows.
+        let hidden = lines.len().saturating_sub(usize::from(inner.height));
+        let prompt_row = u16::try_from(lines.len() - hidden - 1).unwrap_or(u16::MAX);
+        frame.render_widget(Paragraph::new(lines[hidden..].join("\n")), inner);
+
+        let y = inner.y.saturating_add(prompt_row).min(inner.bottom() - 1);
+
         if let Some(cycle) = &self.cycle {
-            // Which candidate of how many, against the right edge and drawn
-            // last so that a long candidate runs under it rather than over it.
+            // Which candidate of how many, against the right edge of the
+            // prompt's own row and drawn last, so that a long candidate runs
+            // under it rather than over it.
             let indicator = format!("{}/{}", cycle.index + 1, cycle.candidates.len());
             let width = u16::try_from(indicator.chars().count())
                 .unwrap_or(u16::MAX)
                 .min(inner.width);
-            let area = Rect::new(inner.right() - width, inner.y, width, 1);
+            let area = Rect::new(inner.right() - width, y, width, 1);
             frame.render_widget(Paragraph::new(indicator).right_aligned(), area);
 
             // No cursor while cycling: the prompt holds a candidate rather
@@ -384,7 +409,37 @@ impl Tui {
             .unwrap_or(u16::MAX)
             .saturating_add(before);
         let x = inner.x.saturating_add(offset).min(inner.right() - 1);
-        frame.set_cursor_position((x, inner.y));
+        frame.set_cursor_position((x, y));
+    }
+
+    /// The input panel's lines, top to bottom: the line last run, what the
+    /// session said about it, and the line being typed.
+    ///
+    /// Only the lines which have something in them, so the prompt starts at
+    /// the top of an empty panel and moves down as the lines above it appear;
+    /// the last line is always the prompt.
+    fn input_lines(&self, width: u16) -> Vec<String> {
+        let mut lines = Vec::new();
+
+        if !self.previous.is_empty() {
+            lines.push(format!("{PROMPT}{}", self.previous));
+        }
+
+        let message = &self.shown.borrow().input_message;
+        if !message.is_empty() {
+            // Indented to the width of the prompt rather than given one: the
+            // message is the session talking, not a line the user typed. It is
+            // wrapped in the width left over, so the indent cannot push it past
+            // the panel's edge; `wrap` indents its own continuation lines
+            // again, which sets them apart from the start of the message.
+            let indent = " ".repeat(PROMPT.len());
+            let room = width.saturating_sub(u16::try_from(PROMPT.len()).unwrap_or(u16::MAX));
+            lines.extend(wrap(message, room).lines().map(|l| format!("{indent}{l}")));
+        }
+
+        lines.push(format!("{PROMPT}{}", self.input));
+
+        lines
     }
 
     fn handle_event(&mut self, event: Event) {
@@ -1172,6 +1227,113 @@ mod tests {
         assert_eq!(moved.y, end.y);
     }
 
+    /// Put a message in the input panel, and tell the view, as a command
+    /// which had something to say would.
+    fn show_input_message(tui: &Tui, session: &Arc<Mutex<Session>>, message: &str) {
+        let mut session = session.lock().unwrap();
+        session.set_input_message(message);
+        tui.invalidate(session.view_state());
+    }
+
+    #[test]
+    fn the_line_last_run_is_drawn_above_the_prompt() {
+        let (mut tui, _session) = bound();
+        type_str(&mut tui, "help");
+        tui.handle_event(press(KeyCode::Enter));
+        type_str(&mut tui, "ex");
+
+        let drawn = drawn(&tui, 40, 16);
+        // Both wear the prompt, and the rows are drawn in order, so the line
+        // which ran comes first in the string as well as on the screen.
+        let above = drawn.find("> help").expect("the line which ran");
+        let below = drawn.find("> ex").expect("the line being typed");
+        assert!(above < below, "{drawn}");
+    }
+
+    #[test]
+    fn a_blank_line_does_not_replace_the_line_above_the_prompt() {
+        // Enter at an empty prompt runs nothing, so there is nothing new to
+        // show above it -- and what is there has to stay.
+        let (mut tui, _session) = bound();
+        type_str(&mut tui, "help");
+        tui.handle_event(press(KeyCode::Enter));
+        tui.handle_event(press(KeyCode::Enter));
+
+        assert!(drawn(&tui, 40, 16).contains("> help"));
+    }
+
+    #[test]
+    fn nothing_is_drawn_above_the_prompt_until_a_line_has_been_run() {
+        // The panel's first row is the prompt itself, rather than an empty
+        // row wearing one, which would read as a line which ran and did
+        // nothing.
+        let tui = tui();
+        let drawn = drawn(&tui, 40, 16);
+        assert_eq!(drawn.matches('>').count(), 1, "{drawn}");
+    }
+
+    #[test]
+    fn the_message_sits_between_them_without_a_prompt() {
+        let (mut tui, session) = bound();
+        type_str(&mut tui, "help");
+        tui.handle_event(press(KeyCode::Enter));
+        show_input_message(&tui, &session, "showing help");
+
+        // Two columns in, where the prompt would have put the text, but with
+        // no prompt of its own: the message is the session talking.
+        let drawn = drawn(&tui, 40, 16);
+        assert!(drawn.contains("│ > help"), "{drawn}");
+        assert!(drawn.contains("│   showing help"), "{drawn}");
+        assert!(
+            drawn.find("> help").unwrap() < drawn.find("showing help").unwrap(),
+            "{drawn}"
+        );
+    }
+
+    #[test]
+    fn a_message_too_wide_for_the_panel_is_wrapped_and_stays_indented() {
+        // 20 columns leaves the panel 16, and the indent leaves the message
+        // 14 of those. `wrap` indents what it breaks off again, so a
+        // continuation is two columns further in than the message's own start.
+        let (tui, session) = bound();
+        show_input_message(&tui, &session, "one two three four");
+
+        let drawn = drawn(&tui, 20, 16);
+        assert!(drawn.contains("│   one two three"), "{drawn}");
+        assert!(drawn.contains("│     four"), "{drawn}");
+    }
+
+    #[test]
+    fn the_prompt_is_kept_when_there_is_more_to_show_than_room_for_it() {
+        // The panel holds five lines; this asks for eight. The prompt is the
+        // line the user is typing into, so the top is what gives way.
+        let (mut tui, session) = bound();
+        type_str(&mut tui, "help");
+        tui.handle_event(press(KeyCode::Enter));
+        show_input_message(&tui, &session, "one\ntwo\nthree\nfour\nfive\nsix");
+
+        let drawn = drawn(&tui, 40, 16);
+        assert!(!drawn.contains("│   one"), "{drawn}");
+        assert!(drawn.contains("│   six"), "{drawn}");
+        // The cursor is still in the panel, on the prompt which is still drawn.
+        let cursor = cursor(&tui, 40, 16).expect("the cursor is shown while typing");
+        assert_eq!(cursor.y, 14);
+    }
+
+    #[test]
+    fn the_cursor_follows_the_prompt_down_the_panel() {
+        let (mut tui, _session) = bound();
+        let start = cursor(&tui, 40, 16).expect("the cursor is shown while typing");
+
+        type_str(&mut tui, "help");
+        tui.handle_event(press(KeyCode::Enter));
+        let moved = cursor(&tui, 40, 16).expect("the cursor is shown while typing");
+
+        // One row for the line which ran, and the column is back at the start
+        // of an empty prompt.
+        assert_eq!((moved.x, moved.y), (start.x, start.y + 1));
+    }
+
     #[test]
     fn cycling_shows_which_candidate_of_how_many() {
         let mut tui = tui();
@@ -1189,6 +1351,23 @@ mod tests {
         // counting.
         tui.handle_event(press(KeyCode::Esc));
         assert!(!drawn(&tui, 40, 16).contains("2/3"));
+    }
+
+    #[test]
+    fn the_indicator_is_drawn_on_the_prompt_s_own_row() {
+        // It counts the candidate in the prompt, so it has to follow the
+        // prompt down the panel rather than stay on the top row.
+        let (mut tui, _session) = bound();
+        type_str(&mut tui, "help");
+        tui.handle_event(press(KeyCode::Enter));
+        tui.complete_with(candidates(&["exit", "export"]));
+
+        let drawn = drawn(&tui, 40, 16);
+        let row = drawn
+            .lines()
+            .find(|line| line.contains("1/2"))
+            .expect("the indicator is drawn");
+        assert!(row.contains("> exit"), "{drawn}");
     }
 
     #[test]

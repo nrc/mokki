@@ -97,6 +97,16 @@ impl Session {
         self.view_state.content = content.to_owned();
     }
 
+    /// Set the input panel's message, for tests in other modules.
+    ///
+    /// Nothing fills this in yet -- it is where a command's answer to the line
+    /// which ran it will go -- so a test which needs to see one has to put it
+    /// here.
+    #[cfg(test)]
+    pub(crate) fn set_input_message(&mut self, message: &str) {
+        self.view_state.input_message = message.to_owned();
+    }
+
     /// Whether the session has been asked to end, by `exit` or by ctrl-c.
     ///
     /// The view does not need this any more -- it stops on the `terminate` it
@@ -173,7 +183,7 @@ pub struct State {
 pub struct ViewState {
     pub content: String,
     pub status: Status,
-    input_message: String,
+    pub input_message: String,
     pub side_bar: Option<Box<dyn SidebarController>>,
 
     shown_init_sidebar_msg: bool,
