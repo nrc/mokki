@@ -55,7 +55,7 @@ fn show_help(
 
 /// The help text, rendered by the first side bar to ask for it and kept for
 /// the rest of the run.
-static HELP_TEXT: LazyLock<String> = LazyLock::new(HelpSidebar::render);
+static HELP_TEXT: LazyLock<String> = LazyLock::new(help_msg);
 
 pub struct HelpSidebar {
     text: String,
@@ -71,22 +71,6 @@ impl HelpSidebar {
     fn with_text(text: String) -> Self {
         HelpSidebar { text }
     }
-
-    fn render() -> String {
-        let mut result = "Commands:\n\n".to_owned();
-        for c in &COMMANDS {
-            result.push('`');
-            result.push_str(c.name);
-            result.push('`');
-            if let Some(summary) = c.help.lines().next() {
-                result.push_str(": ");
-                result.push_str(summary);
-            }
-            result.push('\n');
-        }
-
-        result
-    }
 }
 
 impl SidebarController for HelpSidebar {
@@ -99,6 +83,27 @@ impl SidebarController for HelpSidebar {
     }
 
     fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
+}
+
+fn help_msg() -> String {
+    let mut result = "Commands:\n\n".to_owned();
+    for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
+        result.push('`');
+        result.push_str(c.name);
+        result.push('`');
+        if let Some(summary) = c.help.lines().next() {
+            for _ in 0..10usize.saturating_sub(c.name.len()) {
+                result.push(' ');
+            }
+            result.push_str(summary);
+        }
+        if *line_break {
+            result.push('\n');
+        }
+        result.push('\n');
+    }
+
+    result
 }
 
 #[cfg(test)]

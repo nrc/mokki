@@ -33,9 +33,7 @@ pub(super) fn wrap(text: &str, width: u16) -> String {
 
 /// Wrap one line, pushing the lines it becomes onto `out`.
 fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
-    // A line which fits is passed on as it stands, whitespace and all: only a
-    // line which has to be broken is rebuilt from its words, and rebuilding
-    // loses the runs of spaces inside it.
+    // A line which fits is passed on as it stands, with nothing to decide.
     if line.chars().count() <= width {
         out.push(line.to_owned());
         return;
@@ -52,44 +50,58 @@ fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
     let before = out.len();
     let mut current = String::new();
     let mut len = 0;
-    // Whether `current` holds a word yet, which is what decides both the
-    // space in front of the next one and whether starting a new line would
-    // make any progress.
+    // Whether `current` holds a word yet, which is what decides whether
+    // starting a new line would make any progress.
     let mut started = false;
 
-    for word in line.split_whitespace() {
+    for (spaces, word) in words(line) {
+        // The whitespace in front of the word is put back with it rather than
+        // stood in for by one space, so a run of them survives being wrapped
+        // -- the help text lines things up with them. It goes only where the
+        // word goes: whitespace broken across a line end would be invisible
+        // padding at the end of one line and a stray indent on the next.
+        let mut gap = spaces;
         let mut rest = word;
         while !rest.is_empty() {
-            let gap = usize::from(started);
+            let gap_len = gap.chars().count();
             // Saturating because a line filled exactly to the width has room
-            // for neither the space nor the word after it; that is a full
-            // line, not an error.
-            let available = width.saturating_sub(len + gap);
+            // for neither the gap nor the word after it; that is a full line,
+            // not an error.
+            let available = width.saturating_sub(len + gap_len);
 
             if rest.chars().count() <= available {
-                if started {
-                    current.push(' ');
-                }
+                current.push_str(gap);
                 current.push_str(rest);
-                len += gap + rest.chars().count();
+                len += gap_len + rest.chars().count();
                 started = true;
                 break;
             }
 
-            if !started {
+            // `available` is 0 here only when the gap fills the line by
+            // itself, which leaves nothing of the word to put after it: the
+            // gap is dropped by the break below rather than drawn as a line
+            // of spaces, and the next time round there is room.
+            if !started && available > 0 {
                 // A word wider than the panel: broken at the edge, since
-                // moving it to a line of its own would not make it fit
-                // there either. `available` is never 0 on an empty line, so
-                // this always gets somewhere.
+                // moving it to a line of its own would not make it fit there
+                // either. The gap stays with it, this being the line it
+                // starts on.
+                current.push_str(gap);
                 let taken: String = rest.chars().take(available).collect();
                 rest = &rest[taken.len()..];
                 current.push_str(&taken);
             }
 
-            out.push(mem::take(&mut current));
+            // Nothing to break when the line holds nothing yet -- a gap too
+            // wide to keep would otherwise leave an empty line above the word
+            // it was in front of.
+            if !current.is_empty() {
+                out.push(mem::take(&mut current));
+            }
             current.push_str(indent);
             len = indent.chars().count();
             started = false;
+            gap = "";
         }
     }
 
@@ -101,6 +113,23 @@ fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
         // it would move up.
         out.push(String::new());
     }
+}
+
+/// The words of a line, each with the whitespace which came before it.
+///
+/// Trailing whitespace is left out: it has no word to travel with, and it
+/// would only pad the end of the last line.
+fn words(line: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = line;
+    std::iter::from_fn(move || {
+        let word_start = rest.find(|c: char| !c.is_whitespace())?;
+        let (spaces, tail) = rest.split_at(word_start);
+        let word_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let (word, next) = tail.split_at(word_end);
+        rest = next;
+
+        Some((spaces, word))
+    })
 }
 
 #[cfg(test)]
@@ -129,9 +158,43 @@ mod tests {
 
     #[test]
     fn only_the_lines_which_are_too_long_are_touched() {
-        // The short line keeps its own spacing; the long one is rebuilt from
-        // its words, so the run of spaces inside it does not survive.
-        assert_eq!(wrap("a  b\nlong  line here", 9), "a  b\nlong line\n  here");
+        // Both lines keep their own spacing; the long one is broken earlier
+        // than its words alone would ask for, since the run of spaces inside
+        // it takes columns too.
+        assert_eq!(
+            wrap("a  b\nlong  line here", 9),
+            "a  b\nlong\n  line\n  here"
+        );
+    }
+
+    #[test]
+    fn a_run_of_spaces_inside_a_wrapped_line_survives_it() {
+        // The help text lines its grammar up with runs of spaces, so a line
+        // rebuilt with one space per gap would come out crooked.
+        assert_eq!(wrap("a    b c", 6), "a    b\n  c");
+    }
+
+    #[test]
+    fn a_wrapped_line_keeps_the_indent_it_was_written_with() {
+        // The spaces in front of the first word are part of the line, not a
+        // gap between words: the help text indents its lists with them.
+        assert_eq!(wrap("    x yyy", 6), "    x\n  yyy");
+    }
+
+    #[test]
+    fn the_whitespace_a_line_is_broken_at_is_dropped() {
+        // It would be invisible padding at the end of the line above, and the
+        // line below opens with the indent instead.
+        let wrapped = wrap("aaa    bbb", 8);
+        assert_eq!(wrapped, "aaa\n  bbb");
+        assert!(!wrapped.lines().any(|l| l.ends_with(' ')), "{wrapped:?}");
+    }
+
+    #[test]
+    fn a_gap_with_no_room_for_a_word_after_it_is_dropped() {
+        // A run of spaces as wide as the panel would be a line of nothing,
+        // and the word it belongs in front of would still have to be broken.
+        assert_eq!(wrap("     abc", 4), "  ab\n  c");
     }
 
     #[test]
