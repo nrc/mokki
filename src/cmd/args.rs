@@ -77,7 +77,7 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                     push!();
                     state = None;
                 }
-                c if c.is_whitespace() => {
+                c if c.is_whitespace() || c == ',' => {
                     // ignore ws
                 }
                 '\'' | '"' => {
@@ -134,7 +134,7 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                     s.push(c);
                     state = Some(ParsedArg::Atom(s));
                 }
-                c if c.is_whitespace() => {
+                c if c.is_whitespace() || c == ',' => {
                     push!(s);
                     state = None;
                 }
@@ -198,7 +198,7 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                     push!();
                     state = None;
                 }
-                c if c.is_whitespace() => {
+                c if c.is_whitespace() || c == ',' => {
                     if s.is_empty() {
                         // ignore ws
                         state = Some(ParsedArg::Pair(n, s));
@@ -300,7 +300,7 @@ mod tests {
     fn a_character_an_atom_cannot_hold_is_reported_with_the_character() {
         // Only alphanumerics and `.` make a bare atom, so everything else has
         // to be quoted -- the `_` and `-` of field names and flags included.
-        for input in ["a_b", "a-b", "src/main.rs", "a,b"] {
+        for input in ["a_b", "a-b", "src/main.rs", "a;b"] {
             let Err(error) = parse_args(input) else {
                 panic!("`{input}` is not made of atom characters");
             };

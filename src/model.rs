@@ -295,23 +295,27 @@ impl Model {
 
         let headers = state.columns.iter().map(ToString::to_string).collect();
 
-        let mut events: Vec<_> = self
-            .events
-            .iter()
-            .map(|e| {
-                state
-                    .columns
-                    .iter()
-                    .map(|c| c.value(e, self))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        // todo unwrap -> error
+        // Sorting reads a column's value, which does not need the column to be
+        // on show: the values are computed for the displayed columns followed
+        // by any sort column which is not one of them, and the extra ones are
+        // dropped again once the rows are in order.
+        let mut columns = state.columns.clone();
         let sort: Vec<_> = state
             .sort
             .iter()
-            .map(|c| state.columns.iter().position(|cc| c == cc).unwrap())
+            .map(|c| match columns.iter().position(|cc| cc == c) {
+                Some(i) => i,
+                None => {
+                    columns.push(*c);
+                    columns.len() - 1
+                }
+            })
+            .collect();
+
+        let mut events: Vec<_> = self
+            .events
+            .iter()
+            .map(|e| columns.iter().map(|c| c.value(e, self)).collect::<Vec<_>>())
             .collect();
         events.sort_by(|a, b| {
             for &s in &sort {
@@ -340,6 +344,8 @@ impl Model {
         let rows = events
             .into_iter()
             .map(|e| {
+                // `zip` stops at the displayed columns, dropping the value of
+                // a column which was only computed to sort by.
                 e.into_iter()
                     .zip(&state.columns)
                     .map(|(v, c)| v.map(|v| c.stringify(v)).unwrap_or_default())
@@ -1797,5 +1803,104 @@ mod tests {
         for name in ["tim", "times", "Time", "TIME", " time", "time "] {
             assert!(name.parse::<Column>().is_err(), "`{name}`");
         }
+    }
+    // Three events whose time order, level order and message order all differ,
+    // so a test can tell which column a table was sorted by.
+    const FIRST_READ: &str =
+        r#"{"timestamp":"2026-08-24T07:04:38.000003Z","level":"INFO","fields":{"message":"c"}}"#;
+    const SECOND_READ: &str =
+        r#"{"timestamp":"2026-08-24T07:04:38.000001Z","level":"ERROR","fields":{"message":"a"}}"#;
+    const THIRD_READ: &str =
+        r#"{"timestamp":"2026-08-24T07:04:38.000002Z","level":"DEBUG","fields":{"message":"b"}}"#;
+
+    /// The table a state renders to.
+    fn rendered(model: &Model, columns: &[Column], sort: &[Column]) -> display::Table {
+        let state = State {
+            columns: columns.to_vec(),
+            sort: sort.to_vec(),
+        };
+        match model.render(&state) {
+            display::Data::Table(table) => table,
+            other => panic!("not a table: {other:?}"),
+        }
+    }
+
+    /// The one column a table holds, row by row.
+    fn column(table: &display::Table) -> Vec<&str> {
+        table
+            .rows
+            .iter()
+            .map(|row| {
+                assert_eq!(
+                    row.len(),
+                    table.headers.len(),
+                    "row is not the table's width"
+                );
+                row[0].as_str()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn events_are_sorted_by_a_column_which_is_not_displayed() {
+        // The sort column's value is computed for the comparison and then
+        // dropped: the table is still one column wide, and it is the message.
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let table = rendered(&model, &[Column::Message], &[Column::Level]);
+
+        assert_eq!(table.headers, ["message"]);
+        assert_eq!(column(&table), ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn events_are_sorted_by_a_column_which_is_displayed() {
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let table = rendered(&model, &[Column::Message], &[Column::Message]);
+        assert_eq!(column(&table), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_later_sort_column_breaks_the_tie_the_first_leaves() {
+        // Both events are at the same level, so the order is the one the time
+        // gives -- and neither column is on show.
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
+        let table = rendered(&model, &[Column::Message], &[Column::Level, Column::Time]);
+
+        // `MINIMAL` has no timestamp, and a missing value sorts first.
+        assert_eq!(column(&table), ["b", "minimal", "c", "a"]);
+    }
+
+    #[test]
+    fn an_empty_sort_leaves_the_events_in_the_order_they_were_read() {
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let table = rendered(&model, &[Column::Message], &[]);
+        assert_eq!(column(&table), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn a_column_sorted_by_twice_over_is_only_one_column_of_values() {
+        // The sort columns are looked up in the displayed ones first, so a
+        // column on show is not computed again to sort by -- and a column
+        // sorted by does not widen the table.
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let table = rendered(
+            &model,
+            &[Column::Message, Column::Level],
+            &[Column::Level, Column::Time],
+        );
+
+        assert_eq!(table.headers, ["message", "level"]);
+        assert_eq!(table.rows[0], ["b", "debug"]);
+        assert!(table.rows.iter().all(|row| row.len() == 2));
+    }
+
+    #[test]
+    fn sorting_by_date_does_not_render_it() {
+        // `Column::Date` has no `stringify` yet, so this only works because
+        // the value of a column which is sorted by but not displayed is never
+        // turned into text.
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let table = rendered(&model, &[Column::Message], &[Column::Date]);
+        assert_eq!(column(&table), ["a", "b", "c"]);
     }
 }
