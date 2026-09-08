@@ -5,6 +5,10 @@ use jiff::Timestamp;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::{
+    cmd::{
+        args::Symbol,
+        predicate::{Atom, Predicate},
+    },
     display,
     json::{self, Level},
     session::{Order, State},
@@ -253,6 +257,63 @@ impl ColumnValue {
     }
 }
 
+/// One side of a comparison in a filter: what a column holds for an event, or
+/// what a literal says. Not [`Value`], which is what a field holds.
+#[derive(Debug, Clone, PartialEq)]
+enum Operand {
+    Timestamp(Timestamp),
+    String(String),
+    Level(Level),
+    Number(f64),
+}
+
+impl From<ColumnValue> for Operand {
+    fn from(value: ColumnValue) -> Operand {
+        match value {
+            ColumnValue::Timestamp(timestamp) => Operand::Timestamp(timestamp),
+            ColumnValue::String(string) => Operand::String(string),
+            ColumnValue::Level(level) => Operand::Level(level),
+        }
+    }
+}
+
+impl Operand {
+    /// How two values compare, or `None` when they do not compare at all.
+    ///
+    /// A filter is typed as text, so the text is read as whatever it is being
+    /// compared with: `level >= warn` and `time > 2026-08-24T07:04:38Z` are
+    /// the useful shapes, and both would be false if a string only ever
+    /// compared with a string. A number and a string are left apart, so that
+    /// quoting a number means something.
+    fn compare(&self, other: &Operand) -> Option<Ordering> {
+        match (self, other) {
+            (Operand::Timestamp(lhs), Operand::Timestamp(rhs)) => lhs.partial_cmp(rhs),
+            (Operand::String(lhs), Operand::String(rhs)) => lhs.partial_cmp(rhs),
+            (Operand::Level(lhs), Operand::Level(rhs)) => lhs.partial_cmp(rhs),
+            (Operand::Number(lhs), Operand::Number(rhs)) => lhs.partial_cmp(rhs),
+            (Operand::Level(level), Operand::String(text))
+            | (Operand::String(text), Operand::Level(level)) => {
+                let read = text.parse::<Level>().ok()?;
+                // The text is on whichever side it was typed, so which way
+                // round the comparison reads depends on that.
+                match self {
+                    Operand::Level(_) => level.partial_cmp(&read),
+                    _ => read.partial_cmp(level),
+                }
+            }
+            (Operand::Timestamp(timestamp), Operand::String(text))
+            | (Operand::String(text), Operand::Timestamp(timestamp)) => {
+                let read = parse_timestamp(text)?;
+                match self {
+                    Operand::Timestamp(_) => timestamp.partial_cmp(&read),
+                    _ => read.partial_cmp(timestamp),
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Model {
     pub fn new() -> Model {
         Model {
@@ -322,6 +383,10 @@ impl Model {
         let mut events: Vec<_> = self
             .events
             .iter()
+            .filter(|e| match &state.filter {
+                Some(predicate) => self.matches(e, predicate),
+                None => true,
+            })
             .map(|e| columns.iter().map(|c| c.value(e, self)).collect::<Vec<_>>())
             .collect();
         events.sort_by(|a, b| {
@@ -369,6 +434,79 @@ impl Model {
             .collect();
 
         display::Data::Table(display::Table { headers, rows })
+    }
+
+    /// Whether an event passes a filter.
+    ///
+    /// A test which cannot be answered is failed rather than errored: an event
+    /// with nothing in a column fails every comparison on that column, `!=`
+    /// included, and so does a comparison between two kinds of value which do
+    /// not compare -- `level > 3`. `!` is how to ask for the events a test
+    /// leaves out, since it turns those failures into passes.
+    fn matches(&self, event: &Event, predicate: &Predicate) -> bool {
+        match predicate {
+            // A column on its own asks whether the event has one: `span` is
+            // the events inside a span, and `!span` the events outside every
+            // span. A literal is always there, so it is always true.
+            Predicate::Atom(atom) => match atom {
+                Atom::Column(column) => column.value(event, self).is_some(),
+                Atom::Number(_) | Atom::String(_) => true,
+            },
+            Predicate::Not(predicate) => !self.matches(event, predicate),
+            Predicate::Binary(lhs, op, rhs) => match (op, &**lhs, &**rhs) {
+                (Symbol::And, ..) => self.matches(event, lhs) && self.matches(event, rhs),
+                (Symbol::Or, ..) => self.matches(event, lhs) || self.matches(event, rhs),
+                // `>>` reads the text a column is shown as, so what is on
+                // the screen is what is searched: `time >> 09:00` finds the
+                // events of an hour.
+                (Symbol::Contains, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
+                    match (self.text(lhs, event), self.text(rhs, event)) {
+                        (Some(text), Some(sought)) => text.contains(&sought),
+                        _ => false,
+                    }
+                }
+                (symbol, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
+                    let ordering = match (self.value(lhs, event), self.value(rhs, event)) {
+                        (Some(lhs), Some(rhs)) => lhs.compare(&rhs),
+                        _ => None,
+                    };
+
+                    match (symbol, ordering) {
+                        (Symbol::EqEq, Some(ordering)) => ordering.is_eq(),
+                        (Symbol::NotEq, Some(ordering)) => ordering.is_ne(),
+                        (Symbol::Gt, Some(ordering)) => ordering.is_gt(),
+                        (Symbol::Lt, Some(ordering)) => ordering.is_lt(),
+                        (Symbol::Gte, Some(ordering)) => ordering.is_ge(),
+                        (Symbol::Lte, Some(ordering)) => ordering.is_le(),
+                        _ => false,
+                    }
+                }
+                // The parser builds a comparison out of two atoms and nothing
+                // else, so there is no event this can be asked about.
+                _ => false,
+            },
+        }
+    }
+
+    /// What an operand is worth for an event: what the column holds, or what
+    /// the literal says.
+    fn value(&self, atom: &Atom, event: &Event) -> Option<Operand> {
+        match atom {
+            Atom::Column(column) => column.value(event, self).map(Operand::from),
+            Atom::Number(number) => Some(Operand::Number(*number)),
+            Atom::String(string) => Some(Operand::String(string.clone())),
+        }
+    }
+
+    /// The text an operand reads as, for `>>`. A column reads as the
+    /// text it is drawn with, which is not the text it compares as: `time` is
+    /// one instant and `09:00:00.000000` is how it looks.
+    fn text(&self, atom: &Atom, event: &Event) -> Option<String> {
+        match atom {
+            Atom::Column(column) => column.value(event, self).map(|v| column.stringify(v)),
+            Atom::Number(number) => Some(number.to_string()),
+            Atom::String(string) => Some(string.clone()),
+        }
     }
 
     /// Add one deserialized event, interning its spans, source file and thread.
@@ -1833,6 +1971,7 @@ mod tests {
         let state = State {
             columns: columns.to_vec(),
             sort: sort.to_vec(),
+            filter: None,
         };
         match model.render(&state) {
             display::Data::Table(table) => table,
@@ -2006,6 +2145,167 @@ mod tests {
         );
 
         assert_eq!(table.headers, ["message"]);
+    }
+
+    // Four events which differ in level, target, span and whether they have a
+    // timestamp at all, so a filter can pick any one of them out.
+    const WARNING: &str = r#"{"timestamp":"2026-08-24T07:04:38.000001Z","level":"WARN","fields":{"message":"slow query"},"target":"demo::db","span":{"name":"query"},"spans":[{"name":"query"}]}"#;
+    const FAILURE: &str = r#"{"timestamp":"2026-08-24T07:04:38.000002Z","level":"ERROR","fields":{"message":"job failed"},"target":"demo::worker"}"#;
+    const NOTE: &str = r#"{"timestamp":"2026-08-24T07:04:38.000003Z","level":"INFO","fields":{"message":"listening"},"target":"demo::server"}"#;
+    const UNTIMED: &str = r#"{"level":"INFO","fields":{"message":"minimal"},"target":"demo"}"#;
+
+    /// The messages a filter leaves, in the order they are drawn.
+    fn filtered(model: &Model, filter: &str) -> Vec<String> {
+        let args = crate::cmd::args::parse_args(filter).expect("the filter parses");
+        let state = State {
+            columns: vec![Column::Message],
+            sort: vec![(Column::Time, Order::Ascending)],
+            filter: Some(Predicate::parse(&args).expect("the filter is a predicate")),
+        };
+        let display::Data::Table(table) = model.render(&state) else {
+            panic!("not a table: `{filter}`");
+        };
+        table
+            .rows
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect()
+    }
+
+    #[test]
+    fn a_comparison_keeps_the_events_which_pass_it() {
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+
+        // A level compares by severity, not by the way its name spells: the
+        // text is read as a level because it is being compared with one.
+        assert_eq!(
+            filtered(&model, "level >= warn"),
+            ["slow query", "job failed"]
+        );
+        assert_eq!(filtered(&model, "level == error"), ["job failed"]);
+        // And a string compares as a string.
+        // A target holds `::`, which starts a pair unless it is quoted.
+        assert_eq!(
+            filtered(&model, "target > 'demo::s'"),
+            ["job failed", "listening"]
+        );
+    }
+
+    #[test]
+    fn a_column_on_its_own_asks_whether_the_event_has_one() {
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+
+        assert_eq!(filtered(&model, "span"), ["slow query"]);
+        // Sorted by time, and the event with no timestamp sorts first.
+        assert_eq!(
+            filtered(&model, "!span"),
+            ["minimal", "job failed", "listening"]
+        );
+        assert_eq!(filtered(&model, "!time"), ["minimal"]);
+    }
+
+    #[test]
+    fn holding_text_searches_what_a_column_is_drawn_with() {
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+
+        assert_eq!(filtered(&model, "message >> query"), ["slow query"]);
+        assert_eq!(
+            filtered(&model, "target >> 'demo::'"),
+            ["slow query", "job failed", "listening"]
+        );
+        // The time is searched as it is shown, which is the only text there
+        // is to search: the value itself is one instant.
+        assert_eq!(
+            filtered(&model, "time >> '07:04:38.000002'"),
+            ["job failed"]
+        );
+    }
+
+    #[test]
+    fn a_test_which_cannot_be_answered_is_failed() {
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+
+        // The event with no timestamp fails both the comparison and its
+        // negation, which is what makes `!` rather than `!=` the way to ask
+        // for the events a test leaves out.
+        assert_eq!(
+            filtered(&model, "time != '2026-08-24T07:04:38.000001Z'"),
+            ["job failed", "listening"]
+        );
+        assert_eq!(
+            filtered(&model, "!(time == '2026-08-24T07:04:38.000001Z')"),
+            ["minimal", "job failed", "listening"]
+        );
+        // Two kinds which do not compare answer nothing rather than
+        // everything.
+        assert!(filtered(&model, "level > 3").is_empty());
+        assert!(filtered(&model, "message == 3").is_empty());
+    }
+
+    #[test]
+    fn a_timestamp_compares_with_the_text_of_one() {
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+
+        // A timestamp holds `-` and `:`, so it has to be quoted to be one
+        // atom -- and then it is a string, read as a timestamp because it is
+        // being compared with one.
+        assert_eq!(
+            filtered(&model, "time > '2026-08-24T07:04:38.000002Z'"),
+            ["listening"]
+        );
+        // Text which is no timestamp compares with none of them.
+        assert!(filtered(&model, "time > yesterday").is_empty());
+    }
+
+    #[test]
+    fn and_or_and_not_join_the_tests_they_are_written_between() {
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+
+        assert_eq!(
+            filtered(&model, "level >= warn & target >> db"),
+            ["slow query"]
+        );
+        assert_eq!(filtered(&model, "level >= warn & !span"), ["job failed"]);
+        assert_eq!(
+            filtered(&model, "level == error | message >> listening"),
+            ["job failed", "listening"]
+        );
+        assert_eq!(
+            filtered(&model, "!(level >= warn)"),
+            ["minimal", "listening"]
+        );
+    }
+
+    #[test]
+    fn a_filter_leaves_the_columns_and_the_order_alone() {
+        // Filtering happens before the values are read, so a column which is
+        // only used by the filter is not drawn, and what is left is still
+        // sorted.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let args = crate::cmd::args::parse_args("target >> 'demo::'").unwrap();
+        let state = State {
+            columns: vec![Column::Message],
+            sort: vec![(Column::Level, Order::Descending)],
+            filter: Some(Predicate::parse(&args).unwrap()),
+        };
+        let display::Data::Table(table) = model.render(&state) else {
+            panic!("not a table");
+        };
+
+        assert_eq!(table.headers, ["message"]);
+        assert_eq!(
+            table.rows,
+            [["job failed"], ["slow query"], ["listening"]]
+                .map(|row| row.map(str::to_owned).to_vec())
+        );
+    }
+
+    #[test]
+    fn a_filter_which_nothing_passes_leaves_an_empty_table() {
+        // The headers say what would be shown, and the count says nothing is
+        // -- better than an empty screen which looks like no events were read.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        assert!(filtered(&model, "message >> nothing").is_empty());
     }
 
     #[test]

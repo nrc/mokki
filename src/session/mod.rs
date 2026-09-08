@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     Options,
-    cmd::Dispatcher,
+    cmd::{Dispatcher, predicate::Predicate},
     display,
     input::Input,
     model::{Column, Model},
@@ -190,6 +190,7 @@ pub struct History {
 pub struct State {
     pub columns: Vec<Column>,
     pub sort: Vec<(Column, Order)>,
+    pub filter: Option<Predicate>,
 }
 
 impl Default for State {
@@ -197,6 +198,7 @@ impl Default for State {
         Self {
             columns: DEFAULT_COLUMNS.to_vec(),
             sort: DEFAULT_SORT_COLUMNS.to_vec(),
+            filter: None,
         }
     }
 }

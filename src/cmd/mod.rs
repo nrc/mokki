@@ -1,12 +1,13 @@
 use std::sync::LazyLock;
 
 use crate::{
-    cmd::args::ParsedArg,
+    cmd::{args::ParsedArg, predicate::Predicate},
     model::Column,
     session::{Order, Session, SidebarController, State, View, ViewState},
 };
 
-mod args;
+pub(crate) mod args;
+pub(crate) mod predicate;
 
 pub struct Dispatcher {}
 
@@ -67,11 +68,12 @@ struct Command {
     exec: CmdFn,
 }
 
-const COMMANDS: [Command; 4] = [
+const COMMANDS: [Command; 5] = [
     Command::help(),
     Command::exit(),
     Command::columns(),
     Command::sort(),
+    Command::filter(),
 ];
 
 impl Command {
@@ -88,7 +90,7 @@ impl Command {
             args: Vec<ParsedArg>,
         ) -> Result<(State, ViewState), String> {
             let sidebar = match args.first() {
-                Some(ParsedArg::Atom(n)) => {
+                Some(ParsedArg::Atom(n, _)) => {
                     let Ok(cmd) = lookup_cmd(n) else {
                         return Err(format!("Unknown command: {n}"));
                     };
@@ -162,7 +164,7 @@ COMMAND: a command to provide detailed help for",
                     ));
                 }
                 Some(arg) => match arg {
-                    ParsedArg::Atom(arg) => match arg.chars().next() {
+                    ParsedArg::Atom(arg, _) => match arg.chars().next() {
                         Some('+') => {
                             let col: Column = arg[1..].parse()?;
                             if !state.columns.contains(&col) {
@@ -189,7 +191,7 @@ COMMAND: a command to provide detailed help for",
                         let cols = cols
                             .iter()
                             .map(|a| {
-                                let ParsedArg::Atom(a) = a else {
+                                let ParsedArg::Atom(a, _) = a else {
                                     return Err(format!("Unexpected argument: {a}"));
                                 };
                                 a.parse()
@@ -243,28 +245,26 @@ Available columns:
                     view.status
                         .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
                 }
-                Some(ParsedArg::Atom(arg)) => state.sort = vec![parse_sort_column(arg)?],
+                Some(ParsedArg::Atom(arg, _)) => state.sort = vec![parse_sort_column(arg)?],
                 Some(ParsedArg::Group(cols)) => {
                     let cols = cols
                         .iter()
                         .map(|a| {
-                            let ParsedArg::Atom(a) = a else {
-                                return Err(format!("Unexpected argument: {a}"));
+                            let ParsedArg::Atom(a, _) = a else {
+                                return Err(format!("Unexpected argument: `{a}`"));
                             };
                             parse_sort_column(a)
                         })
                         .collect::<Result<Vec<(Column, Order)>, String>>()?;
-                    // A repeated column can only break a tie its first
-                    // appearance already broke, whichever way round each is
-                    // read, so it is a typo rather than a sort order.
+                    
                     for (i, (col, _)) in cols.iter().enumerate() {
                         if cols[..i].iter().any(|(c, _)| c == col) {
-                            return Err(format!("Duplicate sort column: {col}"));
+                            return Err(format!("Duplicate sort column: `{col}`"));
                         }
                     }
                     state.sort = cols;
                 }
-                Some(p @ ParsedArg::Pair(_, _)) => return Err(format!("Unexpected argument: {p}")),
+                Some(p @ ParsedArg::Pair(_, _)) => return Err(format!("Unexpected argument: `{p}`")),
             }
 
             Ok((state, view))
@@ -291,6 +291,54 @@ Available columns:
   ",
             signature: "sort [[+|-]?COL | ([+|-]?COL,*)]",
             exec: &sort,
+        }
+    }
+
+    const fn filter() -> Self {
+        fn filter(
+            mut state: State,
+            view: ViewState,
+            args: Vec<ParsedArg>,
+        ) -> Result<(State, ViewState), String> {
+            let clear = match args.as_slice() {
+                [] => true,
+                [ParsedArg::Group(group)] => group.is_empty(),
+                _ => false,
+            };
+
+            if clear {
+                state.filter = None;
+            } else {
+                state.filter = Some(Predicate::parse(&args)?);
+            }
+
+            Ok((state, view))
+        }
+
+        Command {
+            name: "filter",
+            aliases: &[],
+            help: "Filter the displayed events.
+
+PREDICATE: logical predicate for filtering events. If the predicate evaluates to true, the event is retained.
+
+The grammar of predicates is:
+
+predicate ::= COL | binop | `!` predicate
+            | predicate `&` predicate
+            | predicate `|` predicate
+binop     ::= literal op literal
+literal   ::= number | string | COL
+op        ::= `==` | `!=` | `<` | `>` | `<=` | `>=` | `>>`
+
+Where COL is the name of a column, a string is a single word or quoted string, and `>>` is the 'contains' operator. Any fragment may be wrapped in parentheses for precedence.
+
+An atomic COL is true if there is any value in that column for an event.
+
+A quoted string is always a string, not a column or number.
+",
+            signature: "filter [PREDICATE]",
+            exec: &filter,
         }
     }
 }
@@ -645,6 +693,82 @@ mod tests {
             panic!("`thread` is no column");
         };
         assert_eq!(error, "no column named `thread`");
+    }
+
+    /// The filter a line leaves behind.
+    fn filter(args: &str) -> Option<Predicate> {
+        exec_args(&Command::filter(), args)
+            .unwrap_or_else(|e| panic!("`filter {args}` failed: {e}"))
+            .0
+            .filter
+    }
+
+    #[test]
+    fn filter_sets_the_predicate_the_line_reads_as() {
+        let expected = Predicate::parse(&args::parse_args("level >= warn").unwrap()).unwrap();
+        assert_eq!(filter("level >= warn"), Some(expected));
+    }
+
+    #[test]
+    fn a_filter_needs_no_parentheses_around_the_whole_of_it() {
+        // The arguments are the predicate, so the parens are only the ones
+        // written inside it.
+        assert_eq!(filter("a == b & c == d"), filter("(a == b) & (c == d)"));
+    }
+
+    #[test]
+    fn filter_on_its_own_shows_every_event_again() {
+        // There is no empty predicate to set, so a line with nothing to filter
+        // by is how to drop the filter -- unlike `columns` and `sort`, which
+        // report what they hold.
+        let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
+        let (state, _) = (Command::filter().exec)(state, view, Vec::new()).unwrap();
+        assert_eq!(state.filter, None);
+    }
+
+    #[test]
+    fn empty_parens_say_the_same_as_nothing_at_all() {
+        // `sort ()` is how a sort order is cleared, so `filter ()` clears a
+        // filter rather than failing to be a predicate.
+        let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
+        let (state, _) =
+            (Command::filter().exec)(state, view, args::parse_args("()").unwrap()).unwrap();
+        assert_eq!(state.filter, None);
+
+        // Parens with a predicate in them are still that predicate, and parens
+        // holding nothing but parens are still no predicate.
+        assert_eq!(filter("(level >= warn)"), filter("level >= warn"));
+        assert!(exec_args(&Command::filter(), "(())").is_err());
+    }
+
+    #[test]
+    fn a_filter_replaces_the_one_before_it() {
+        let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
+        let args = args::parse_args("message >> x").unwrap();
+        let (state, _) = (Command::filter().exec)(state, view, args).unwrap();
+        assert_eq!(
+            state.filter,
+            Some(Predicate::parse(&args::parse_args("message >> x").unwrap()).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_line_which_is_no_predicate_leaves_the_filter_alone() {
+        // The error is the predicate parser's, passed on as it is.
+        let Err(error) = exec_args(&Command::filter(), "level & time") else {
+            panic!("`level & time` joins two columns");
+        };
+        assert_eq!(
+            error,
+            "`&` joins two predicates, and its left side is the column `level`"
+        );
+    }
+
+    #[test]
+    fn filter_leaves_the_columns_and_the_sort_order_alone() {
+        let (state, _) = exec_args(&Command::filter(), "level >= warn").unwrap();
+        assert_eq!(state.columns, State::default().columns);
+        assert_eq!(state.sort, State::default().sort);
     }
 
     #[test]

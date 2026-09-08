@@ -10,7 +10,6 @@ mod display;
 mod input;
 mod json;
 mod model;
-mod run;
 mod session;
 mod tui;
 

@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -120,6 +120,24 @@ impl fmt::Display for Level {
     }
 }
 
+/// The inverse of the `Display` impl above, for reading a level out of what a
+/// filter was typed with: `level >= warn` compares levels rather than the text
+/// they print as, so the text has to become one.
+impl FromStr for Level {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Level, String> {
+        match s {
+            "trace" => Ok(Level::Trace),
+            "debug" => Ok(Level::Debug),
+            "info" => Ok(Level::Info),
+            "warn" => Ok(Level::Warn),
+            "error" => Ok(Level::Error),
+            _ => Err(format!("no level named `{s}`")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +218,29 @@ mod tests {
         assert_eq!(parse(r#""ERROR""#), Level::Error);
         assert_eq!(parse(r#""info""#), Level::Info);
         assert!(Level::Trace < Level::Error);
+    }
+
+    #[test]
+    fn every_level_reads_back_from_the_name_it_prints() {
+        for level in [
+            Level::Trace,
+            Level::Debug,
+            Level::Info,
+            Level::Warn,
+            Level::Error,
+        ] {
+            let name = level.to_string();
+            assert_eq!(name.parse::<Level>(), Ok(level), "`{name}`");
+        }
+    }
+
+    #[test]
+    fn a_name_which_is_no_level_is_reported_with_the_name() {
+        // Lowercase and whole, as the `Display` impl writes it -- unlike the
+        // JSON, which is uppercase, this is what a person types.
+        for name in ["WARN", "Warn", "warning", "", " warn"] {
+            assert!(name.parse::<Level>().is_err(), "`{name}`");
+        }
     }
 
     #[test]
