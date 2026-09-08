@@ -173,6 +173,17 @@ pub enum Column {
 }
 
 impl Column {
+    /// Every column there is, for the searches which read all of them rather
+    /// than the displayed set.
+    const ALL: [Column; 6] = [
+        Column::Date,
+        Column::Time,
+        Column::Message,
+        Column::Span,
+        Column::Level,
+        Column::Target,
+    ];
+
     fn value(&self, event: &Event, model: &Model) -> Option<ColumnValue> {
         match self {
             Column::Date | Column::Time => event.time.map(ColumnValue::Timestamp),
@@ -383,10 +394,7 @@ impl Model {
         let mut events: Vec<_> = self
             .events
             .iter()
-            .filter(|e| match &state.filter {
-                Some(predicate) => self.matches(e, predicate),
-                None => true,
-            })
+            .filter(|e| self.shown(e, state))
             .map(|e| columns.iter().map(|c| c.value(e, self)).collect::<Vec<_>>())
             .collect();
         events.sort_by(|a, b| {
@@ -434,6 +442,38 @@ impl Model {
             .collect();
 
         display::Data::Table(display::Table { headers, rows })
+    }
+
+    /// Whether an event is drawn.
+    ///
+    /// The filter and the search term narrow the table for reasons of their
+    /// own, so an event has to pass both of them rather than either one.
+    fn shown(&self, event: &Event, state: &State) -> bool {
+        if let Some(predicate) = &state.filter
+            && !self.matches(event, predicate)
+        {
+            return false;
+        }
+
+        match &state.search {
+            Some(term) => self.holds_text(event, term),
+            None => true,
+        }
+    }
+
+    /// Whether any column holds `term`, which is what `search` keeps an event
+    /// for.
+    ///
+    /// A column is read as the text it is drawn with, as `>>` reads it, so
+    /// `09:00` finds an hour of events. Every column is searched, not only the
+    /// displayed ones: which columns are on show is how the table is read, not
+    /// what the events are.
+    fn holds_text(&self, event: &Event, term: &str) -> bool {
+        Column::ALL.iter().any(|column| {
+            column
+                .value(event, self)
+                .is_some_and(|value| column.stringify(value).contains(term))
+        })
     }
 
     /// Whether an event passes a filter.
@@ -1972,6 +2012,7 @@ mod tests {
             columns: columns.to_vec(),
             sort: sort.to_vec(),
             filter: None,
+            search: None,
         };
         match model.render(&state) {
             display::Data::Table(table) => table,
@@ -2161,6 +2202,7 @@ mod tests {
             columns: vec![Column::Message],
             sort: vec![(Column::Time, Order::Ascending)],
             filter: Some(Predicate::parse(&args).expect("the filter is a predicate")),
+            search: None,
         };
         let display::Data::Table(table) = model.render(&state) else {
             panic!("not a table: `{filter}`");
@@ -2287,6 +2329,7 @@ mod tests {
             columns: vec![Column::Message],
             sort: vec![(Column::Level, Order::Descending)],
             filter: Some(Predicate::parse(&args).unwrap()),
+            search: None,
         };
         let display::Data::Table(table) = model.render(&state) else {
             panic!("not a table");
@@ -2306,6 +2349,99 @@ mod tests {
         // -- better than an empty screen which looks like no events were read.
         let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
         assert!(filtered(&model, "message >> nothing").is_empty());
+    }
+
+    /// The messages a search term leaves, in the order they are drawn.
+    fn searched(model: &Model, term: &str) -> Vec<String> {
+        let state = State {
+            columns: vec![Column::Message],
+            sort: vec![(Column::Time, Order::Ascending)],
+            filter: None,
+            search: Some(term.to_owned()),
+        };
+        let display::Data::Table(table) = model.render(&state) else {
+            panic!("not a table: `{term}`");
+        };
+        table
+            .rows
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect()
+    }
+
+    #[test]
+    fn a_search_term_is_looked_for_in_every_column() {
+        // One term, found in a different column each time: the message, the
+        // span, the target, and the level -- which is drawn in lower case, so
+        // that is how it is found.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        assert_eq!(searched(&model, "slow"), ["slow query"]);
+        assert_eq!(searched(&model, "query"), ["slow query"]);
+        assert_eq!(searched(&model, "worker"), ["job failed"]);
+        // The untimed event has no time, so it sorts before the one which has.
+        assert_eq!(searched(&model, "info"), ["minimal", "listening"]);
+    }
+
+    #[test]
+    fn a_column_which_is_not_displayed_is_searched_too() {
+        // Only the message is drawn, and the term is in the target: which
+        // columns are on show is how the table is read, not what the events
+        // are.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        assert_eq!(searched(&model, "::db"), ["slow query"]);
+    }
+
+    #[test]
+    fn a_search_reads_a_column_as_it_is_drawn() {
+        // A timestamp is one instant and the table shows two spellings of it,
+        // so both are searchable -- and neither is the text the event was read
+        // from.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        assert_eq!(searched(&model, "07:04:38.000002"), ["job failed"]);
+        assert_eq!(
+            searched(&model, "2026-08-24"),
+            ["slow query", "job failed", "listening"]
+        );
+    }
+
+    #[test]
+    fn a_search_is_case_sensitive() {
+        // As `>>` is: the two look for text the same way, so a term which
+        // finds nothing here would find nothing written as a filter either.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        assert!(searched(&model, "Query").is_empty());
+        assert!(searched(&model, "WARN").is_empty());
+    }
+
+    #[test]
+    fn a_search_and_a_filter_both_have_to_pass() {
+        // Either one alone keeps more than the two of them together do, so
+        // this is the check that the search narrows the filtered table rather
+        // than replacing what it left.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let args = crate::cmd::args::parse_args("level >= warn").unwrap();
+        let state = State {
+            columns: vec![Column::Message],
+            sort: vec![(Column::Time, Order::Ascending)],
+            filter: Some(Predicate::parse(&args).unwrap()),
+            search: Some("demo".to_owned()),
+        };
+        let display::Data::Table(table) = model.render(&state) else {
+            panic!("not a table");
+        };
+
+        assert_eq!(
+            filtered(&model, "level >= warn"),
+            ["slow query", "job failed"]
+        );
+        assert_eq!(
+            searched(&model, "demo"),
+            ["minimal", "slow query", "job failed", "listening"]
+        );
+        assert_eq!(
+            table.rows,
+            [["slow query"], ["job failed"]].map(|row| row.map(str::to_owned).to_vec())
+        );
     }
 
     #[test]

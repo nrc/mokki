@@ -191,6 +191,7 @@ pub struct State {
     pub columns: Vec<Column>,
     pub sort: Vec<(Column, Order)>,
     pub filter: Option<Predicate>,
+    pub search: Option<String>,
 }
 
 impl Default for State {
@@ -199,6 +200,7 @@ impl Default for State {
             columns: DEFAULT_COLUMNS.to_vec(),
             sort: DEFAULT_SORT_COLUMNS.to_vec(),
             filter: None,
+            search: None,
         }
     }
 }
