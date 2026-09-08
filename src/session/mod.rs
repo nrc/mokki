@@ -189,7 +189,7 @@ pub struct History {
 #[derive(Clone)]
 pub struct State {
     pub columns: Vec<Column>,
-    pub sort: Vec<Column>,
+    pub sort: Vec<(Column, Order)>,
 }
 
 impl Default for State {
@@ -197,6 +197,35 @@ impl Default for State {
         Self {
             columns: DEFAULT_COLUMNS.to_vec(),
             sort: DEFAULT_SORT_COLUMNS.to_vec(),
+        }
+    }
+}
+
+/// The direction a sort column is read in.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl Order {
+    /// How a sort column is written in a command's arguments and reported
+    /// back. Ascending is the default, so it is written by saying nothing --
+    /// `sort (time -level)` and `sort (+time -level)` are the same order.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Order::Ascending => "",
+            Order::Descending => "-",
+        }
+    }
+
+    /// The arrow which marks a sorted column's heading, pointing the way the
+    /// values grow down the table.
+    pub fn indicator(self) -> &'static str {
+        match self {
+            Order::Ascending => "▲",
+            Order::Descending => "▼",
         }
     }
 }
@@ -209,7 +238,10 @@ const DEFAULT_COLUMNS: [Column; 5] = [
     Column::Target,
 ];
 
-const DEFAULT_SORT_COLUMNS: [Column; 2] = [Column::Time, Column::Span];
+const DEFAULT_SORT_COLUMNS: [(Column, Order); 2] = [
+    (Column::Time, Order::Ascending),
+    (Column::Span, Order::Ascending),
+];
 
 #[derive(Default)]
 pub struct ViewState {

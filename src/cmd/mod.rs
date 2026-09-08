@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use crate::{
     cmd::args::ParsedArg,
     model::Column,
-    session::{Session, SidebarController, State, View, ViewState},
+    session::{Order, Session, SidebarController, State, View, ViewState},
 };
 
 mod args;
@@ -241,9 +241,9 @@ Available columns:
                 }
                 None => {
                     view.status
-                        .set_message(format!("Current sort order: {}.", column_list(&state.sort)));
+                        .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
                 }
-                Some(ParsedArg::Atom(arg)) => state.sort = vec![arg.parse()?],
+                Some(ParsedArg::Atom(arg)) => state.sort = vec![parse_sort_column(arg)?],
                 Some(ParsedArg::Group(cols)) => {
                     let cols = cols
                         .iter()
@@ -251,11 +251,14 @@ Available columns:
                             let ParsedArg::Atom(a) = a else {
                                 return Err(format!("Unexpected argument: {a}"));
                             };
-                            a.parse()
+                            parse_sort_column(a)
                         })
-                        .collect::<Result<Vec<Column>, String>>()?;
-                    for (i, col) in cols.iter().enumerate() {
-                        if cols[..i].contains(col) {
+                        .collect::<Result<Vec<(Column, Order)>, String>>()?;
+                    // A repeated column can only break a tie its first
+                    // appearance already broke, whichever way round each is
+                    // read, so it is a typo rather than a sort order.
+                    for (i, (col, _)) in cols.iter().enumerate() {
+                        if cols[..i].iter().any(|(c, _)| c == col) {
                             return Err(format!("Duplicate sort column: {col}"));
                         }
                     }
@@ -276,6 +279,8 @@ COL: the name of a column.
 
 With one or many columns, defines the current sort order. With no columns as arguments, displays the current sort order.
 
+Use `+` to indicate ascending order (the default) and `-` to indicate descending order.
+
 Available columns:
   - `date`
   - `time`
@@ -284,10 +289,32 @@ Available columns:
   - `level`
   - `target`
   ",
-            signature: "sort [COL | (COL,*)]",
+            signature: "sort [[+|-]?COL | ([+|-]?COL,*)]",
             exec: &sort,
         }
     }
+}
+
+/// One sort column, read from `COL`, `+COL` or `-COL`.
+fn parse_sort_column(arg: &str) -> Result<(Column, Order), String> {
+    match arg.strip_prefix('-') {
+        Some(name) => Ok((name.parse()?, Order::Descending)),
+        // `+` is allowed but says nothing: ascending is the default.
+        None => Ok((
+            arg.strip_prefix('+').unwrap_or(arg).parse()?,
+            Order::Ascending,
+        )),
+    }
+}
+
+/// Sort columns as a comma-separated list, written the way `sort` reads them
+/// back, so what is reported can be typed in again.
+fn sort_list(columns: &[(Column, Order)]) -> String {
+    columns
+        .iter()
+        .map(|(c, o)| format!("{}{c}", o.prefix()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Columns as a comma-separated list, for the commands which report the set
@@ -459,7 +486,7 @@ mod tests {
     }
 
     /// The sort order a line leaves behind.
-    fn sorted(args: &str) -> Vec<Column> {
+    fn sorted(args: &str) -> Vec<(Column, Order)> {
         exec_args(&Command::sort(), args)
             .unwrap_or_else(|e| panic!("`sort {args}` failed: {e}"))
             .0
@@ -496,14 +523,18 @@ mod tests {
 
     #[test]
     fn a_single_sort_column_needs_no_parens() {
-        assert_eq!(sorted("level"), [Column::Level]);
+        assert_eq!(sorted("level"), [(Column::Level, Order::Ascending)]);
     }
 
     #[test]
     fn a_group_sets_the_whole_sort_order() {
         assert_eq!(
             sorted("(level time message)"),
-            [Column::Level, Column::Time, Column::Message]
+            [
+                (Column::Level, Order::Ascending),
+                (Column::Time, Order::Ascending),
+                (Column::Message, Order::Ascending)
+            ]
         );
     }
 
@@ -545,7 +576,7 @@ mod tests {
     fn only_the_first_sort_argument_is_read() {
         // As `columns` does: a set is written with parens, and a second
         // argument is not one.
-        assert_eq!(sorted("level message"), [Column::Level]);
+        assert_eq!(sorted("level message"), [(Column::Level, Order::Ascending)]);
     }
 
     #[test]
@@ -553,14 +584,73 @@ mod tests {
         // The two sets are independent -- the events can be put in order by
         // something the table does not show.
         let (state, _) = exec_args(&Command::sort(), "date").unwrap();
-        assert_eq!(state.sort, [Column::Date]);
+        assert_eq!(state.sort, [(Column::Date, Order::Ascending)]);
         assert_eq!(state.columns, State::default().columns);
     }
 
     #[test]
+    fn a_minus_reads_a_column_backwards() {
+        assert_eq!(sorted("-level"), [(Column::Level, Order::Descending)]);
+        assert_eq!(
+            sorted("(-level time)"),
+            [
+                (Column::Level, Order::Descending),
+                (Column::Time, Order::Ascending)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plus_says_no_more_than_the_bare_name_does() {
+        // Ascending is the default, so `+` is only there to be written
+        // opposite a `-` -- it must not read as a different order.
+        assert_eq!(sorted("+level"), sorted("level"));
+        assert_eq!(sorted("(+level +time)"), sorted("(level time)"));
+    }
+
+    #[test]
+    fn an_order_is_reported_the_way_it_is_typed() {
+        // What is reported has to be what would set the same order again, so
+        // the descending column keeps its `-` and the ascending one has none.
+        let (state, view) = exec_args(&Command::sort(), "(-level time)").unwrap();
+        let view = (Command::sort().exec)(state, view, Vec::new()).unwrap().1;
+        assert!(
+            view.status
+                .display()
+                .contains("Current sort order: -level, time."),
+            "{}",
+            view.status.display()
+        );
+    }
+
+    #[test]
+    fn a_column_is_a_duplicate_whichever_way_round_it_is_read() {
+        // The second appearance still breaks no tie the first left, so the
+        // direction does not make it a different column.
+        let Err(error) = exec_args(&Command::sort(), "(time -time)") else {
+            panic!("`time` is named twice");
+        };
+        assert_eq!(error, "Duplicate sort column: time");
+    }
+
+    #[test]
+    fn a_sign_with_no_column_after_it_is_an_error() {
+        // The sign is stripped and what is left has to name a column; `-` on
+        // its own leaves nothing. (A sign in the middle of a word does not
+        // reach here at all -- the argument parser rejects it first.)
+        for args in ["-", "+", "-thread"] {
+            assert!(exec_args(&Command::sort(), args).is_err(), "`sort {args}`");
+        }
+        let Err(error) = exec_args(&Command::sort(), "-thread") else {
+            panic!("`thread` is no column");
+        };
+        assert_eq!(error, "no column named `thread`");
+    }
+
+    #[test]
     fn columns_on_its_own_still_reports_its_own_set() {
-        // Both commands report through `column_list`, so this is the check
-        // that they report different sets.
+        // The two commands report through helpers of the same shape, so this
+        // is the check that they report different sets.
         assert!(
             message(&Command::columns(), "").contains("Currently displayed columns: time, message"),
             "{}",

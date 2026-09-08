@@ -7,7 +7,7 @@ use serde_json::{Map, Value as JsonValue};
 use crate::{
     display,
     json::{self, Level},
-    session::State,
+    session::{Order, State},
 };
 
 pub struct Model {
@@ -207,9 +207,6 @@ impl fmt::Display for Column {
     }
 }
 
-/// The inverse of the `Display` impl above: a column is read back from the
-/// name it prints, and from nothing else, so a name which has been written out
-/// -- to a session file, or in the help -- always reads back.
 impl FromStr for Column {
     type Err = String;
 
@@ -293,7 +290,17 @@ impl Model {
             return display::Data::None;
         }
 
-        let headers = state.columns.iter().map(ToString::to_string).collect();
+        // A column which is sorted by carries an arrow saying which way, so
+        // that an order set by a column off to the side of the table -- or one
+        // which is not in it at all -- can still be read off the screen.
+        let headers = state
+            .columns
+            .iter()
+            .map(|c| match state.sort.iter().find(|(sc, _)| sc == c) {
+                Some((_, order)) => format!("{c} {}", order.indicator()),
+                None => c.to_string(),
+            })
+            .collect();
 
         // Sorting reads a column's value, which does not need the column to be
         // on show: the values are computed for the displayed columns followed
@@ -303,11 +310,11 @@ impl Model {
         let sort: Vec<_> = state
             .sort
             .iter()
-            .map(|c| match columns.iter().position(|cc| cc == c) {
-                Some(i) => i,
+            .map(|(c, order)| match columns.iter().position(|cc| cc == c) {
+                Some(i) => (i, *order),
                 None => {
                     columns.push(*c);
-                    columns.len() - 1
+                    (columns.len() - 1, *order)
                 }
             })
             .collect();
@@ -318,24 +325,32 @@ impl Model {
             .map(|e| columns.iter().map(|c| c.value(e, self)).collect::<Vec<_>>())
             .collect();
         events.sort_by(|a, b| {
-            for &s in &sort {
+            for &(s, order) in &sort {
                 let a = &a[s];
                 let b = &b[s];
 
-                match (a, b) {
+                // A descending column reverses the whole comparison, missing
+                // values included: they sort first one way round and last the
+                // other, rather than staying pinned to one end of the table.
+                let ordering = match (a, b) {
                     (None, None) => continue,
-                    (None, Some(_)) => return Ordering::Less,
-                    (Some(_), None) => return Ordering::Greater,
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(_), None) => Ordering::Greater,
                     (Some(a), Some(b)) => {
                         if a == b {
                             continue;
                         } else if a < b {
-                            return Ordering::Less;
+                            Ordering::Less
                         } else {
-                            return Ordering::Greater;
+                            Ordering::Greater
                         }
                     }
-                }
+                };
+
+                return match order {
+                    Order::Ascending => ordering,
+                    Order::Descending => ordering.reverse(),
+                };
             }
 
             Ordering::Equal
@@ -1814,7 +1829,7 @@ mod tests {
         r#"{"timestamp":"2026-08-24T07:04:38.000002Z","level":"DEBUG","fields":{"message":"b"}}"#;
 
     /// The table a state renders to.
-    fn rendered(model: &Model, columns: &[Column], sort: &[Column]) -> display::Table {
+    fn rendered(model: &Model, columns: &[Column], sort: &[(Column, Order)]) -> display::Table {
         let state = State {
             columns: columns.to_vec(),
             sort: sort.to_vec(),
@@ -1846,7 +1861,11 @@ mod tests {
         // The sort column's value is computed for the comparison and then
         // dropped: the table is still one column wide, and it is the message.
         let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(&model, &[Column::Message], &[Column::Level]);
+        let table = rendered(
+            &model,
+            &[Column::Message],
+            &[(Column::Level, Order::Ascending)],
+        );
 
         assert_eq!(table.headers, ["message"]);
         assert_eq!(column(&table), ["b", "c", "a"]);
@@ -1855,7 +1874,11 @@ mod tests {
     #[test]
     fn events_are_sorted_by_a_column_which_is_displayed() {
         let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(&model, &[Column::Message], &[Column::Message]);
+        let table = rendered(
+            &model,
+            &[Column::Message],
+            &[(Column::Message, Order::Ascending)],
+        );
         assert_eq!(column(&table), ["a", "b", "c"]);
     }
 
@@ -1864,7 +1887,14 @@ mod tests {
         // Both events are at the same level, so the order is the one the time
         // gives -- and neither column is on show.
         let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
-        let table = rendered(&model, &[Column::Message], &[Column::Level, Column::Time]);
+        let table = rendered(
+            &model,
+            &[Column::Message],
+            &[
+                (Column::Level, Order::Ascending),
+                (Column::Time, Order::Ascending),
+            ],
+        );
 
         // `MINIMAL` has no timestamp, and a missing value sorts first.
         assert_eq!(column(&table), ["b", "minimal", "c", "a"]);
@@ -1886,21 +1916,108 @@ mod tests {
         let table = rendered(
             &model,
             &[Column::Message, Column::Level],
-            &[Column::Level, Column::Time],
+            &[
+                (Column::Level, Order::Ascending),
+                (Column::Time, Order::Ascending),
+            ],
         );
 
-        assert_eq!(table.headers, ["message", "level"]);
+        // `level` is sorted by, so its heading carries the arrow.
+        assert_eq!(table.headers, ["message", "level ▲"]);
         assert_eq!(table.rows[0], ["b", "debug"]);
         assert!(table.rows.iter().all(|row| row.len() == 2));
     }
 
     #[test]
-    fn sorting_by_date_does_not_render_it() {
-        // `Column::Date` has no `stringify` yet, so this only works because
-        // the value of a column which is sorted by but not displayed is never
-        // turned into text.
+    fn a_descending_column_reads_the_other_way() {
         let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(&model, &[Column::Message], &[Column::Date]);
+        let table = rendered(
+            &model,
+            &[Column::Message],
+            &[(Column::Level, Order::Descending)],
+        );
+
+        assert_eq!(column(&table), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn a_missing_value_moves_to_the_other_end_of_a_descending_column() {
+        // A missing value sorts first ascending, so it has to sort last
+        // descending: pinning it to one end would make the two orders
+        // something other than each other's reverse.
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
+        let ascending = rendered(
+            &model,
+            &[Column::Message],
+            &[(Column::Time, Order::Ascending)],
+        );
+        let descending = rendered(
+            &model,
+            &[Column::Message],
+            &[(Column::Time, Order::Descending)],
+        );
+
+        assert_eq!(column(&ascending), ["minimal", "a", "b", "c"]);
+        assert_eq!(column(&descending), ["c", "b", "a", "minimal"]);
+    }
+
+    #[test]
+    fn only_one_sort_column_decides_a_pair_of_rows() {
+        // The second column breaks only the ties the first leaves, so
+        // reversing the first reverses the whole table even though the second
+        // still reads forwards.
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let table = rendered(
+            &model,
+            &[Column::Message],
+            &[
+                (Column::Level, Order::Descending),
+                (Column::Message, Order::Ascending),
+            ],
+        );
+
+        assert_eq!(column(&table), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn a_sorted_column_heading_says_which_way_it_reads() {
+        let model = model(&[FIRST_READ]);
+        let table = rendered(
+            &model,
+            &[Column::Message, Column::Level, Column::Target],
+            &[
+                (Column::Level, Order::Descending),
+                (Column::Message, Order::Ascending),
+            ],
+        );
+
+        assert_eq!(table.headers, ["message ▲", "level ▼", "target"]);
+    }
+
+    #[test]
+    fn a_column_sorted_by_but_not_displayed_marks_no_heading() {
+        // There is no heading to mark, and the ones which are there are not
+        // the column which put the events in this order.
+        let model = model(&[FIRST_READ]);
+        let table = rendered(
+            &model,
+            &[Column::Message],
+            &[(Column::Level, Order::Descending)],
+        );
+
+        assert_eq!(table.headers, ["message"]);
+    }
+
+    #[test]
+    fn sorting_by_date_does_not_render_it() {
+        // `date` and `time` read the same value, so sorting by one of them
+        // orders the table without putting the other's text in it.
+        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let table = rendered(
+            &model,
+            &[Column::Message],
+            &[(Column::Date, Order::Ascending)],
+        );
         assert_eq!(column(&table), ["a", "b", "c"]);
     }
 }
