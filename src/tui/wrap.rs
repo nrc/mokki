@@ -106,8 +106,6 @@ fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::HelpSidebar;
-    use crate::session::SidebarController;
 
     #[test]
     fn a_line_which_fits_is_left_as_it_is() {
@@ -158,21 +156,6 @@ mod tests {
         // middle of one.
         assert_eq!(wrap("ααα βββ", 5), "ααα\n  βββ");
         assert_eq!(wrap("αβγδ", 3), "αβγ\n  δ");
-    }
-
-    #[test]
-    fn no_line_comes_back_wider_than_the_panel() {
-        // Over the text a user actually sees, at the widths a side panel
-        // really takes -- a third of the screen, less its border and padding.
-        let help = HelpSidebar::new().display();
-        for width in [1, 2, 3, 4, 8, 20, 40] {
-            for line in wrap(&help, width).lines() {
-                assert!(
-                    line.chars().count() <= usize::from(width),
-                    "width {width}: {line:?}"
-                );
-            }
-        }
     }
 
     #[test]

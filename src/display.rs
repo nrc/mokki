@@ -1,7 +1,7 @@
 #[derive(Debug, Clone, Default)]
 pub enum Data {
     Table(Table),
-    Tree,
+    //Tree,
     #[default]
     None,
 }

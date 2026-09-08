@@ -186,7 +186,7 @@ impl Shown {
     fn rows(&self) -> usize {
         match &self.content {
             Data::Table(table) => table.rows.len(),
-            Data::Tree | Data::None => 0,
+            Data::None => 0,
         }
     }
 
@@ -471,8 +471,7 @@ impl Tui {
     fn draw_main(&self, frame: &mut Frame, area: Rect, content: &Data) {
         match content {
             Data::Table(table) => self.draw_table(frame, area, table),
-            // todo the tree
-            Data::Tree | Data::None => {
+            Data::None => {
                 self.body_height.set(0);
                 frame.render_widget(panel_block(), area);
             }
@@ -1649,7 +1648,7 @@ mod tests {
         // Nothing to scroll and nothing to count, for a table with no rows in
         // it and for the panels which are not tables at all.
         let (tui, session) = bound();
-        for content in [table(&["head"], &[]), Data::Tree, Data::None] {
+        for content in [table(&["head"], &[]), Data::None] {
             show_content(&tui, &session, content);
             let drawn = drawn(&tui, 40, 20);
             assert!(!drawn.contains(THUMB), "{drawn}");
@@ -1683,16 +1682,6 @@ mod tests {
         tui.handle_event(press(KeyCode::Down));
         assert_eq!(tui.input, "export");
         assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
-    }
-
-    #[test]
-    fn nothing_is_drawn_in_the_main_panel_for_a_tree_or_for_nothing() {
-        // The tree is still to come; `None` is a session with nothing to show.
-        let (tui, session) = bound();
-        for content in [Data::Tree, Data::None] {
-            show_content(&tui, &session, content);
-            assert!(main_panel(&tui, 40, 20).iter().all(String::is_empty));
-        }
     }
 
     #[test]
