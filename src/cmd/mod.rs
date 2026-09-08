@@ -1,6 +1,11 @@
 use std::sync::LazyLock;
 
-use crate::session::{Session, SidebarController, State, View, ViewState};
+use crate::{
+    cmd::args::ParsedArg,
+    session::{Session, SidebarController, State, View, ViewState},
+};
+
+mod args;
 
 pub struct Dispatcher {}
 
@@ -10,19 +15,15 @@ impl Dispatcher {
     /// Matching on a prefix means a short word can name more than one command;
     /// which ones is what the user has to know to type more, so the error
     /// lists them rather than counting them.
-    pub fn dispatch(&self, cmd: ParsedCmd) -> Result<CmdFn, String> {
-        let matched: Vec<_> = COMMANDS.iter().filter(|c| c.matches(&cmd.name)).collect();
+    pub fn lookup(&self, cmd: &str) -> Result<CmdFn, String> {
+        let matched: Vec<_> = COMMANDS.iter().filter(|c| c.matches(cmd)).collect();
         // todo args
         match matched.as_slice() {
             [command] => Ok(command.exec),
-            [] => Err(format!("no command matches `{}`", cmd.name)),
+            [] => Err(format!("no command matches `{}`", cmd)),
             _ => {
                 let names: Vec<_> = matched.iter().map(|c| c.name).collect();
-                Err(format!(
-                    "`{}` could be any of: {}",
-                    cmd.name,
-                    names.join(", ")
-                ))
+                Err(format!("`{}` could be any of: {}", cmd, names.join(", ")))
             }
         }
     }
@@ -39,20 +40,19 @@ pub fn parse(input: &str) -> Result<Option<ParsedCmd>, Vec<String>> {
         // todo args, shortcut names
         Some(s) => Ok(Some(ParsedCmd {
             name: s.to_owned(),
-            args: Vec::new(),
+            args: args::parse_args(&input[s.len()..]).map_err(|s| vec![s])?,
         })),
         None => Ok(None),
     }
 }
 
 pub struct ParsedCmd {
-    name: String,
-    args: Vec<ParsedArg>,
+    pub name: String,
+    pub args: Vec<ParsedArg>,
 }
 
-pub struct ParsedArg {}
-
-pub type CmdFn = &'static dyn Fn(State, ViewState) -> Result<(State, ViewState), String>;
+pub type CmdFn =
+    &'static dyn Fn(State, ViewState, Vec<ParsedArg>) -> Result<(State, ViewState), String>;
 
 struct Command {
     name: &'static str,
@@ -60,8 +60,8 @@ struct Command {
     /// prefix of an alias finds the command too -- `q` reaches `exit` via `quit`.
     aliases: &'static [&'static str],
     help: &'static str,
+    signature: &'static str,
     exec: CmdFn,
-    // todo args & signature help
 }
 
 const COMMANDS: [Command; 2] = [Command::help(), Command::exit()];
@@ -74,7 +74,11 @@ impl Command {
     }
 
     const fn help() -> Self {
-        fn show_help(state: State, mut view: ViewState) -> Result<(State, ViewState), String> {
+        fn show_help(
+            state: State,
+            mut view: ViewState,
+            args: Vec<ParsedArg>,
+        ) -> Result<(State, ViewState), String> {
             view.show_sidebar(Box::new(HelpSidebar::new()));
 
             Ok((state, view))
@@ -83,13 +87,20 @@ impl Command {
         Command {
             name: "help",
             aliases: &[],
-            help: "Display this help message, or detailed help for any command.",
+            help: "Display this help message, or detailed help for any command.
+
+COMMAND: a command to provide detailed help for",
+            signature: "help [COMMAND]",
             exec: &show_help,
         }
     }
 
     const fn exit() -> Self {
-        fn exit(state: State, mut view: ViewState) -> Result<(State, ViewState), String> {
+        fn exit(
+            state: State,
+            mut view: ViewState,
+            _args: Vec<ParsedArg>,
+        ) -> Result<(State, ViewState), String> {
             view.terminate = true;
 
             Ok((state, view))
@@ -99,6 +110,7 @@ impl Command {
             name: "exit",
             aliases: &["quit"],
             help: "Exit Sawmill (ctrl + c).",
+            signature: "exit",
             exec: &exit,
         }
     }
@@ -153,7 +165,7 @@ mod tests {
     /// as the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
         let view_state = ViewState::new(&NoInput, crate::display::Data::None);
-        (command.exec)(State {}, view_state).unwrap()
+        (command.exec)(State {}, view_state, Vec::new()).unwrap()
     }
 
     #[test]
@@ -190,10 +202,9 @@ mod tests {
         // `q` is a prefix of no command name at all; it only reaches `exit`
         // through the alias.
         for typed in ["exit", "e", "quit", "q"] {
-            let cmd = parse(typed).unwrap().expect("a word is a command");
-            let exec = Dispatcher {}.dispatch(cmd).unwrap();
+            let exec = Dispatcher {}.lookup(typed).unwrap();
             let view_state = ViewState::new(&NoInput, crate::display::Data::None);
-            let (_, view) = exec(State {}, view_state).unwrap();
+            let (_, view) = exec(State {}, view_state, Vec::new()).unwrap();
             assert!(view.terminate, "`{typed}` did not reach exit");
         }
     }
@@ -211,8 +222,7 @@ mod tests {
     fn a_word_which_names_no_command_is_reported_with_the_word() {
         // A command is a function, which is not `Debug`, so the error comes
         // out by pattern rather than through `unwrap_err`.
-        let cmd = parse("zzz").unwrap().unwrap();
-        let Err(error) = Dispatcher {}.dispatch(cmd) else {
+        let Err(error) = Dispatcher {}.lookup("zzz") else {
             panic!("`zzz` names no command");
         };
         assert_eq!(error, "no command matches `zzz`");
@@ -224,11 +234,7 @@ mod tests {
         // to be ambiguous while no two commands share a prefix. It cannot be
         // typed -- `parse` gives back nothing for a blank line -- so the
         // command is built here rather than parsed.
-        let cmd = ParsedCmd {
-            name: String::new(),
-            args: Vec::new(),
-        };
-        let Err(error) = Dispatcher {}.dispatch(cmd) else {
+        let Err(error) = Dispatcher {}.lookup("") else {
             panic!("the empty name matches every command");
         };
         for command in &COMMANDS {

@@ -126,7 +126,7 @@ impl Session {
             Err(errors) => return self.fail(errors.join("; "), view),
         };
 
-        let f = match self.commands.dispatch(command) {
+        let f = match self.commands.lookup(&command.name) {
             Ok(f) => f,
             Err(e) => return self.fail(e, view),
         };
@@ -134,7 +134,11 @@ impl Session {
         self.history.states.push(self.state.clone());
         self.view_state.status.message = StatusMessage::None;
 
-        match f(take(&mut self.state), take(&mut self.view_state)) {
+        match f(
+            take(&mut self.state),
+            take(&mut self.view_state),
+            command.args,
+        ) {
             Ok((state, view_state)) => {
                 self.state = state;
                 self.view_state = view_state;
@@ -158,7 +162,7 @@ impl Session {
     }
 
     pub fn complete(&mut self, input: &str) -> Vec<String> {
-        let Ok(command) = crate::cmd::parse(input) else {
+        let Ok(Some(command)) = crate::cmd::parse(input) else {
             return vec![];
         };
         // todo
