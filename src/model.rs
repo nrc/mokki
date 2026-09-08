@@ -186,7 +186,7 @@ impl Column {
 
     fn stringify(&self, value: ColumnValue) -> String {
         match self {
-            Column::Date => todo!(),
+            Column::Date => value.timestamp().strftime("%F").to_string(),
             Column::Time => value.timestamp().strftime("%T.%6f").to_string(),
             Column::Level => value.level().to_string(),
             Column::Message | Column::Span | Column::Target => value.string(),

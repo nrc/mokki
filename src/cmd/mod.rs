@@ -488,9 +488,7 @@ mod tests {
         let (state, view) = exec_args(&Command::sort(), "()").unwrap();
         let view = (Command::sort().exec)(state, view, Vec::new()).unwrap().1;
         assert!(
-            view.status
-                .display()
-                .contains("No sort order"),
+            view.status.display().contains("No sort order"),
             "{}",
             view.status.display()
         );
