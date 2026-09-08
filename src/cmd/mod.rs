@@ -2,6 +2,7 @@ use std::sync::LazyLock;
 
 use crate::{
     cmd::args::ParsedArg,
+    model::Column,
     session::{Session, SidebarController, State, View, ViewState},
 };
 
@@ -40,7 +41,6 @@ fn lookup_cmd(cmd: &str) -> Result<&Command, String> {
 pub fn parse(input: &str) -> Result<Option<ParsedCmd>, Vec<String>> {
     let input = input.trim();
     match input.split_whitespace().next() {
-        // todo args, shortcut names
         Some(s) => Ok(Some(ParsedCmd {
             name: s.to_owned(),
             args: args::parse_args(&input[s.len()..]).map_err(|s| vec![s])?,
@@ -67,7 +67,7 @@ struct Command {
     exec: CmdFn,
 }
 
-const COMMANDS: [Command; 2] = [Command::help(), Command::exit()];
+const COMMANDS: [Command; 3] = [Command::help(), Command::exit(), Command::columns()];
 
 impl Command {
     /// Whether a typed word names this command, as a prefix of its name or of
@@ -141,6 +141,91 @@ COMMAND: a command to provide detailed help for",
             exec: &exit,
         }
     }
+
+    const fn columns() -> Self {
+        fn columns(
+            mut state: State,
+            mut view: ViewState,
+            args: Vec<ParsedArg>,
+        ) -> Result<(State, ViewState), String> {
+            match args.first() {
+                None => {
+                    let mut text = "Currently displayed columns: ".to_owned();
+                    for (i, a) in state.columns.iter().enumerate() {
+                        if i != 0 {
+                            text.push_str(", ");
+                        }
+                        text.push_str(&a.to_string());
+                    }
+                    text.push('.');
+                    view.status.set_message(text);
+                }
+                Some(arg) => match arg {
+                    ParsedArg::Atom(arg) => match arg.chars().next() {
+                        Some('+') => {
+                            let col: Column = arg[1..].parse()?;
+                            if !state.columns.contains(&col) {
+                                state.columns.push(col);
+                            } else {
+                                return Err(format!("Column already displayed: {col}"));
+                            }
+                        }
+                        Some('-') => {
+                            let col: Column = arg[1..].parse()?;
+                            if !state.columns.contains(&col) {
+                                return Err(format!("Column not displayed: {col}"));
+                            } else {
+                                state.columns.retain(|c| *c != col);
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Unexpected argument: {arg}, expected one of `+COL`, `-COL`, `(COL,*)`"
+                            ));
+                        }
+                    },
+                    ParsedArg::Group(cols) => {
+                        let cols = cols
+                            .iter()
+                            .map(|a| {
+                                let ParsedArg::Atom(a) = a else {
+                                    return Err(format!("Unexpected argument: {a}"));
+                                };
+                                a.parse()
+                            })
+                            .collect::<Result<Vec<Column>, String>>()?;
+                        state.columns = cols;
+                    }
+                    p @ ParsedArg::Pair(_, _) => return Err(format!("Unexpected argument: {p}")),
+                },
+            }
+            Ok((state, view))
+        }
+
+        Command {
+            name: "columns",
+            aliases: &[],
+            help: "Manage the columns displayed in tables of events
+
+COL: the name of a column.
+
++COL: adds a column from the displayed set,
+-COL: removes a column from the displayed set,
+(COL,*): sets the displayed columns.
+If used with no arguments, displays the current set of displayed columns.
+
+Available columns:
+  - `date`
+  - `time`
+  - `message`
+  - `span`
+  - `level`
+  - `target`
+",
+            signature: "columns [+COL | -COL | (COL,*)]",
+            exec: &columns,
+        }
+    }
 }
 
 /// The help text, rendered by the first side bar to ask for it and kept for
@@ -200,7 +285,7 @@ mod tests {
     /// as the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
         let view_state = ViewState::new(&NoInput, crate::display::Data::None);
-        (command.exec)(State {}, view_state, Vec::new()).unwrap()
+        (command.exec)(State::default(), view_state, Vec::new()).unwrap()
     }
 
     #[test]
@@ -239,7 +324,7 @@ mod tests {
         for typed in ["exit", "e", "quit", "q"] {
             let exec = Dispatcher {}.lookup(typed).unwrap();
             let view_state = ViewState::new(&NoInput, crate::display::Data::None);
-            let (_, view) = exec(State {}, view_state, Vec::new()).unwrap();
+            let (_, view) = exec(State::default(), view_state, Vec::new()).unwrap();
             assert!(view.terminate, "`{typed}` did not reach exit");
         }
     }

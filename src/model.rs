@@ -1,4 +1,5 @@
-use std::{collections::HashMap, num::NonZeroUsize};
+use core::fmt;
+use std::{cmp::Ordering, collections::HashMap, num::NonZeroUsize, str::FromStr};
 
 use jiff::Timestamp;
 use serde_json::{Map, Value as JsonValue};
@@ -157,6 +158,104 @@ impl Default for Model {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Column {
+    Date,
+    Time,
+    Message,
+    Span,
+    Level,
+    Target,
+}
+
+impl Column {
+    fn value(&self, event: &Event, model: &Model) -> Option<ColumnValue> {
+        match self {
+            Column::Date | Column::Time => event.time.map(ColumnValue::Timestamp),
+            Column::Message => event.message().map(ColumnValue::String),
+            Column::Span => event
+                .span
+                .map(|s| ColumnValue::String(model.span(s).name.to_owned())),
+            Column::Level => event.level.map(ColumnValue::Level),
+            Column::Target => event
+                .target
+                .as_ref()
+                .map(|s| ColumnValue::String(s.to_owned())),
+        }
+    }
+
+    fn stringify(&self, value: ColumnValue) -> String {
+        match self {
+            Column::Date => todo!(),
+            Column::Time => value.timestamp().strftime("%T.%6f").to_string(),
+            Column::Level => value.level().to_string(),
+            Column::Message | Column::Span | Column::Target => value.string(),
+        }
+    }
+}
+
+impl fmt::Display for Column {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Column::Date => write!(f, "date"),
+            Column::Time => write!(f, "time"),
+            Column::Message => write!(f, "message"),
+            Column::Span => write!(f, "span"),
+            Column::Level => write!(f, "level"),
+            Column::Target => write!(f, "target"),
+        }
+    }
+}
+
+/// The inverse of the `Display` impl above: a column is read back from the
+/// name it prints, and from nothing else, so a name which has been written out
+/// -- to a session file, or in the help -- always reads back.
+impl FromStr for Column {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Column, String> {
+        match s {
+            "date" => Ok(Column::Date),
+            "time" => Ok(Column::Time),
+            "message" => Ok(Column::Message),
+            "span" => Ok(Column::Span),
+            "level" => Ok(Column::Level),
+            "target" => Ok(Column::Target),
+            _ => Err(format!("no column named `{s}`")),
+        }
+    }
+}
+
+#[derive(PartialEq, PartialOrd)]
+enum ColumnValue {
+    Timestamp(Timestamp),
+    String(String),
+    Level(Level),
+}
+
+impl ColumnValue {
+    fn timestamp(self) -> Timestamp {
+        match self {
+            ColumnValue::Timestamp(t) => t,
+            _ => unreachable!(),
+        }
+    }
+
+    fn string(self) -> String {
+        match self {
+            ColumnValue::String(s) => s,
+            _ => unreachable!(),
+        }
+    }
+
+    fn level(self) -> Level {
+        match self {
+            ColumnValue::Level(l) => l,
+            _ => unreachable!(),
+        }
+    }
+}
+
 impl Model {
     pub fn new() -> Model {
         Model {
@@ -189,45 +288,62 @@ impl Model {
         self.events.len()
     }
 
-    pub fn render(&self, _state: &State) -> display::Data {
+    pub fn render(&self, state: &State) -> display::Data {
         if self.events.is_empty() {
             return display::Data::None;
         }
 
-        let headers = vec![
-            "time".to_owned(),
-            "message".to_owned(),
-            "span".to_owned(),
-            "level".to_owned(),
-            "target".to_owned(),
-        ];
+        let headers = state.columns.iter().map(ToString::to_string).collect();
 
         let mut events: Vec<_> = self
             .events
             .iter()
             .map(|e| {
-                (
-                    e.time,
-                    e.message(),
-                    e.span.map(|s| &self.span(s).name),
-                    e.level,
-                    &e.target,
-                )
+                state
+                    .columns
+                    .iter()
+                    .map(|c| c.value(e, self))
+                    .collect::<Vec<_>>()
             })
             .collect();
-        events.sort_by_key(|e| (e.0, e.2));
+
+        // todo unwrap -> error
+        let sort: Vec<_> = state
+            .sort
+            .iter()
+            .map(|c| state.columns.iter().position(|cc| c == cc).unwrap())
+            .collect();
+        events.sort_by(|a, b| {
+            for &s in &sort {
+                let a = &a[s];
+                let b = &b[s];
+
+                match (a, b) {
+                    (None, None) => continue,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(a), Some(b)) => {
+                        if a == b {
+                            continue;
+                        } else if a < b {
+                            return Ordering::Less;
+                        } else {
+                            return Ordering::Greater;
+                        }
+                    }
+                }
+            }
+
+            Ordering::Equal
+        });
 
         let rows = events
             .into_iter()
             .map(|e| {
-                vec![
-                    e.0.map(|t| t.strftime("%T.%6f").to_string())
-                        .unwrap_or_default(),
-                    e.1.unwrap_or_default(),
-                    e.2.map(|s| s.to_owned()).unwrap_or_default(),
-                    e.3.map(|s| s.to_string()).unwrap_or_default(),
-                    e.4.to_owned().unwrap_or_default(),
-                ]
+                e.into_iter()
+                    .zip(&state.columns)
+                    .map(|(v, c)| v.map(|v| c.stringify(v)).unwrap_or_default())
+                    .collect()
             })
             .collect();
 
@@ -1627,5 +1743,59 @@ mod tests {
             std::mem::size_of::<Option<EventId>>(),
             std::mem::size_of::<EventId>()
         );
+    }
+
+    /// Every column there is. `Column` cannot be iterated, so a variant added
+    /// without being added here is only caught by `stringify` and `value`
+    /// failing to compile, not by these tests.
+    const ALL_COLUMNS: [Column; 6] = [
+        Column::Date,
+        Column::Time,
+        Column::Message,
+        Column::Span,
+        Column::Level,
+        Column::Target,
+    ];
+
+    #[test]
+    fn every_column_reads_back_from_the_name_it_prints() {
+        for column in ALL_COLUMNS {
+            let name = column.to_string();
+            assert_eq!(name.parse::<Column>(), Ok(column), "`{name}`");
+        }
+    }
+
+    #[test]
+    fn the_columns_do_not_share_a_name() {
+        // Two columns printing the same name would make the second one
+        // unreachable, and the round trip above would still pass.
+        for (i, column) in ALL_COLUMNS.iter().enumerate() {
+            let name = column.to_string();
+            assert!(!name.is_empty());
+            assert!(
+                !ALL_COLUMNS[..i].iter().any(|c| c.to_string() == name),
+                "duplicate name `{name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_which_is_no_column_is_reported_with_the_name() {
+        assert_eq!("".parse::<Column>(), Err("no column named ``".to_owned()));
+        assert_eq!(
+            "thread".parse::<Column>(),
+            Err("no column named `thread`".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_column_name_is_matched_whole_and_as_printed() {
+        // Neither a prefix nor a different case: unlike a command name, which
+        // is matched on a prefix as a convenience for typing, a column name
+        // comes from a session file or from a command's arguments, where it
+        // has to mean exactly one thing.
+        for name in ["tim", "times", "Time", "TIME", " time", "time "] {
+            assert!(name.parse::<Column>().is_err(), "`{name}`");
+        }
     }
 }

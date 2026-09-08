@@ -4,7 +4,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::{Options, cmd::Dispatcher, display, input::Input, model::Model, tui::Tui};
+use crate::{
+    Options,
+    cmd::Dispatcher,
+    display,
+    input::Input,
+    model::{Column, Model},
+    tui::Tui,
+};
 
 pub struct Runtime {
     view: Box<dyn View>,
@@ -45,7 +52,7 @@ pub struct Session {
 
 impl Session {
     pub(crate) fn new(input: &dyn Input, model: Model) -> Self {
-        let state = State {};
+        let state = State::default();
         Session {
             view_state: ViewState::new(input, model.render(&state)),
             state,
@@ -179,11 +186,30 @@ pub struct History {
     // todo abandoned forks
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct State {
-    // display mode
-    // filter
+    pub columns: Vec<Column>,
+    pub sort: Vec<Column>,
 }
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            columns: DEFAULT_COLUMNS.to_vec(),
+            sort: DEFAULT_SORT_COLUMNS.to_vec(),
+        }
+    }
+}
+
+const DEFAULT_COLUMNS: [Column; 5] = [
+    Column::Time,
+    Column::Message,
+    Column::Span,
+    Column::Level,
+    Column::Target,
+];
+
+const DEFAULT_SORT_COLUMNS: [Column; 2] = [Column::Time, Column::Span];
 
 #[derive(Default)]
 pub struct ViewState {
@@ -248,6 +274,10 @@ impl Status {
 
         result
     }
+
+    pub fn set_message(&mut self, msg: String) {
+        self.message = StatusMessage::Text(msg);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -256,6 +286,7 @@ enum StatusMessage {
     None,
     Init,
     InitSidebar,
+    Text(String),
     Error(String),
 }
 
@@ -268,6 +299,7 @@ impl fmt::Display for StatusMessage {
                 "Type `help` for help with commands, <ctrl> + `c` to exit"
             ),
             StatusMessage::InitSidebar => write!(f, "<esc> to hide side bar"),
+            StatusMessage::Text(s) => f.write_str(s),
             StatusMessage::Error(s) => write!(f, "** Error: {s} **"),
         }
     }

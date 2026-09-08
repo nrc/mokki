@@ -66,6 +66,9 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                 c if c.is_alphanumeric() => {
                     state = Some(ParsedArg::Atom(c.to_string()));
                 }
+                '+' | '-' => {
+                    state = Some(ParsedArg::Atom(c.to_string()));
+                }
                 '(' => {
                     state_stack.push(ParsedArg::Group(Vec::new()));
                     state = None;
