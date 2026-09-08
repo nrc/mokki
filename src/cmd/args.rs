@@ -1,3 +1,5 @@
+use std::fmt;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedArg {
     /// A single word, number, or quoted string.
@@ -6,6 +8,25 @@ pub enum ParsedArg {
     Group(Vec<ParsedArg>),
     /// A colon-separated pair: `name: value`.
     Pair(String, String),
+}
+
+impl fmt::Display for ParsedArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParsedArg::Atom(s) => write!(f, "atomic argument: `{s}`"),
+            ParsedArg::Group(args) => {
+                f.write_str("grouped argument: `(")?;
+                for (i, a) in args.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    a.fmt(f)?;
+                }
+                f.write_str(")`")
+            }
+            ParsedArg::Pair(n, s) => write!(f, "named argument: `{n}: {s}`"),
+        }
+    }
 }
 
 pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {

@@ -16,15 +16,18 @@ impl Dispatcher {
     /// which ones is what the user has to know to type more, so the error
     /// lists them rather than counting them.
     pub fn lookup(&self, cmd: &str) -> Result<CmdFn, String> {
-        let matched: Vec<_> = COMMANDS.iter().filter(|c| c.matches(cmd)).collect();
-        // todo args
-        match matched.as_slice() {
-            [command] => Ok(command.exec),
-            [] => Err(format!("no command matches `{}`", cmd)),
-            _ => {
-                let names: Vec<_> = matched.iter().map(|c| c.name).collect();
-                Err(format!("`{}` could be any of: {}", cmd, names.join(", ")))
-            }
+        lookup_cmd(cmd).map(|c| c.exec)
+    }
+}
+
+fn lookup_cmd(cmd: &str) -> Result<&Command, String> {
+    let matched: Vec<_> = COMMANDS.iter().filter(|c| c.matches(cmd)).collect();
+    match matched.as_slice() {
+        [command] => Ok(command),
+        [] => Err(format!("no command matches `{}`", cmd)),
+        _ => {
+            let names: Vec<_> = matched.iter().map(|c| c.name).collect();
+            Err(format!("`{}` could be any of: {}", cmd, names.join(", ")))
         }
     }
 }
@@ -79,7 +82,31 @@ impl Command {
             mut view: ViewState,
             args: Vec<ParsedArg>,
         ) -> Result<(State, ViewState), String> {
-            view.show_sidebar(Box::new(HelpSidebar::new()));
+            let sidebar = match args.first() {
+                Some(ParsedArg::Atom(n)) => {
+                    let Ok(cmd) = lookup_cmd(n) else {
+                        return Err(format!("Unknown command: {n}"));
+                    };
+                    let mut text = format!("`{}`:\n\n> ", cmd.name);
+                    text.push_str(&cmd.signature);
+                    text.push_str("\n\n");
+                    text.push_str(&cmd.help);
+                    if !cmd.aliases.is_empty() {
+                        text.push_str("\n\nAliases:\n");
+                        for a in cmd.aliases {
+                            text.push_str("  - `");
+                            text.push_str(a);
+                            text.push_str("`\n");
+                        }
+                    }
+                    HelpSidebar::with_text(text)
+                }
+                Some(a) => {
+                    return Err(format!("Expected command name: found {a}"));
+                }
+                None => HelpSidebar::new(),
+            };
+            view.show_sidebar(Box::new(sidebar));
 
             Ok((state, view))
         }
@@ -120,11 +147,19 @@ COMMAND: a command to provide detailed help for",
 /// the rest of the run.
 static HELP_TEXT: LazyLock<String> = LazyLock::new(HelpSidebar::render);
 
-pub struct HelpSidebar;
+pub struct HelpSidebar {
+    text: String,
+}
 
 impl HelpSidebar {
     pub fn new() -> Self {
-        HelpSidebar
+        HelpSidebar {
+            text: HELP_TEXT.clone(),
+        }
+    }
+
+    fn with_text(text: String) -> Self {
+        HelpSidebar { text }
     }
 
     fn render() -> String {
@@ -150,7 +185,7 @@ impl SidebarController for HelpSidebar {
     }
 
     fn display(&self) -> String {
-        HELP_TEXT.clone()
+        self.text.clone()
     }
 
     fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
