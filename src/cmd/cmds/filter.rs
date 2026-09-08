@@ -127,12 +127,12 @@ mod tests {
     #[test]
     fn a_line_which_is_no_predicate_leaves_the_filter_alone() {
         // The error is the predicate parser's, passed on as it is.
-        let Err(error) = exec_args(&Command::filter(), "level & time") else {
-            panic!("`level & time` joins two columns");
+        let Err(error) = exec_args(&Command::filter(), "level == time == span") else {
+            panic!("`level == time == span` compares an answer against a column");
         };
         assert_eq!(
             error,
-            "`&` joins two predicates, and its left side is the column `level`"
+            "`==` compares two columns, and its left side is a predicate"
         );
     }
 

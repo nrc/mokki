@@ -60,6 +60,40 @@ impl Atom {
     }
 }
 
+impl Atom {
+    /// Write the atom the way it was typed, which is how a predicate is
+    /// written back out -- as against the `Display` impl below, which
+    /// describes it for an error message rather than spelling it.
+    fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Atom::Column(column) => write!(f, "{column}"),
+            // `3.0` prints as `3`, which reads back as the same number: what
+            // matters is the value, not the way it was spelled.
+            Atom::Number(number) => write!(f, "{number}"),
+            Atom::String(string) => write_string(string, f),
+        }
+    }
+}
+
+/// Write a string in quotes, which is where the quotes a predicate is read
+/// with go back.
+///
+/// Always quoted, even for text which would read back bare: the quotes are
+/// what says that an atom is text rather than a column or a number, which is
+/// the one thing a filter cannot be read without knowing.
+fn write_string(string: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    // A quoted argument has no escapes, so a string holding one quote is
+    // written with the other. A string holding both cannot be typed at all; it
+    // is written with double quotes, which is the closest there is to showing
+    // what it says.
+    let quote = if !string.contains('\'') && string.contains('"') {
+        '\''
+    } else {
+        '"'
+    };
+    write!(f, "{quote}{string}{quote}")
+}
+
 /// Written for the errors which name an operand, so that they can say what
 /// kind of thing it was as well as what it said.
 impl fmt::Display for Atom {
@@ -68,6 +102,30 @@ impl fmt::Display for Atom {
             Atom::Column(column) => write!(f, "the column `{column}`"),
             Atom::Number(number) => write!(f, "the number `{number}`"),
             Atom::String(string) => write!(f, "the string `{string}`"),
+        }
+    }
+}
+
+/// Written back out as a line which could have been typed, for the status bar,
+/// which says what the table is being filtered by.
+///
+/// Every compound operand is parenthesised, so the shape of a predicate can be
+/// read off it without knowing what binds tighter than what -- only the
+/// outermost predicate goes without, having nothing around it to be read as
+/// part of. What comes out of [`Predicate::parse`] round trips through here.
+impl fmt::Display for Predicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Predicate::Atom(atom) => atom.write(f),
+            Predicate::Not(predicate) => {
+                f.write_str("!")?;
+                predicate.write_operand(f)
+            }
+            Predicate::Binary(lhs, op, rhs) => {
+                lhs.write_operand(f)?;
+                write!(f, " {op} ")?;
+                rhs.write_operand(f)
+            }
         }
     }
 }
@@ -181,6 +239,23 @@ impl Predicate {
         let op = parse_operator(arg).ok()?;
         (compares(&op) == comparing).then_some((op, rest))
     }
+
+    /// Write the predicate as the operand of another, in parentheses unless it
+    /// is an atom.
+    ///
+    /// More parentheses than the parser asks for: `!level` and a comparison
+    /// inside a `&` would both read the same way without them. They are
+    /// written anyway, so that reading a filter back needs nothing known about
+    /// precedence.
+    fn write_operand(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Predicate::Atom(atom) = self {
+            return atom.write(f);
+        }
+
+        f.write_str("(")?;
+        fmt::Display::fmt(self, f)?;
+        f.write_str(")")
+    }
 }
 
 /// The operator one argument reads as, if it is one an operator can be
@@ -222,15 +297,24 @@ fn compares(symbol: &Symbol) -> bool {
 
 /// A comparison compares two values and a connective joins two predicates;
 /// neither reads the other's operands. `(a == b) == c` would compare two
-/// answers, and `level & target` would join two values.
+/// answers, and `3 & level` would join a number to a predicate.
+///
+/// A column is the one atom which is both: it is a value to compare, and on
+/// its own it is the predicate "the event has one", so `span & level >= warn`
+/// asks what it looks like it asks. A number or a string is true of every
+/// event, so joining one to a predicate says nothing -- which is nearly always
+/// a column name typed wrong, since that is what an unknown word becomes.
 fn check_operand(symbol: &Symbol, side: &str, operand: &Predicate) -> Result<(), String> {
     match (compares(symbol), operand) {
-        (true, Predicate::Atom(_)) | (false, Predicate::Not(_) | Predicate::Binary(..)) => Ok(()),
+        (true, Predicate::Atom(_))
+        | (false, Predicate::Not(_) | Predicate::Binary(..) | Predicate::Atom(Atom::Column(_))) => {
+            Ok(())
+        }
         (true, _) => Err(format!(
             "`{symbol}` compares two columns, and its {side} side is a predicate"
         )),
         (false, Predicate::Atom(atom)) => Err(format!(
-            "`{symbol}` joins two predicates, and its {side} side is {atom}"
+            "`{symbol}` joins two predicates, and its {side} side is {atom}, which is true of every event"
         )),
     }
 }
@@ -511,14 +595,6 @@ mod tests {
     fn a_connective_joins_predicates_and_a_comparison_compares_columns() {
         // Each says which side is the wrong kind, since either can be.
         assert_eq!(
-            not_a_predicate("(level & time)"),
-            "`&` joins two predicates, and its left side is the column `level`"
-        );
-        assert_eq!(
-            not_a_predicate("((level == time) & date)"),
-            "`&` joins two predicates, and its right side is the column `date`"
-        );
-        assert_eq!(
             not_a_predicate("(level == time == span)"),
             "`==` compares two columns, and its left side is a predicate"
         );
@@ -526,14 +602,44 @@ mod tests {
             not_a_predicate("(level == (time == span))"),
             "`==` compares two columns, and its right side is a predicate"
         );
-        // A literal is an atom too, and the error says which kind it found.
+        // A literal is true of every event, so joining one to a predicate
+        // narrows nothing; the error says which kind of literal it found,
+        // since an unknown word is a string and a column name typed wrong is
+        // an unknown word.
         assert_eq!(
             not_a_predicate("3 & level == time"),
-            "`&` joins two predicates, and its left side is the number `3`"
+            "`&` joins two predicates, and its left side is the number `3`, which is true of every event"
         );
         assert_eq!(
             not_a_predicate("level == time & thread"),
-            "`&` joins two predicates, and its right side is the string `thread`"
+            "`&` joins two predicates, and its right side is the string `thread`, which is true of every event"
+        );
+    }
+
+    #[test]
+    fn a_column_on_its_own_is_a_predicate_a_connective_takes() {
+        // A column is both a value to compare and, alone, the predicate "the
+        // event has one", so it is the one atom a connective accepts: `span &
+        // level >= warn` is the events in a span which are also warnings.
+        assert_eq!(
+            predicate("span & level"),
+            binary(column(Column::Span), Symbol::And, column(Column::Level))
+        );
+        assert_eq!(
+            predicate("span & level >= warn"),
+            binary(
+                column(Column::Span),
+                Symbol::And,
+                binary(column(Column::Level), Symbol::Gte, string("warn"))
+            )
+        );
+        assert_eq!(
+            predicate("(level == time) | date"),
+            binary(
+                binary(column(Column::Level), Symbol::EqEq, column(Column::Time)),
+                Symbol::Or,
+                column(Column::Date)
+            )
         );
     }
 
@@ -565,6 +671,108 @@ mod tests {
             "expected a predicate, found operator `>=`"
         );
         assert!(not_a_predicate("(>= level)").contains("expected a predicate"));
+    }
+
+    #[test]
+    fn a_predicate_prints_the_way_it_was_typed() {
+        // Spaced out as the parser reads it rather than as it happened to be
+        // typed: the status bar shows what is being filtered by, not a
+        // transcript of the line.
+        assert_eq!(predicate("level").to_string(), "level");
+        assert_eq!(predicate("!level").to_string(), "!level");
+        assert_eq!(predicate("level>=3").to_string(), "level >= 3");
+        assert_eq!(
+            predicate("message >> timeout & level >= warn").to_string(),
+            "(message >> \"timeout\") & (level >= \"warn\")"
+        );
+    }
+
+    #[test]
+    fn every_compound_operand_is_written_in_parentheses() {
+        // More than the parser asks for: the shape of a filter is then there
+        // to be read, rather than worked out from what binds tighter than
+        // what.
+        assert_eq!(
+            predicate("level == time & span >> target").to_string(),
+            "(level == time) & (span >> target)"
+        );
+        assert_eq!(
+            predicate("!(level == time)").to_string(),
+            "!(level == time)"
+        );
+        assert_eq!(
+            predicate("!level & !time").to_string(),
+            "(!level) & (!time)"
+        );
+    }
+
+    #[test]
+    fn the_outermost_predicate_needs_no_parentheses() {
+        // It has nothing around it to be read as part of, so brackets there
+        // would only pile up every time a predicate went through here.
+        assert_eq!(predicate("(((level)))").to_string(), "level");
+        assert_eq!(
+            predicate("((level == time) & (span >> target))").to_string(),
+            "(level == time) & (span >> target)"
+        );
+    }
+
+    #[test]
+    fn a_chain_of_one_connective_keeps_the_shape_it_was_read_with() {
+        // A chain reads left to right, and the parentheses say so: the two
+        // trees below are different, and printing both the same way would
+        // lose one.
+        assert_eq!(
+            predicate("level == time & span == target & date == message").to_string(),
+            "((level == time) & (span == target)) & (date == message)"
+        );
+        assert_eq!(
+            predicate("level == time & (span == target & date == message)").to_string(),
+            "(level == time) & ((span == target) & (date == message))"
+        );
+    }
+
+    #[test]
+    fn a_string_is_always_quoted_and_a_column_or_a_number_never_is() {
+        // The quotes are what says which atoms are text: `level == warn`
+        // compares a column against a word, and only the quotes in
+        // `level == "warn"` show which is which.
+        assert_eq!(string("timeout").to_string(), "\"timeout\"");
+        assert_eq!(string("1.2.3").to_string(), "\"1.2.3\"");
+        assert_eq!(string("a b").to_string(), "\"a b\"");
+        assert_eq!(string("").to_string(), "\"\"");
+        assert_eq!(column(Column::Level).to_string(), "level");
+        assert_eq!(number(3.0).to_string(), "3");
+        assert_eq!(number(-1.5).to_string(), "-1.5");
+    }
+
+    #[test]
+    fn a_string_holding_a_quote_is_written_with_the_other_kind() {
+        // There are no escapes in a quoted argument, so the quote which is not
+        // in the string is the one it can be written with.
+        assert_eq!(string("it's").to_string(), "\"it's\"");
+        assert_eq!(string("say \"no\"").to_string(), "'say \"no\"'");
+    }
+
+    #[test]
+    fn a_printed_predicate_reads_back_as_the_one_it_was() {
+        // What the round trip is for: the status bar shows a line the user
+        // could have typed, so whatever comes out has to mean what went in.
+        for input in [
+            "level",
+            "!level",
+            "'level'",
+            "message >> 'a b'",
+            "level >= -1.5",
+            "!(level == time)",
+            "level == time & span >> target & date == message",
+            "(level == time & span >> target) | date == message",
+            "level == time & (span >> target | date == message)",
+            "!(level == time) & !target",
+        ] {
+            let parsed = predicate(input);
+            assert_eq!(predicate(&parsed.to_string()), parsed, "{input}");
+        }
     }
 
     #[test]

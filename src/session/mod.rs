@@ -147,9 +147,10 @@ impl Session {
             command.args,
         ) {
             Ok((state, view_state)) => {
-                self.state = state;
                 self.view_state = view_state;
-                self.view_state.content = self.model.render(&self.state);
+                self.view_state.status.update_from_state(&state);
+                self.view_state.content = self.model.render(&state);
+                self.state = state;
                 view.invalidate(&self.view_state);
             }
             Err(e) => {
@@ -313,6 +314,15 @@ impl Status {
 
     pub fn set_message(&mut self, msg: String) {
         self.message = StatusMessage::Text(msg);
+    }
+
+    fn update_from_state(&mut self, state: &State) {
+        self.summary = match (&state.filter, &state.search) {
+            (None, None) => "Showing all events".to_owned(),
+            (Some(p), None) => format!("Filter: {p}"),
+            (None, Some(t)) => format!("Search: \"{t}\""),
+            (Some(p), Some(t)) => format!("Search: \"{t}\"; filter: {p}"),
+        };
     }
 }
 
