@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::json::Event;
+use crate::{Error, json::Event};
 
 pub mod command;
 pub mod file;
@@ -17,7 +17,7 @@ pub trait Input: fmt::Display {
     ///
     /// Returns every problem encountered rather than stopping at the first, so
     /// one bad file or malformed line does not hide the rest.
-    fn refresh(&mut self) -> Result<(), Vec<String>>;
+    fn refresh(&mut self) -> Result<(), Error>;
 
     /// The next available event, or `None` when the input is exhausted for now.
     fn next_event(&mut self) -> Option<Event>;
@@ -41,7 +41,7 @@ impl fmt::Display for NoInput {
 }
 
 impl Input for NoInput {
-    fn refresh(&mut self) -> Result<(), Vec<String>> {
+    fn refresh(&mut self) -> Result<(), Error> {
         Ok(())
     }
 
@@ -51,7 +51,7 @@ impl Input for NoInput {
 }
 
 impl<I: Input + ?Sized> Input for &mut I {
-    fn refresh(&mut self) -> Result<(), Vec<String>> {
+    fn refresh(&mut self) -> Result<(), Error> {
         (**self).refresh()
     }
 
@@ -61,7 +61,7 @@ impl<I: Input + ?Sized> Input for &mut I {
 }
 
 impl<I: Input + ?Sized> Input for Box<I> {
-    fn refresh(&mut self) -> Result<(), Vec<String>> {
+    fn refresh(&mut self) -> Result<(), Error> {
         (**self).refresh()
     }
 
@@ -124,7 +124,7 @@ mod tests {
     }
 
     impl Input for Fake {
-        fn refresh(&mut self) -> Result<(), Vec<String>> {
+        fn refresh(&mut self) -> Result<(), Error> {
             self.refreshes += 1;
             Ok(())
         }
@@ -136,6 +136,18 @@ mod tests {
                 Some(self.pending.remove(0))
             }
         }
+    }
+
+    /// The messages of the problems one refresh reported.
+    ///
+    /// A refresh gathers every problem before it returns, so it fails with an
+    /// [`Error::Multiple`] even when only one thing went wrong -- and `Error`
+    /// is not `PartialEq`, so what it says stands in for the error itself.
+    fn messages(error: Error) -> Vec<String> {
+        let Error::Multiple(errors) = error else {
+            panic!("a refresh reports its problems together: {error:?}");
+        };
+        errors.iter().map(Error::to_string).collect()
     }
 
     fn fake() -> Fake {
@@ -204,8 +216,12 @@ mod tests {
     }
 
     impl Input for Broken {
-        fn refresh(&mut self) -> Result<(), Vec<String>> {
-            Err(vec!["first".to_owned(), "second".to_owned()])
+        fn refresh(&mut self) -> Result<(), Error> {
+            Err(vec![
+                Error::Json("broken".to_owned(), 1, "first".to_owned()),
+                Error::Json("broken".to_owned(), 2, "second".to_owned()),
+            ]
+            .into())
         }
 
         fn next_event(&mut self) -> Option<Event> {
@@ -217,17 +233,20 @@ mod tests {
     fn refresh_errors_pass_through_the_forwarding_impls() {
         // Takes its input by value, so passing a `&mut` or a `Box` to it goes
         // through the forwarding impls rather than calling the inner one.
-        fn refresh(mut input: impl Input) -> Vec<String> {
+        fn refresh(mut input: impl Input) -> Error {
             input.refresh().unwrap_err()
         }
 
         // Every problem is reported, not just the first.
-        let errors = Broken.refresh().unwrap_err();
-        assert_eq!(errors, ["first", "second"]);
+        let expected = ["broken:1: first", "broken:2: second"];
+        assert_eq!(messages(Broken.refresh().unwrap_err()), expected);
 
         let mut borrowed = Broken;
-        assert_eq!(refresh(&mut borrowed), errors);
-        assert_eq!(refresh(Box::new(Broken) as Box<dyn Input>), errors);
+        assert_eq!(messages(refresh(&mut borrowed)), expected);
+        assert_eq!(
+            messages(refresh(Box::new(Broken) as Box<dyn Input>)),
+            expected
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::Input;
+use crate::Error;
 use crate::json::Event;
 use crate::unless_errors;
 
@@ -26,14 +27,14 @@ impl FileInput {
     /// caller that wants to carry on despite the errors can use [`new_lossy`].
     ///
     /// [`new_lossy`]: FileInput::new_lossy
-    pub fn new(paths: Vec<PathBuf>) -> Result<FileInput, Vec<String>> {
+    pub fn new(paths: Vec<PathBuf>) -> Result<FileInput, Error> {
         let (input, errors) = FileInput::new_lossy(paths);
         unless_errors(input, errors)
     }
 
     /// Like [`new`](FileInput::new), but hands back the input alongside any
     /// errors rather than discarding it.
-    pub fn new_lossy(paths: Vec<PathBuf>) -> (FileInput, Vec<String>) {
+    pub fn new_lossy(paths: Vec<PathBuf>) -> (FileInput, Vec<Error>) {
         let mut input = FileInput {
             paths,
             events: Vec::new(),
@@ -56,14 +57,14 @@ impl FileInput {
     }
 
     /// Rebuilds `events` from the files on disk, returning any problems.
-    fn reread(&mut self) -> Vec<String> {
+    fn reread(&mut self) -> Vec<Error> {
         let mut events = Vec::new();
         let mut errors = Vec::new();
 
         for path in &self.paths {
             match fs::read_to_string(path) {
                 Ok(contents) => parse_file(path, &contents, &mut events, &mut errors),
-                Err(e) => errors.push(format!("{}: {e}", path.display())),
+                Err(e) => errors.push((e, path.display().to_string()).into()),
             }
         }
 
@@ -76,7 +77,7 @@ impl FileInput {
 
 /// Parses one file's contents as newline-delimited JSON, which is what
 /// `tracing_subscriber`'s JSON formatter writes.
-fn parse_file(path: &Path, contents: &str, events: &mut Vec<Event>, errors: &mut Vec<String>) {
+fn parse_file(path: &Path, contents: &str, events: &mut Vec<Event>, errors: &mut Vec<Error>) {
     for (i, line) in contents.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -85,17 +86,22 @@ fn parse_file(path: &Path, contents: &str, events: &mut Vec<Event>, errors: &mut
         let line_number = i + 1;
         match serde_json::from_str::<Event>(line) {
             Ok(event) if event.is_event_like() => events.push(event),
-            Ok(_) => errors.push(format!(
-                "{}:{line_number}: JSON object is not a tracing event",
-                path.display()
+            Ok(_) => errors.push(Error::Json(
+                path.display().to_string(),
+                line_number,
+                "JSON object is not a tracing event".to_owned(),
             )),
-            Err(e) => errors.push(format!("{}:{line_number}: {e}", path.display())),
+            Err(e) => errors.push(Error::Json(
+                path.display().to_string(),
+                line_number,
+                e.to_string(),
+            )),
         }
     }
 }
 
 impl Input for FileInput {
-    fn refresh(&mut self) -> Result<(), Vec<String>> {
+    fn refresh(&mut self) -> Result<(), Error> {
         unless_errors((), self.reread())
     }
 
@@ -130,6 +136,17 @@ mod tests {
         r#"{"timestamp":"2026-08-24T07:04:38.361148Z","level":"WARN","fields":{"message":"two"}}"#,
         "\n",
     );
+
+    /// The messages of the problems one refresh reported.
+    ///
+    /// A refresh gathers every problem before it returns, so it fails with an
+    /// [`Error::Multiple`] even when only one file went wrong.
+    fn messages(error: Error) -> Vec<String> {
+        let Error::Multiple(errors) = error else {
+            panic!("a refresh reports its problems together: {error:?}");
+        };
+        errors.iter().map(Error::to_string).collect()
+    }
 
     /// A directory of this test's own, removed when it goes out of scope.
     struct TempDir(PathBuf);
@@ -232,7 +249,13 @@ mod tests {
 
         let (mut input, errors) = FileInput::new_lossy(vec![a, missing.clone()]);
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].starts_with(&missing.display().to_string()));
+        // Which file it was is the half of the message the reader needs; the
+        // other half comes from the operating system.
+        let message = errors[0].to_string();
+        assert!(
+            message.contains(&missing.display().to_string()),
+            "{message}"
+        );
         // The readable file was still read.
         assert_eq!(input.next_event().unwrap().message(), Some("one"));
     }
@@ -253,11 +276,16 @@ mod tests {
         );
 
         let (mut input, errors) = FileInput::new_lossy(vec![a]);
-        assert_eq!(errors.len(), 2);
-        assert!(errors[0].contains(":2:"), "{}", errors[0]);
+        let messages: Vec<String> = errors.iter().map(Error::to_string).collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].contains(":2:"), "{}", messages[0]);
         // Blank line 3 is skipped, so the non-event object is line 4.
-        assert!(errors[1].contains(":4:"), "{}", errors[1]);
-        assert!(errors[1].contains("not a tracing event"), "{}", errors[1]);
+        assert!(messages[1].contains(":4:"), "{}", messages[1]);
+        assert!(
+            messages[1].contains("not a tracing event"),
+            "{}",
+            messages[1]
+        );
 
         assert_eq!(input.next_event().unwrap().message(), Some("one"));
         assert!(input.next_event().is_none());
@@ -315,10 +343,10 @@ mod tests {
         let mut input = FileInput::new(vec![a.clone()]).unwrap();
         fs::remove_file(&a).unwrap();
 
-        let errors = input.refresh().unwrap_err();
-        assert_eq!(errors.len(), 1);
+        let errors = messages(input.refresh().unwrap_err());
+        assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            errors[0].starts_with(&a.display().to_string()),
+            errors[0].contains(&a.display().to_string()),
             "{}",
             errors[0]
         );
@@ -336,8 +364,8 @@ mod tests {
         let mut input = FileInput::new(vec![a.clone()]).unwrap();
         fs::write(&a, format!("{LINES}not json\n")).unwrap();
 
-        let errors = input.refresh().unwrap_err();
-        assert_eq!(errors.len(), 1);
+        let errors = messages(input.refresh().unwrap_err());
+        assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains(":3:"), "{}", errors[0]);
         // The good lines either side of it are still read.
         assert_eq!(input.all_events().len(), 2);
@@ -358,11 +386,8 @@ mod tests {
         let (input, errors) = FileInput::new_lossy(vec![dir.0.clone()]);
 
         assert_eq!(errors.len(), 1);
-        assert!(
-            errors[0].starts_with(&dir.0.display().to_string()),
-            "{}",
-            errors[0]
-        );
+        let message = errors[0].to_string();
+        assert!(message.contains(&dir.0.display().to_string()), "{message}");
         assert!(input.all_events().is_empty());
     }
 

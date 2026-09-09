@@ -1,20 +1,11 @@
 use crate::{
+    UserError,
     cmd::{Command, args::ParsedArg},
     session::{State, ViewState},
 };
 
 impl Command {
     pub const fn exit() -> Self {
-        fn exit(
-            state: State,
-            mut view: ViewState,
-            _args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), String> {
-            view.terminate = true;
-
-            Ok((state, view))
-        }
-
         Command {
             name: "exit",
             aliases: &["quit"],
@@ -23,6 +14,16 @@ impl Command {
             exec: &exit,
         }
     }
+}
+
+fn exit(
+    state: State,
+    mut view: ViewState,
+    _args: Vec<ParsedArg>,
+) -> Result<(State, ViewState), UserError> {
+    view.terminate = true;
+
+    Ok((state, view))
 }
 
 #[cfg(test)]

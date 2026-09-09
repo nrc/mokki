@@ -1,21 +1,55 @@
 use std::{convert::Infallible, fmt, str::FromStr};
 
+use crate::{InputError, UserError};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedArg {
     /// A single word, number, or quoted string. The flag says whether it was
     /// quoted, which is the only thing left of the quotes: `'level'` is a
-    /// string where `level` is the name of a column.
-    Atom(String, bool),
+    /// string where `level` is the name of a column. The usize is the starting
+    /// index of the string (not including any quotes) as a character (not byte)
+    /// offset.
+    Atom(String, bool, usize),
     /// A sequence of args delimited by parens.
     Group(Vec<ParsedArg>),
     /// A colon-separated pair: `name: value`.
     Pair(String, String),
 }
 
+impl ParsedArg {
+    /// Where the argument was typed, as `(position, length)`, or `None` for an
+    /// argument which does not know.
+    ///
+    /// Only an atom carries a position, so an error about a group or a pair
+    /// has nothing in the line to point at.
+    pub(crate) fn span(&self) -> Option<(usize, usize)> {
+        match self {
+            // The quotes around a quoted atom are left out of the length, as
+            // the opening one is already left out of the position: what is
+            // pointed at is the text, which is what the error is about.
+            //
+            // At least one character wide, since a caret of no width points at
+            // nothing at all -- `''` is an atom of no text, and an error about
+            // it still has to be shown somewhere.
+            ParsedArg::Atom(s, _, position) => Some((*position, s.chars().count().max(1))),
+            ParsedArg::Group(_) | ParsedArg::Pair(..) => None,
+        }
+    }
+
+    /// An error about this argument, pointed at where the argument was typed
+    /// if it is one which knows.
+    pub(crate) fn error(&self, message: String) -> UserError {
+        match self.span() {
+            Some((position, length)) => InputError::new(position, length, message).into(),
+            None => UserError::Other(message),
+        }
+    }
+}
+
 impl fmt::Display for ParsedArg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParsedArg::Atom(s, _) => write!(f, "atomic argument: `{s}`"),
+            ParsedArg::Atom(s, _, _) => write!(f, "atomic argument: `{s}`"),
             ParsedArg::Group(args) => {
                 f.write_str("grouped argument: `(")?;
                 for (i, a) in args.iter().enumerate() {
@@ -103,11 +137,40 @@ pub(super) fn is_symbol(c: char) -> bool {
     matches!(c, '!' | '=' | '<' | '>' | '@' | '&' | '|')
 }
 
-pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
+/// Move every atom along by `offset`.
+///
+/// [`parse_args`] counts from the start of the text it is given, which is the
+/// arguments alone; a position is only useful pointing into the whole line the
+/// user typed, so whoever cut the arguments out of that line puts back what it
+/// removed.
+pub(super) fn shift_positions(args: Vec<ParsedArg>, offset: usize) -> Vec<ParsedArg> {
+    args.into_iter()
+        .map(|a| match a {
+            ParsedArg::Atom(s, quoted, position) => ParsedArg::Atom(s, quoted, position + offset),
+            ParsedArg::Group(g) => ParsedArg::Group(shift_positions(g, offset)),
+            // A pair carries no position to move.
+            p @ ParsedArg::Pair(..) => p,
+        })
+        .collect()
+}
+
+pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, UserError> {
     let mut result = Vec::new();
     let mut state_stack = Vec::new();
     let mut state = None;
     let mut quoted = None;
+    // Where the things which have to be closed were opened. An error about
+    // something left unfinished points at where it began, which is by then
+    // well behind the character being read, so each of these is remembered as
+    // it is opened: the quote in `quote_pos`, the `:` of a pair in `pair_pos`,
+    // and every open paren in `paren_stack`, which is `state_stack` with the
+    // positions the groups on it started at.
+    let mut quote_pos = 0;
+    let mut pair_pos = 0;
+    let mut paren_stack: Vec<usize> = Vec::new();
+    // The position one past the last character, for spans which run to the end
+    // of the arguments.
+    let end = input.chars().count();
 
     macro_rules! push {
         ($n:ident : $s:ident) => {
@@ -117,15 +180,16 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                 _ => unreachable!(),
             }
         };
-        ($s:ident, $q:expr) => {
+        ($s:ident, $q:expr, $p:expr) => {
             match state_stack.last_mut() {
-                Some(ParsedArg::Group(v)) => v.push(ParsedArg::Atom($s, $q)),
-                None => result.push(ParsedArg::Atom($s, $q)),
+                Some(ParsedArg::Group(v)) => v.push(ParsedArg::Atom($s, $q, $p)),
+                None => result.push(ParsedArg::Atom($s, $q, $p)),
                 _ => unreachable!(),
             }
         };
         () => {
             let g = state_stack.pop().unwrap();
+            paren_stack.pop();
             match state_stack.last_mut() {
                 Some(ParsedArg::Group(v)) => v.push(g),
                 None => result.push(g),
@@ -134,20 +198,21 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
         };
     }
 
-    for c in input.chars().chain([' ']) {
+    for (i, c) in input.chars().chain([' ']).enumerate() {
         match state {
             None => match c {
                 c if c.is_alphanumeric() => {
-                    state = Some(ParsedArg::Atom(c.to_string(), false));
+                    state = Some(ParsedArg::Atom(c.to_string(), false, i));
                 }
                 '+' | '-' => {
-                    state = Some(ParsedArg::Atom(c.to_string(), false));
+                    state = Some(ParsedArg::Atom(c.to_string(), false, i));
                 }
                 c if is_symbol(c) => {
-                    state = Some(ParsedArg::Atom(c.to_string(), false));
+                    state = Some(ParsedArg::Atom(c.to_string(), false, i));
                 }
                 '(' => {
                     state_stack.push(ParsedArg::Group(Vec::new()));
+                    paren_stack.push(i);
                     state = None;
                 }
                 ')' if !state_stack.is_empty() => {
@@ -158,48 +223,55 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                     // ignore ws
                 }
                 '\'' | '"' => {
-                    state = Some(ParsedArg::Atom(String::new(), true));
+                    state = Some(ParsedArg::Atom(String::new(), true, i + 1));
                     quoted = Some(c);
+                    quote_pos = i;
                 }
                 _ => {
-                    return Err(format!(
-                        "Unexpected character in arguments: `{c}` (found: {result:?}, {state:?})"
-                    ));
+                    return Err(InputError::new(
+                        i,
+                        1,
+                        format!("Unexpected character in arguments: `{c}`"),
+                    )
+                    .into());
                 }
             },
-            Some(ParsedArg::Atom(mut s, was_quoted)) => match c {
+            Some(ParsedArg::Atom(mut s, was_quoted, pos)) => match c {
                 '\'' | '"' => match quoted {
                     None => {
-                        push!(s, was_quoted);
-                        state = Some(ParsedArg::Atom(String::new(), true));
+                        push!(s, was_quoted, pos);
+                        state = Some(ParsedArg::Atom(String::new(), true, i + 1));
                         quoted = Some(c);
+                        quote_pos = i;
                     }
                     Some(q @ '\'' | q @ '"') => {
                         if c == q {
-                            push!(s, was_quoted);
+                            push!(s, was_quoted, pos);
                             quoted = None;
                             state = None;
                         } else {
                             s.push(c);
-                            state = Some(ParsedArg::Atom(s, was_quoted));
+                            state = Some(ParsedArg::Atom(s, was_quoted, pos));
                         }
                     }
                     _ => unreachable!(),
                 },
                 c if quoted.is_some() => {
                     s.push(c);
-                    state = Some(ParsedArg::Atom(s, was_quoted));
+                    state = Some(ParsedArg::Atom(s, was_quoted, pos));
                 }
                 ':' => {
+                    pair_pos = pos;
                     state = Some(ParsedArg::Pair(s, String::new()));
                 }
                 '(' => {
-                    push!(s, was_quoted);
+                    push!(s, was_quoted, pos);
                     state_stack.push(ParsedArg::Group(Vec::new()));
+                    paren_stack.push(i);
                     state = None;
                 }
                 ')' if !state_stack.is_empty() => {
-                    push!(s, was_quoted);
+                    push!(s, was_quoted, pos);
                     push!();
                     state = None;
                 }
@@ -208,22 +280,22 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                 // kind ends it. Whitespace between the two is allowed, not
                 // needed.
                 c if is_symbol(c) && !s.ends_with(is_symbol) => {
-                    push!(s, was_quoted);
-                    state = Some(ParsedArg::Atom(c.to_string(), false));
+                    push!(s, was_quoted, pos);
+                    state = Some(ParsedArg::Atom(c.to_string(), false, i));
                 }
                 // A sign begins a word here for the reason it begins one at
                 // the start of an argument: `time>-1` is `time`, `>`, `-1`.
                 c if s.ends_with(is_symbol) && (c.is_alphanumeric() || c == '+' || c == '-') => {
-                    push!(s, was_quoted);
-                    state = Some(ParsedArg::Atom(c.to_string(), false));
+                    push!(s, was_quoted, pos);
+                    state = Some(ParsedArg::Atom(c.to_string(), false, i));
                 }
                 c if is_symbol(c) => {
                     s.push(c);
-                    state = Some(ParsedArg::Atom(s, was_quoted));
+                    state = Some(ParsedArg::Atom(s, was_quoted, pos));
                 }
                 c if c.is_alphanumeric() => {
                     s.push(c);
-                    state = Some(ParsedArg::Atom(s, was_quoted));
+                    state = Some(ParsedArg::Atom(s, was_quoted, pos));
                 }
                 // `.` carries on a word -- a number, a version, a dotted name
                 // -- but it starts neither a word nor a run of symbols, so
@@ -231,17 +303,19 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                 // argument.
                 '.' if !s.ends_with(is_symbol) => {
                     s.push(c);
-                    state = Some(ParsedArg::Atom(s, was_quoted));
+                    state = Some(ParsedArg::Atom(s, was_quoted, pos));
                 }
                 c if c.is_whitespace() || c == ',' => {
-                    push!(s, was_quoted);
+                    push!(s, was_quoted, pos);
                     state = None;
                 }
                 _ => {
-                    return Err(format!(
-                        "Unexpected character in arguments: `{c}` (found: {result:?}, {:?})",
-                        ParsedArg::Atom(s, was_quoted)
-                    ));
+                    return Err(InputError::new(
+                        i,
+                        1,
+                        format!("Unexpected character in arguments: `{c}`"),
+                    )
+                    .into());
                 }
             },
             Some(ParsedArg::Group(_)) => unreachable!(),
@@ -250,11 +324,13 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                     None => {
                         if s.is_empty() {
                             quoted = Some(c);
+                            quote_pos = i;
                             state = Some(ParsedArg::Pair(n, s));
                         } else {
                             push!(n: s);
-                            state = Some(ParsedArg::Atom(String::new(), true));
-                            quoted = Some(c)
+                            state = Some(ParsedArg::Atom(String::new(), true, i + 1));
+                            quoted = Some(c);
+                            quote_pos = i;
                         }
                     }
                     Some(q @ '\'' | q @ '"') => {
@@ -282,11 +358,11 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                 }
                 c if is_symbol(c) => {
                     push!(n: s);
-                    state = Some(ParsedArg::Atom(c.to_string(), false));
+                    state = Some(ParsedArg::Atom(c.to_string(), false, i));
                 }
                 c if s.ends_with(is_symbol) && (c.is_alphanumeric() || c == '+' || c == '-') => {
                     push!(n: s);
-                    state = Some(ParsedArg::Atom(c.to_string(), false));
+                    state = Some(ParsedArg::Atom(c.to_string(), false, i));
                 }
                 c if c.is_alphanumeric() => {
                     s.push(c);
@@ -298,12 +374,16 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                 }
                 '(' => {
                     if s.is_empty() {
-                        return Err(format!(
-                            "Expected an atom (quoted or unquoted) after `:`, found `(`"
-                        ));
+                        return Err(InputError::new(
+                            i,
+                            1,
+                            "Expected an atom (quoted or unquoted) after `:`, found `(`".to_owned(),
+                        )
+                        .into());
                     } else {
                         push!(n: s);
                         state_stack.push(ParsedArg::Group(Vec::new()));
+                        paren_stack.push(i);
                         state = None;
                     }
                 }
@@ -322,29 +402,46 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, String> {
                     }
                 }
                 _ => {
-                    return Err(format!(
-                        "Unexpected character in arguments: `{c}` (found: {result:?}, {:?})",
-                        ParsedArg::Pair(n, s)
-                    ));
+                    return Err(InputError::new(
+                        i,
+                        1,
+                        format!("Unexpected character in arguments: `{c}`"),
+                    )
+                    .into());
                 }
             },
         }
     }
 
+    // Each of these points at the span from what was left open to the end of
+    // what was typed, since that whole span is what the missing character would
+    // have closed.
     if let Some(ParsedArg::Pair(..)) = state {
-        return Err(format!(
-            "Expected an atom (quoted or unquoted) after `:`, found end of arguments (found: {result:?}, {state:?})"
-        ));
+        return Err(InputError::new(
+            pair_pos,
+            end - pair_pos,
+            "Expected an atom (quoted or unquoted) after `:`, found end of arguments".to_owned(),
+        )
+        .into());
     }
     if quoted.is_some() {
-        return Err(format!(
-            "Unclosed quote in arguments (found: {result:?}, {state:?})"
-        ));
+        return Err(InputError::new(
+            quote_pos,
+            end - quote_pos,
+            "Unclosed quote in arguments".to_owned(),
+        )
+        .into());
     }
-    if !state_stack.is_empty() {
-        return Err(format!(
-            "Unclosed parentheses in arguments (found: {result:?}, {state:?})"
-        ));
+    // The outermost paren still open, rather than the innermost: it is the one
+    // whose group runs to the end of the line, so the span covers every group
+    // which was left unclosed.
+    if let Some(&open) = paren_stack.first() {
+        return Err(InputError::new(
+            open,
+            end - open,
+            "Unclosed parentheses in arguments".to_owned(),
+        )
+        .into());
     }
 
     Ok(result)
@@ -356,17 +453,34 @@ mod tests {
 
     /// What a line's arguments parse to, for the lines which are meant to
     /// parse at all.
+    ///
+    /// Atom positions are flattened to zero here: these tests are about what
+    /// the text parses to, and spelling out the offset of every atom in every
+    /// expectation would bury that. `an_atom_knows_where_it_started` uses
+    /// `parse_args` directly to test the positions themselves.
     fn args(input: &str) -> Vec<ParsedArg> {
-        parse_args(input).unwrap_or_else(|e| panic!("`{input}` did not parse: {e}"))
+        fn forget_positions(args: Vec<ParsedArg>) -> Vec<ParsedArg> {
+            args.into_iter()
+                .map(|a| match a {
+                    ParsedArg::Atom(s, q, _) => ParsedArg::Atom(s, q, 0),
+                    ParsedArg::Group(g) => ParsedArg::Group(forget_positions(g)),
+                    p @ ParsedArg::Pair(..) => p,
+                })
+                .collect()
+        }
+
+        forget_positions(
+            parse_args(input).unwrap_or_else(|e| panic!("`{input}` did not parse: {e}")),
+        )
     }
 
     fn atom(s: &str) -> ParsedArg {
-        ParsedArg::Atom(s.to_owned(), false)
+        ParsedArg::Atom(s.to_owned(), false, 0)
     }
 
     /// The same atom, written with quotes around it.
     fn quoted(s: &str) -> ParsedArg {
-        ParsedArg::Atom(s.to_owned(), true)
+        ParsedArg::Atom(s.to_owned(), true, 0)
     }
 
     fn pair(name: &str, value: &str) -> ParsedArg {
@@ -576,7 +690,10 @@ mod tests {
             let Err(error) = parse_args(input) else {
                 panic!("`{input}` is not made of atom characters");
             };
-            assert!(error.contains("Unexpected character"), "{error}");
+            assert!(
+                error.to_string().contains("Unexpected character"),
+                "{error}"
+            );
         }
     }
 
@@ -595,6 +712,99 @@ mod tests {
         // quotes -- and all that whoever reads the atom has to go on.
         assert_eq!(args("a 'a'"), [atom("a"), quoted("a")]);
         assert_eq!(args("'a'a"), [quoted("a"), atom("a")]);
+    }
+
+    #[test]
+    fn an_atom_knows_where_it_started() {
+        /// Every atom in a line, as `(text, position)`, groups flattened.
+        fn positions(input: &str) -> Vec<(String, usize)> {
+            fn walk(args: &[ParsedArg], out: &mut Vec<(String, usize)>) {
+                for a in args {
+                    match a {
+                        ParsedArg::Atom(s, _, p) => out.push((s.clone(), *p)),
+                        ParsedArg::Group(g) => walk(g, out),
+                        ParsedArg::Pair(..) => {}
+                    }
+                }
+            }
+
+            let mut out = Vec::new();
+            walk(&parse_args(input).unwrap(), &mut out);
+            out
+        }
+
+        assert_eq!(positions("a"), [("a".to_owned(), 0)]);
+        assert_eq!(
+            positions("  a  bc"),
+            [("a".to_owned(), 2), ("bc".to_owned(), 5)]
+        );
+        // A run of symbols is its own atom, and starts where the run does
+        // even with no whitespace to separate it from the word before it.
+        assert_eq!(
+            positions("a>=b"),
+            [
+                ("a".to_owned(), 0),
+                (">=".to_owned(), 1),
+                ("b".to_owned(), 3)
+            ]
+        );
+        // The quotes are not part of the atom, so neither is the position of
+        // the opening one: `x` starts one character further in.
+        assert_eq!(positions("'x'"), [("x".to_owned(), 1)]);
+        assert_eq!(
+            positions("a 'x y'"),
+            [("a".to_owned(), 0), ("x y".to_owned(), 3)]
+        );
+        // Grouping is not written on the atoms, so the parens count towards
+        // the offsets like any other character.
+        assert_eq!(
+            positions("(a b)"),
+            [("a".to_owned(), 1), ("b".to_owned(), 3)]
+        );
+        // Positions count characters, not bytes, so that they can index the
+        // line the way a cursor moves through it.
+        assert_eq!(positions("é a"), [("é".to_owned(), 0), ("a".to_owned(), 2)]);
+    }
+
+    /// The span an error points at, as `(position, length)`.
+    fn error_span(input: &str) -> (usize, usize) {
+        match parse_args(input) {
+            Ok(args) => panic!("`{input}` parsed: {args:?}"),
+            Err(UserError::InputError(e)) => e.span(),
+            Err(e) => panic!("`{input}` was not reported against the line: {e}"),
+        }
+    }
+
+    #[test]
+    fn an_unexpected_character_is_pointed_at() {
+        // One character wide: the rest of the line is fine, and widening the
+        // span would say otherwise.
+        assert_eq!(error_span("a;b"), (1, 1));
+        assert_eq!(error_span("  a_b"), (3, 1));
+        assert_eq!(error_span(".5"), (0, 1));
+        assert_eq!(error_span(")"), (0, 1));
+        // Which character is wrong depends on what came before it, so the
+        // position is the one being read rather than the start of the atom.
+        assert_eq!(error_span("n: >.5"), (4, 1));
+        assert_eq!(error_span("n: (v)"), (3, 1));
+    }
+
+    #[test]
+    fn something_left_open_is_pointed_at_from_where_it_was_opened() {
+        // The character which would have closed it was never typed, so there
+        // is nothing to point at at the end of the line; what the user has to
+        // look at is the quote or paren which is still waiting, and the span
+        // runs from there to the end to show how much it swallowed.
+        assert_eq!(error_span("'abc"), (0, 4));
+        assert_eq!(error_span("a 'x"), (2, 2));
+        assert_eq!(error_span("(a b"), (0, 4));
+        // The outermost unclosed paren, so that the span covers every group
+        // which was left open rather than only the innermost.
+        assert_eq!(error_span("a (b (c)"), (2, 6));
+        // A pair is opened by its `:` but pointed at from its name, which is
+        // the part the user would have to read to see what has no value.
+        assert_eq!(error_span("n:"), (0, 2));
+        assert_eq!(error_span("a n: "), (2, 3));
     }
 
     #[test]
@@ -650,7 +860,10 @@ mod tests {
             let Err(error) = parse_args(input) else {
                 panic!("`{input}` starts an atom with `.`");
             };
-            assert!(error.contains("Unexpected character"), "{error}");
+            assert!(
+                error.to_string().contains("Unexpected character"),
+                "{error}"
+            );
         }
     }
 

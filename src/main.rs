@@ -47,10 +47,8 @@ impl From<Args> for Options {
 fn main() {
     let options = Options::from(Args::parse());
 
-    if let Err(errors) = run_tui(options) {
-        for e in &errors {
-            eprintln!("error: {e}");
-        }
+    if let Err(e) = run_tui(options) {
+        eprintln!("error: {e}");
         std::process::exit(1);
     }
 }

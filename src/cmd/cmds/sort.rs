@@ -1,4 +1,5 @@
 use crate::{
+    InputError, UserError,
     cmd::{Command, args::ParsedArg},
     model::Column,
     session::{Order, State, ViewState},
@@ -10,7 +11,7 @@ impl Command {
             mut state: State,
             mut view: ViewState,
             args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), String> {
+        ) -> Result<(State, ViewState), UserError> {
             match args.first() {
                 None if state.sort.is_empty() => {
                     view.status.set_message("No sort order.".to_owned());
@@ -19,27 +20,32 @@ impl Command {
                     view.status
                         .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
                 }
-                Some(ParsedArg::Atom(arg, _)) => state.sort = vec![parse_sort_column(arg)?],
-                Some(ParsedArg::Group(cols)) => {
-                    let cols = cols
+                Some(ParsedArg::Atom(arg, _, pos)) => {
+                    state.sort = vec![parse_sort_column(arg, *pos)?]
+                }
+                Some(ParsedArg::Group(args)) => {
+                    // The argument each column was read from is carried along
+                    // with it, so that the second of two can be pointed at
+                    // rather than only named.
+                    let cols = args
                         .iter()
                         .map(|a| {
-                            let ParsedArg::Atom(a, _) = a else {
-                                return Err(format!("Unexpected argument: `{a}`"));
+                            let ParsedArg::Atom(name, _, p) = a else {
+                                return Err(a.error(format!("Unexpected argument: `{a}`")));
                             };
-                            parse_sort_column(a)
+                            Ok((parse_sort_column(name, *p)?, a))
                         })
-                        .collect::<Result<Vec<(Column, Order)>, String>>()?;
+                        .collect::<Result<Vec<((Column, Order), &ParsedArg)>, UserError>>()?;
 
-                    for (i, (col, _)) in cols.iter().enumerate() {
-                        if cols[..i].iter().any(|(c, _)| c == col) {
-                            return Err(format!("Duplicate sort column: `{col}`"));
+                    for (i, ((col, _), arg)) in cols.iter().enumerate() {
+                        if cols[..i].iter().any(|((c, _), _)| c == col) {
+                            return Err(arg.error(format!("Duplicate sort column: `{col}`")));
                         }
                     }
-                    state.sort = cols;
+                    state.sort = cols.into_iter().map(|(col, _)| col).collect();
                 }
                 Some(p @ ParsedArg::Pair(_, _)) => {
-                    return Err(format!("Unexpected argument: `{p}`"));
+                    return Err(p.error(format!("Unexpected argument: `{p}`")));
                 }
             }
 
@@ -72,14 +78,26 @@ Available columns:
 }
 
 /// One sort column, read from `COL`, `+COL` or `-COL`.
-fn parse_sort_column(arg: &str) -> Result<(Column, Order), String> {
+fn parse_sort_column(arg: &str, position: usize) -> Result<(Column, Order), UserError> {
     match arg.strip_prefix('-') {
-        Some(name) => Ok((name.parse()?, Order::Descending)),
-        // `+` is allowed but says nothing: ascending is the default.
-        None => Ok((
-            arg.strip_prefix('+').unwrap_or(arg).parse()?,
-            Order::Ascending,
+        Some(name) => Ok((
+            name.parse()
+                .map_err(|s| InputError::new(position + 1, name.chars().count(), s))?,
+            Order::Descending,
         )),
+        // `+` is allowed but says nothing: ascending is the default.
+        None => match arg.strip_prefix('+') {
+            Some(name) => Ok((
+                name.parse()
+                    .map_err(|s| InputError::new(position + 1, name.chars().count(), s))?,
+                Order::Ascending,
+            )),
+            None => Ok((
+                arg.parse()
+                    .map_err(|s| InputError::new(position, arg.chars().count(), s))?,
+                Order::Ascending,
+            )),
+        },
     }
 }
 
@@ -99,7 +117,7 @@ mod tests {
     use crate::{cmd::args::parse_args, input::NoInput};
 
     /// Run a command with the arguments a typed line would have carried it.
-    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), String> {
+    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
         let view_state = ViewState::new(&NoInput, crate::display::Data::None);
         (command.exec)(
             State::default(),
@@ -119,6 +137,28 @@ mod tests {
             .unwrap_or_else(|e| panic!("`sort {args}` failed: {e}"))
             .0
             .sort
+    }
+
+    /// The span an error points at, for the errors which point at one.
+    fn error_span(args: &str) -> Option<(usize, usize)> {
+        match exec_args(&Command::sort(), args) {
+            Ok(_) => panic!("`sort {args}` did not fail"),
+            Err(UserError::InputError(e)) => Some(e.span()),
+            Err(UserError::Other(_)) => None,
+        }
+    }
+
+    #[test]
+    fn a_sort_error_points_at_the_column_it_is_about() {
+        // The name alone, without the sign: the sign is not what is wrong
+        // with `-thread`.
+        assert_eq!(error_span("-thread"), Some((1, 6)));
+        assert_eq!(error_span("(time thread)"), Some((6, 6)));
+        // The second of the two, since the first one is the one which set the
+        // order and the second is the one which adds nothing.
+        assert_eq!(error_span("(time level time)"), Some((12, 4)));
+        // A pair carries no position, so there is nothing to point at.
+        assert_eq!(error_span("n: v"), None);
     }
 
     #[test]
@@ -175,7 +215,7 @@ mod tests {
         let Err(error) = exec_args(&Command::sort(), "(time level time)") else {
             panic!("`time` is named twice");
         };
-        assert_eq!(error, "Duplicate sort column: `time`");
+        assert_eq!(error.message(), "Duplicate sort column: `time`");
     }
 
     #[test]
@@ -184,7 +224,7 @@ mod tests {
             let Err(error) = exec_args(&Command::sort(), args) else {
                 panic!("`thread` is no column");
             };
-            assert_eq!(error, "no column named `thread`", "`sort {args}`");
+            assert_eq!(error.message(), "no column named `thread`", "`sort {args}`");
         }
     }
 
@@ -253,7 +293,7 @@ mod tests {
         let Err(error) = exec_args(&Command::sort(), "(time -time)") else {
             panic!("`time` is named twice");
         };
-        assert_eq!(error, "Duplicate sort column: `time`");
+        assert_eq!(error.message(), "Duplicate sort column: `time`");
     }
 
     #[test]
@@ -267,6 +307,6 @@ mod tests {
         let Err(error) = exec_args(&Command::sort(), "-thread") else {
             panic!("`thread` is no column");
         };
-        assert_eq!(error, "no column named `thread`");
+        assert_eq!(error.message(), "no column named `thread`");
     }
 }

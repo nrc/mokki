@@ -1,4 +1,5 @@
 use crate::{
+    UserError,
     cmd::{Command, args::ParsedArg},
     session::{State, ViewState},
 };
@@ -9,19 +10,19 @@ impl Command {
             mut state: State,
             view: ViewState,
             args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), String> {
+        ) -> Result<(State, ViewState), UserError> {
             state.search = match args.as_slice() {
                 [] => None,
-                [ParsedArg::Atom(term, _)] => Some(term.clone()),
+                [ParsedArg::Atom(term, _, _)] => Some(term.clone()),
                 [arg] => {
-                    return Err(format!(
+                    return Err(arg.error(format!(
                         "Unexpected argument: `{arg}`, expected a search term"
-                    ));
+                    )));
                 }
                 _ => {
-                    return Err(
+                    return Err(UserError::Other(
                         "Expected a single search term: quote a term with spaces in it".to_owned(),
-                    );
+                    ));
                 }
             };
 
@@ -51,7 +52,7 @@ mod tests {
     use crate::{cmd::args::parse_args, input::NoInput};
 
     /// Run a command with the arguments a typed line would have carried it.
-    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), String> {
+    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
         let view_state = ViewState::new(&NoInput, crate::display::Data::None);
         (command.exec)(
             State::default(),
@@ -113,7 +114,7 @@ mod tests {
             panic!("`slow query` is two arguments");
         };
         assert_eq!(
-            error,
+            error.to_string(),
             "Expected a single search term: quote a term with spaces in it"
         );
     }

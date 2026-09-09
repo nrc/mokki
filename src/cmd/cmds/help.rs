@@ -1,6 +1,7 @@
 use std::sync::LazyLock;
 
 use crate::{
+    UserError,
     cmd::{Command, args::ParsedArg, cmds::COMMANDS, lookup_cmd},
     session::{Session, SidebarController, State, View, ViewState},
 };
@@ -23,11 +24,11 @@ fn show_help(
     state: State,
     mut view: ViewState,
     args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), String> {
+) -> Result<(State, ViewState), UserError> {
     let sidebar = match args.first() {
-        Some(ParsedArg::Atom(n, _)) => {
+        Some(arg @ ParsedArg::Atom(n, _, _)) => {
             let Ok(cmd) = lookup_cmd(n) else {
-                return Err(format!("Unknown command: {n}"));
+                return Err(arg.error(format!("Unknown command: {n}")));
             };
             let mut text = format!("`{}`:\n\n> ", cmd.name);
             text.push_str(&cmd.signature);
@@ -44,7 +45,7 @@ fn show_help(
             HelpSidebar::with_text(text)
         }
         Some(a) => {
-            return Err(format!("Expected command name: found {a}"));
+            return Err(a.error(format!("Expected command name: found {a}")));
         }
         None => HelpSidebar::new(),
     };
@@ -116,6 +117,22 @@ mod tests {
     fn exec(command: &Command) -> (State, ViewState) {
         let view_state = ViewState::new(&NoInput, crate::display::Data::None);
         (command.exec)(State::default(), view_state, Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn a_word_which_names_no_command_is_pointed_at() {
+        // `help` is handed the name as an argument rather than as the command
+        // word, so the position is the argument's own.
+        let view_state = ViewState::new(&NoInput, crate::display::Data::None);
+        let args = crate::cmd::args::parse_args("zzz").unwrap();
+        let Err(error) = show_help(State::default(), view_state, args) else {
+            panic!("`zzz` names no command");
+        };
+        let UserError::InputError(e) = &error else {
+            panic!("the word is in the line: {error:?}");
+        };
+        assert_eq!(e.span(), (0, 3));
+        assert_eq!(error.message(), "Unknown command: zzz");
     }
 
     #[test]

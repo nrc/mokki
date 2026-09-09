@@ -7,7 +7,7 @@ use std::thread;
 
 use super::Input;
 use crate::json::Event;
-use crate::unless_errors;
+use crate::{Error, unless_errors};
 
 /// Runs a command and reads events from its output as they arrive.
 ///
@@ -25,18 +25,17 @@ pub struct CommandInput {
     /// Lines already read off the pipes but not yet handed out.
     queue: VecDeque<Event>,
     receiver: Receiver<Message>,
-    errors: Vec<String>,
 }
 
 /// What a reader thread sends back: an event, or a problem reading the pipe.
 enum Message {
     Event(Box<Event>),
-    Error(String),
+    Error(Error),
 }
 
 impl CommandInput {
     /// Spawns `cmd_line` under `sh -c` and starts reading its output.
-    pub fn new(cmd_line: impl Into<String>) -> Result<CommandInput, Vec<String>> {
+    pub fn new(cmd_line: impl Into<String>) -> Result<CommandInput, Error> {
         let cmd_line = cmd_line.into();
 
         let mut child = Command::new("sh")
@@ -45,8 +44,7 @@ impl CommandInput {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| vec![format!("could not run `{cmd_line}`: {e}")])?;
+            .spawn()?;
 
         let (sender, receiver) = mpsc::channel();
 
@@ -62,13 +60,7 @@ impl CommandInput {
             child,
             queue: VecDeque::new(),
             receiver,
-            errors: Vec::new(),
         })
-    }
-
-    /// Problems reported by the reader threads so far.
-    pub fn errors(&self) -> &[String] {
-        &self.errors
     }
 
     /// Whether the command has finished. Events it already produced may still
@@ -79,7 +71,7 @@ impl CommandInput {
 
     /// Moves everything the reader threads have sent so far into the queue,
     /// without waiting for more.
-    fn drain(&mut self) -> Vec<String> {
+    fn drain(&mut self) -> Result<(), Error> {
         let mut errors = Vec::new();
         loop {
             match self.receiver.try_recv() {
@@ -91,14 +83,18 @@ impl CommandInput {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
-        self.errors.extend(errors.iter().cloned());
-        errors
+
+        unless_errors((), errors)
     }
 }
 
 /// Reads one pipe line by line, forwarding anything that looks like an event.
-fn spawn_reader(pipe: impl Read + Send + 'static, name: &str, sender: Sender<Message>, cmd: &str) {
-    let source = format!("`{cmd}` ({name})");
+fn spawn_reader(
+    pipe: impl Read + Send + 'static,
+    _name: &str,
+    sender: Sender<Message>,
+    _cmd: &str,
+) {
     thread::spawn(move || {
         for line in BufReader::new(pipe).lines() {
             let message = match line {
@@ -108,7 +104,7 @@ fn spawn_reader(pipe: impl Read + Send + 'static, name: &str, sender: Sender<Mes
                     Ok(event) if event.is_event_like() => Message::Event(Box::new(event)),
                     _ => continue,
                 },
-                Err(e) => Message::Error(format!("{source}: {e}")),
+                Err(e) => Message::Error(e.into()),
             };
 
             // The receiver is gone, so nobody is left to read the rest.
@@ -120,12 +116,12 @@ fn spawn_reader(pipe: impl Read + Send + 'static, name: &str, sender: Sender<Mes
 }
 
 impl Input for CommandInput {
-    fn refresh(&mut self) -> Result<(), Vec<String>> {
-        unless_errors((), self.drain())
+    fn refresh(&mut self) -> Result<(), Error> {
+        self.drain()
     }
 
     fn next_event(&mut self) -> Option<Event> {
-        self.drain();
+        self.drain().ok();
         self.queue.pop_front()
     }
 }
@@ -153,6 +149,17 @@ mod tests {
 
     const ONE: &str = r#"{"level":"INFO","fields":{"message":"one"}}"#;
     const TWO: &str = r#"{"level":"WARN","fields":{"message":"two"}}"#;
+
+    /// The messages of the problems one refresh reported.
+    ///
+    /// A refresh gathers every problem before it returns, so it fails with an
+    /// [`Error::Multiple`] even when only one thing went wrong.
+    fn messages(error: Error) -> Vec<String> {
+        let Error::Multiple(errors) = error else {
+            panic!("a refresh reports its problems together: {error:?}");
+        };
+        errors.iter().map(Error::to_string).collect()
+    }
 
     /// Reader threads run concurrently, so wait for output rather than
     /// assuming it has already landed.
@@ -201,7 +208,9 @@ mod tests {
         assert_eq!(wait_for_event(&mut input).message(), Some("one"));
         wait_for_exit(&mut input);
         assert!(input.next_event().is_none());
-        assert!(input.errors().is_empty());
+        // A line which is not an event is dropped rather than reported, so the
+        // refresh which read the other two lines had nothing to say.
+        input.refresh().unwrap();
     }
 
     #[test]
@@ -246,11 +255,11 @@ mod tests {
     }
 
     /// Waits until `refresh` reports a problem, or gives up.
-    fn wait_for_error(input: &mut CommandInput) -> Vec<String> {
+    fn wait_for_error(input: &mut CommandInput) -> Error {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Err(errors) = input.refresh() {
-                return errors;
+            if let Err(error) = input.refresh() {
+                return error;
             }
             assert!(Instant::now() < deadline, "timed out waiting for an error");
             thread::sleep(Duration::from_millis(10));
@@ -264,9 +273,8 @@ mod tests {
         let mut input =
             CommandInput::new(format!(r"printf 'a\377b\n'; printf '%s\n' '{ONE}'")).unwrap();
 
-        let errors = wait_for_error(&mut input);
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("(stdout)"), "{}", errors[0]);
+        let errors = messages(wait_for_error(&mut input));
+        assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("UTF-8"), "{}", errors[0]);
 
         // The event after the bad line still arrives.
@@ -274,24 +282,23 @@ mod tests {
     }
 
     #[test]
-    fn errors_accumulate_but_are_only_reported_once() {
+    fn an_error_is_reported_by_the_one_refresh_which_drains_it() {
         let mut input = CommandInput::new(r"printf 'a\377b\n'").unwrap();
 
-        let errors = wait_for_error(&mut input);
-        assert_eq!(input.errors(), errors);
+        assert_eq!(messages(wait_for_error(&mut input)).len(), 1);
 
-        // A second refresh has nothing new to report, but the record of what
-        // went wrong is kept.
+        // Nothing keeps a record of it, so the refreshes after that one report
+        // nothing -- including the one inside `wait_for_exit`, which would
+        // panic on an error it was handed a second time.
         wait_for_exit(&mut input);
-        assert_eq!(input.errors().len(), 1);
+        input.refresh().unwrap();
     }
 
     #[test]
     fn a_clean_run_reports_no_errors() {
         let mut input = CommandInput::new(format!("printf '%s\\n' '{ONE}'")).unwrap();
         wait_for_exit(&mut input);
-        assert!(input.errors().is_empty());
-        assert!(input.refresh().is_ok());
+        input.refresh().unwrap();
     }
 
     #[test]
@@ -336,7 +343,7 @@ mod tests {
         wait_for_exit(&mut input);
         assert!(input.has_exited());
         assert!(input.next_event().is_none());
-        assert!(input.errors().is_empty());
+        input.refresh().unwrap();
     }
 
     #[test]

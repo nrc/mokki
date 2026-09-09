@@ -1,4 +1,5 @@
 use crate::{
+    InputError, UserError,
     cmd::{Command, args::ParsedArg},
     model::Column,
     session::{State, ViewState},
@@ -6,12 +7,12 @@ use crate::{
 
 impl Command {
     pub const fn columns() -> Self {
-        // todo non-fatal errors shouls still render
+        // todo non-fatal errors should still render
         fn columns(
             mut state: State,
             mut view: ViewState,
             args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), String> {
+        ) -> Result<(State, ViewState), UserError> {
             match args.first() {
                 None => {
                     view.status.set_message(format!(
@@ -20,42 +21,52 @@ impl Command {
                     ));
                 }
                 Some(arg) => match arg {
-                    ParsedArg::Atom(arg, _) => match arg.chars().next() {
+                    ParsedArg::Atom(name, _, pos) => match name.chars().next() {
                         Some('+') => {
-                            let col: Column = arg[1..].parse()?;
+                            let col: Column = parse_column(&name[1..], pos + 1)?;
                             if !state.columns.contains(&col) {
                                 state.columns.push(col);
                             } else {
-                                return Err(format!("Column already displayed: {col}"));
+                                return Err(arg.error(format!("Column already displayed: {col}")));
                             }
                         }
                         Some('-') => {
-                            let col: Column = arg[1..].parse()?;
+                            let col: Column = parse_column(&name[1..], pos + 1)?;
                             if !state.columns.contains(&col) {
-                                return Err(format!("Column not displayed: {col}"));
+                                return Err(arg.error(format!("Column not displayed: {col}")));
                             } else {
                                 state.columns.retain(|c| *c != col);
                             }
                         }
+                        // The forms an argument can take are a list to pick
+                        // from rather than part of the sentence, so they are
+                        // suggestions and get a line of their own.
                         _ => {
-                            return Err(format!(
-                                "Unexpected argument: {arg}, expected one of `+COL`, `-COL`, `(COL,*)`"
-                            ));
+                            return Err(arg
+                                .error(format!("Unexpected argument: {name}"))
+                                .suggesting(
+                                    "expected one of",
+                                    ["`+COL`", "`-COL`", "`(COL,*)`"]
+                                        .map(str::to_owned)
+                                        .to_vec(),
+                                ));
                         }
                     },
                     ParsedArg::Group(cols) => {
                         let cols = cols
                             .iter()
                             .map(|a| {
-                                let ParsedArg::Atom(a, _) = a else {
-                                    return Err(format!("Unexpected argument: {a}"));
+                                let ParsedArg::Atom(name, _, p) = a else {
+                                    return Err(a.error(format!("Unexpected argument: {a}")));
                                 };
-                                a.parse()
+                                parse_column(name, *p)
                             })
-                            .collect::<Result<Vec<Column>, String>>()?;
+                            .collect::<Result<Vec<Column>, UserError>>()?;
                         state.columns = cols;
                     }
-                    p @ ParsedArg::Pair(_, _) => return Err(format!("Unexpected argument: {p}")),
+                    p @ ParsedArg::Pair(_, _) => {
+                        return Err(p.error(format!("Unexpected argument: {p}")));
+                    }
                 },
             }
 
@@ -88,6 +99,14 @@ Available columns:
     }
 }
 
+/// One column name, with the span it was typed over kept on the error so it
+/// can be pointed at. `Column`'s own `FromStr` knows the name and nothing
+/// about where it came from, so the position is added here.
+fn parse_column(name: &str, position: usize) -> Result<Column, UserError> {
+    name.parse()
+        .map_err(|s| InputError::new(position, name.chars().count(), s).into())
+}
+
 /// Columns as a comma-separated list, for the commands which report the set
 /// they hold.
 fn column_list(columns: &[Column]) -> String {
@@ -104,7 +123,7 @@ mod tests {
     use crate::{cmd::args::parse_args, input::NoInput};
 
     /// Run a command with the arguments a typed line would have carried it.
-    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), String> {
+    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
         let view_state = ViewState::new(&NoInput, crate::display::Data::None);
         (command.exec)(
             State::default(),
@@ -116,6 +135,48 @@ mod tests {
     /// The message a line puts in the status bar.
     fn message(command: &Command, args: &str) -> String {
         exec_args(command, args).unwrap().1.status.display()
+    }
+
+    /// The span an error points at, for the errors which point at one.
+    fn error_span(args: &str) -> Option<(usize, usize)> {
+        match exec_args(&Command::columns(), args) {
+            Ok(_) => panic!("`columns {args}` did not fail"),
+            Err(UserError::InputError(e)) => Some(e.span()),
+            Err(UserError::Other(_)) => None,
+        }
+    }
+
+    #[test]
+    fn a_columns_error_points_at_the_argument_it_is_about() {
+        // The whole argument, sign and all, when the sign is part of what is
+        // wrong: `time` is already displayed, so `+time` is what the user has
+        // to look at.
+        assert_eq!(error_span("+time"), Some((0, 5)));
+        assert_eq!(error_span("-date"), Some((0, 5)));
+        assert_eq!(error_span("time"), Some((0, 4)));
+        // The name alone when the name is what is wrong.
+        assert_eq!(error_span("-thread"), Some((1, 6)));
+        assert_eq!(error_span("(time thread)"), Some((6, 6)));
+        // A pair carries no position, so there is nothing to point at.
+        assert_eq!(error_span("n: v"), None);
+    }
+
+    #[test]
+    fn the_forms_an_argument_can_take_are_suggested_rather_than_said() {
+        // A word with no sign on it is the case where the user has to be
+        // shown what an argument looks like, and the three forms are a list to
+        // pick from, so they are suggestions and not part of the sentence.
+        let Err(error) = exec_args(&Command::columns(), "time") else {
+            panic!("`time` names no form of argument");
+        };
+        assert_eq!(error.message(), "Unexpected argument: time");
+        let UserError::InputError(error) = &error else {
+            panic!("the argument is in the line: {error:?}");
+        };
+        assert_eq!(
+            error.suggestion_line(),
+            Some("- expected one of: `+COL`, `-COL`, `(COL,*)`".to_owned())
+        );
     }
 
     #[test]

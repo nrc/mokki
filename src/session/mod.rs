@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    Options,
+    Error, Options, UserError,
     cmd::{Dispatcher, predicate::Predicate},
     display,
     input::Input,
@@ -24,7 +24,7 @@ pub struct Runtime {
 impl Runtime {
     // todo reload from session file
 
-    pub fn init(opts: Options) -> Result<Runtime, Vec<String>> {
+    pub fn init(opts: Options) -> Result<Runtime, Error> {
         let mut input = opts.input()?;
         let model = crate::parse_input(&mut input);
         let session = Arc::new(Mutex::new(Session::new(&input, model)));
@@ -36,7 +36,7 @@ impl Runtime {
         })
     }
 
-    pub fn run(mut self) -> Result<(), Vec<String>> {
+    pub fn run(mut self) -> Result<(), Error> {
         self.view.run()
     }
 }
@@ -130,10 +130,16 @@ impl Session {
             // A blank line: nothing to run, and nothing to say about it.
             Ok(None) => return,
             Ok(Some(command)) => command,
-            Err(errors) => return self.fail(errors.join("; "), view),
+            Err(e) => return self.fail(e, view),
         };
 
-        let f = match self.commands.lookup(&command.name) {
+        // The lookup is given the word alone, so what it says about the word
+        // is put back where the word was typed.
+        let f = match self
+            .commands
+            .lookup(&command.name)
+            .map_err(|e| e.shift(command.name_position))
+        {
             Ok(f) => f,
             Err(e) => return self.fail(e, view),
         };
@@ -163,9 +169,29 @@ impl Session {
 
     /// Put a problem where the user will see it: the status bar, on the next
     /// draw.
-    fn fail(&mut self, message: String, view: &dyn View) {
-        // todo report errors better
-        self.view_state.status.message = StatusMessage::Error(message);
+    fn fail(&mut self, e: UserError, view: &dyn View) {
+        match e {
+            UserError::InputError(e) => {
+                let (position, len) = e.span();
+                let mut message = format!(
+                    "{}{} - {}",
+                    " ".repeat(position),
+                    "^".repeat(len),
+                    e.message()
+                );
+                // What could have been typed instead goes on a line of its
+                // own under the message, indented past it so that it reads as
+                // part of what the message says rather than as a second
+                // complaint.
+                if let Some(suggestions) = e.suggestion_line() {
+                    message.push('\n');
+                    message.push_str(&suggestions);
+                }
+                self.view_state.input_message = message;
+            }
+            UserError::Other(s) => self.view_state.status.message = StatusMessage::Error(s),
+        }
+
         view.invalidate(&self.view_state);
     }
 
@@ -361,7 +387,7 @@ pub trait View {
     fn invalidate(&self, state: &ViewState);
 
     /// Display the session until it terminates, taking over the terminal.
-    fn run(&mut self) -> Result<(), Vec<String>>;
+    fn run(&mut self) -> Result<(), Error>;
 }
 
 /// The contents of the side bar, and what typing does while it is shown.
@@ -395,7 +421,7 @@ mod tests {
             self.0.borrow_mut().push(state.status.message.clone());
         }
 
-        fn run(&mut self) -> Result<(), Vec<String>> {
+        fn run(&mut self) -> Result<(), Error> {
             Ok(())
         }
     }
@@ -427,18 +453,34 @@ mod tests {
     }
 
     #[test]
-    fn a_word_which_names_no_command_goes_to_the_status_bar() {
+    fn a_word_which_names_no_command_is_pointed_at_under_the_line() {
         // The session carries on: the line is the user's mistake, not ours.
+        // The word is in the line, so the error goes under the line with a
+        // caret beneath the word rather than into the status bar.
         let (session, view) = handle("zzz");
         assert_eq!(
-            session.view_state.status.message,
-            StatusMessage::Error("no command matches `zzz`".to_owned())
+            session.view_state.input_message,
+            "^^^ - no command matches `zzz`"
         );
+        assert_eq!(session.view_state.status.message, StatusMessage::Init);
         // The view is told, or the bar would not be redrawn to show it.
         assert_eq!(view.0.borrow().len(), 1);
         assert!(!session.terminated());
         // Nothing ran, so there is nothing to undo.
         assert!(session.history.states.is_empty());
+    }
+
+    #[test]
+    fn suggestions_go_under_the_message_they_belong_to() {
+        // `s` is a prefix of both `search` and `sort`, so the user has to be
+        // told which ones to choose between; the names are a list to read
+        // down rather than a sentence, so they get a line of their own,
+        // indented under the message.
+        let (session, _) = handle("s");
+        assert_eq!(
+            session.view_state.input_message,
+            "^ - `s` is ambiguous\n- could be any of: search, sort"
+        );
     }
 
     #[test]

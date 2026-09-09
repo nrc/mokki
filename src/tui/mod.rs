@@ -118,11 +118,6 @@ fn text_width(text: &str) -> u16 {
     u16::try_from(text.chars().count()).unwrap_or(u16::MAX)
 }
 
-/// Report a terminal failure in the same shape as the errors found on startup.
-fn terminal_error(e: io::Error) -> Vec<String> {
-    vec![format!("terminal: {e}")]
-}
-
 /// The state of the TUI: the crate's one [`View`].
 pub struct Tui {
     /// The session being displayed, which every command typed here runs against.
@@ -748,7 +743,7 @@ impl View for Tui {
     /// Takes over the terminal, so it must only be called once the program is
     /// sure it is going to run: anything which can fail on startup should have
     /// failed before we get here.
-    fn run(&mut self) -> Result<(), Vec<String>> {
+    fn run(&mut self) -> Result<(), crate::Error> {
         // Puts the terminal into raw mode and the alternate screen, and installs
         // a panic hook which restores both, so a panic below does not leave the
         // user's terminal unusable.
@@ -760,7 +755,7 @@ impl View for Tui {
                 // undoing what was never done is not worth reporting over the
                 // error which actually stopped us.
                 let _ = ratatui::try_restore();
-                return Err(terminal_error(e));
+                return Err(e.into());
             }
         };
 
@@ -770,7 +765,7 @@ impl View for Tui {
         // simply never sends `Event::Paste`, and pasting still types.
         if let Err(e) = execute!(io::stdout(), EnableBracketedPaste) {
             ratatui::restore();
-            return Err(terminal_error(e));
+            return Err(e.into());
         }
 
         let result = self.event_loop(terminal);
@@ -780,7 +775,8 @@ impl View for Tui {
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         ratatui::restore();
 
-        result.map_err(terminal_error)
+        result?;
+        Ok(())
     }
 }
 
@@ -1825,6 +1821,19 @@ mod tests {
             drawn.find("> help").unwrap() < drawn.find("showing help").unwrap(),
             "{drawn}"
         );
+    }
+
+    #[test]
+    fn a_line_of_suggestions_is_drawn_under_the_message_it_belongs_to() {
+        // The session marks them with a bullet so that they read as part of
+        // what the message says; the panel's own indent is on top of that,
+        // which leaves the list two columns in from the caret line above.
+        let (tui, session) = bound();
+        show_input_message(&tui, &session, "^ - no good\n- expected one of: a, b");
+
+        let drawn = drawn(&tui, 40, 16);
+        assert!(drawn.contains("│   ^ - no good"), "{drawn}");
+        assert!(drawn.contains("│   - expected one of: a, b"), "{drawn}");
     }
 
     #[test]

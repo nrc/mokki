@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::{
+    UserError,
     cmd::args::{ParsedArg, Symbol, is_symbol},
     model::Column,
 };
@@ -137,7 +138,7 @@ impl Predicate {
     /// `!a & b == c` reads as `(!a) & (b == c)` with no parentheses in it.
     /// Parentheses are for the ties precedence leaves: `&` and `|` bind
     /// equally tightly, so which of them comes first has to be written down.
-    pub fn parse(args: &[ParsedArg]) -> Result<Predicate, String> {
+    pub fn parse(args: &[ParsedArg]) -> Result<Predicate, UserError> {
         let (predicate, rest) = Predicate::connective(args)?;
         match rest {
             [] => Ok(predicate),
@@ -155,7 +156,7 @@ impl Predicate {
     /// `p`, `p & p & p`, `p | p | p`: the loosest binding, and the only level
     /// which chains -- and only in one operator, since `&` and `|` bind
     /// equally tightly and mixing them says nothing about which comes first.
-    fn connective(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), String> {
+    fn connective(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
         let (mut lhs, mut rest) = Predicate::comparison(args)?;
         let mut chained: Option<Symbol> = None;
 
@@ -163,9 +164,13 @@ impl Predicate {
             if let Some(first) = &chained
                 && *first != op
             {
-                return Err(format!(
+                // The second operator: the first one was read without
+                // complaint, and it is the change of operator which the
+                // parentheses have to settle. `rest` still starts at the
+                // operator here -- it is stepped past at the end of the loop.
+                return Err(rest[0].error(format!(
                     "`{first}` and `{op}` bind equally tightly, so which of them comes first has to be written with parentheses"
-                ));
+                )));
             }
 
             let (rhs, tail) = Predicate::comparison(tail)?;
@@ -182,7 +187,7 @@ impl Predicate {
     /// `p`, `p == p`: a comparison takes a column on either side, so a chain
     /// of them can only be a mistake -- it is read left to right and rejected
     /// by that rule, which says more than refusing to read it would.
-    fn comparison(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), String> {
+    fn comparison(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
         let (mut lhs, mut rest) = Predicate::unary(args)?;
 
         while let Some((op, tail)) = Predicate::operator(rest, true) {
@@ -199,33 +204,37 @@ impl Predicate {
     /// `!p`, or an operand on its own. The tightest binding there is, so `!`
     /// takes the one operand after it: negating a comparison needs the
     /// parentheses of `!(a == b)`.
-    fn unary(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), String> {
+    fn unary(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
         match args {
-            [ParsedArg::Atom(op, false), rest @ ..] if op.parse::<Symbol>() == Ok(Symbol::Not) => {
+            [ParsedArg::Atom(op, false, _), rest @ ..]
+                if op.parse::<Symbol>() == Ok(Symbol::Not) =>
+            {
                 let (predicate, rest) = Predicate::unary(rest)?;
                 Ok((Predicate::Not(Box::new(predicate)), rest))
             }
             [arg, rest @ ..] => Ok((Predicate::operand(arg)?, rest)),
-            [] => Err("expected a predicate, found the end of the arguments".to_owned()),
+            [] => Err(UserError::Other(
+                "expected a predicate, found the end of the arguments".to_owned(),
+            )),
         }
     }
 
     /// A column, or a parenthesised predicate -- which is where precedence
     /// starts again from the loosest binding.
-    fn operand(arg: &ParsedArg) -> Result<Predicate, String> {
+    fn operand(arg: &ParsedArg) -> Result<Predicate, UserError> {
         match arg {
-            ParsedArg::Atom(name, quoted) => {
+            ParsedArg::Atom(name, quoted, _) => {
                 // An operator lands here when it is used where a predicate
                 // was expected, and `no column named `>=`` would say the
                 // wrong thing about it. Quoted, the same characters are a
                 // string like any other.
                 if !quoted && !name.is_empty() && name.chars().all(is_symbol) {
-                    return Err(format!("expected a predicate, found operator `{name}`"));
+                    return Err(arg.error(format!("expected a predicate, found operator `{name}`")));
                 }
                 Ok(Predicate::Atom(Atom::parse(name, *quoted)))
             }
             ParsedArg::Group(args) => Predicate::parse(args),
-            ParsedArg::Pair(..) => Err(format!("expected a predicate, found {arg}")),
+            ParsedArg::Pair(..) => Err(arg.error(format!("expected a predicate, found {arg}"))),
         }
     }
 
@@ -260,11 +269,11 @@ impl Predicate {
 
 /// The operator one argument reads as, if it is one an operator can be
 /// written with.
-fn parse_operator(arg: &ParsedArg) -> Result<Symbol, String> {
+fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
     // A quoted atom is a string, so `'&'` joins nothing -- it is a value to
     // compare against, in an operator's place.
-    let ParsedArg::Atom(op, false) = arg else {
-        return Err(format!("expected an operator, found {arg}"));
+    let ParsedArg::Atom(op, false, _) = arg else {
+        return Err(arg.error(format!("expected an operator, found {arg}")));
     };
     let Ok(symbol) = op.parse::<Symbol>();
     match symbol {
@@ -278,14 +287,14 @@ fn parse_operator(arg: &ParsedArg) -> Result<Symbol, String> {
         | Symbol::And
         | Symbol::Or => Ok(symbol),
         Symbol::At | Symbol::RightArrow | Symbol::Not => {
-            Err(format!("`{op}` joins no two predicates"))
+            Err(arg.error(format!("`{op}` joins no two predicates")))
         }
         // A run of symbols was written to be an operator, whether or not it
         // spells one; a word was not.
         Symbol::Unknown(_) if !op.is_empty() && op.chars().all(is_symbol) => {
-            Err(format!("`{op}` joins no two predicates"))
+            Err(arg.error(format!("`{op}` joins no two predicates")))
         }
-        Symbol::Unknown(_) => Err(format!("expected an operator, found `{op}`")),
+        Symbol::Unknown(_) => Err(arg.error(format!("expected an operator, found `{op}`"))),
     }
 }
 
@@ -304,18 +313,18 @@ fn compares(symbol: &Symbol) -> bool {
 /// asks what it looks like it asks. A number or a string is true of every
 /// event, so joining one to a predicate says nothing -- which is nearly always
 /// a column name typed wrong, since that is what an unknown word becomes.
-fn check_operand(symbol: &Symbol, side: &str, operand: &Predicate) -> Result<(), String> {
+fn check_operand(symbol: &Symbol, side: &str, operand: &Predicate) -> Result<(), UserError> {
     match (compares(symbol), operand) {
         (true, Predicate::Atom(_))
         | (false, Predicate::Not(_) | Predicate::Binary(..) | Predicate::Atom(Atom::Column(_))) => {
             Ok(())
         }
-        (true, _) => Err(format!(
+        (true, _) => Err(UserError::Other(format!(
             "`{symbol}` compares two columns, and its {side} side is a predicate"
-        )),
-        (false, Predicate::Atom(atom)) => Err(format!(
+        ))),
+        (false, Predicate::Atom(atom)) => Err(UserError::Other(format!(
             "`{symbol}` joins two predicates, and its {side} side is {atom}, which is true of every event"
-        )),
+        ))),
     }
 }
 
@@ -335,11 +344,45 @@ mod tests {
     }
 
     /// Why a line is no predicate.
+    ///
+    /// The message alone: which word is reported is what these tests are
+    /// about, and where in the line it was is
+    /// `a_predicate_error_points_at_the_word_it_is_about`.
     fn not_a_predicate(input: &str) -> String {
         match Predicate::parse(&args(input)) {
             Ok(p) => panic!("`{input}` reads as a predicate: {p:?}"),
-            Err(e) => e,
+            Err(e) => e.message().to_owned(),
         }
+    }
+
+    /// The span a line's error points at, for the errors which point at one.
+    fn error_span(input: &str) -> Option<(usize, usize)> {
+        match Predicate::parse(&args(input)) {
+            Ok(p) => panic!("`{input}` reads as a predicate: {p:?}"),
+            Err(UserError::InputError(e)) => Some(e.span()),
+            Err(UserError::Other(_)) => None,
+        }
+    }
+
+    #[test]
+    fn a_predicate_error_points_at_the_word_it_is_about() {
+        // The operator, not the operand beside it: the word the message names
+        // is the word the caret has to sit under.
+        assert_eq!(error_span("level @ time"), Some((6, 1)));
+        assert_eq!(error_span("level && time"), Some((6, 2)));
+        assert_eq!(error_span("level == time == span"), None);
+        // The second operator of a mixed chain, since the first one was read
+        // without complaint.
+        assert_eq!(error_span("level & time | span"), Some((13, 1)));
+        // A predicate in an operator's place, and an operator in a
+        // predicate's.
+        assert_eq!(error_span("level 'and' time"), Some((7, 3)));
+        assert_eq!(error_span("(>= level)"), Some((1, 2)));
+        // Inside a group, the positions still count from the start of the
+        // whole line -- a group is not a line of its own.
+        assert_eq!(error_span("a & (b @ c)"), Some((7, 1)));
+        // Nothing was typed to point at.
+        assert_eq!(error_span(""), None);
     }
 
     fn column(column: Column) -> Predicate {

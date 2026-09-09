@@ -1,4 +1,5 @@
 use crate::{
+    UserError,
     cmd::{Command, args::ParsedArg, predicate::Predicate},
     session::{State, ViewState},
 };
@@ -9,7 +10,7 @@ impl Command {
             mut state: State,
             view: ViewState,
             args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), String> {
+        ) -> Result<(State, ViewState), UserError> {
             let clear = match args.as_slice() {
                 [] => true,
                 [ParsedArg::Group(group)] => group.is_empty(),
@@ -59,7 +60,7 @@ mod tests {
     use crate::{cmd::args::parse_args, input::NoInput};
 
     /// Run a command with the arguments a typed line would have carried it.
-    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), String> {
+    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
         let view_state = ViewState::new(&NoInput, crate::display::Data::None);
         (command.exec)(
             State::default(),
@@ -131,7 +132,7 @@ mod tests {
             panic!("`level == time == span` compares an answer against a column");
         };
         assert_eq!(
-            error,
+            error.to_string(),
             "`==` compares two columns, and its left side is a predicate"
         );
     }
