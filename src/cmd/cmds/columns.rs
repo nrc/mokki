@@ -1,78 +1,15 @@
 use crate::{
     InputError, UserError,
-    cmd::{Command, args::ParsedArg},
+    cmd::{
+        Command,
+        args::{ParsedArg, ParsedArgKind},
+    },
     model::Column,
-    session::{State, ViewState},
+    session::{Completion, State, ViewState},
 };
 
 impl Command {
     pub const fn columns() -> Self {
-        // todo non-fatal errors should still render
-        fn columns(
-            mut state: State,
-            mut view: ViewState,
-            args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), UserError> {
-            match args.first() {
-                None => {
-                    view.status.set_message(format!(
-                        "Currently displayed columns: {}.",
-                        column_list(&state.columns)
-                    ));
-                }
-                Some(arg) => match arg {
-                    ParsedArg::Atom(name, _, pos) => match name.chars().next() {
-                        Some('+') => {
-                            let col: Column = parse_column(&name[1..], pos + 1)?;
-                            if !state.columns.contains(&col) {
-                                state.columns.push(col);
-                            } else {
-                                return Err(arg.error(format!("Column already displayed: {col}")));
-                            }
-                        }
-                        Some('-') => {
-                            let col: Column = parse_column(&name[1..], pos + 1)?;
-                            if !state.columns.contains(&col) {
-                                return Err(arg.error(format!("Column not displayed: {col}")));
-                            } else {
-                                state.columns.retain(|c| *c != col);
-                            }
-                        }
-                        // The forms an argument can take are a list to pick
-                        // from rather than part of the sentence, so they are
-                        // suggestions and get a line of their own.
-                        _ => {
-                            return Err(arg
-                                .error(format!("Unexpected argument: {name}"))
-                                .suggesting(
-                                    "expected one of",
-                                    ["`+COL`", "`-COL`", "`(COL,*)`"]
-                                        .map(str::to_owned)
-                                        .to_vec(),
-                                ));
-                        }
-                    },
-                    ParsedArg::Group(cols) => {
-                        let cols = cols
-                            .iter()
-                            .map(|a| {
-                                let ParsedArg::Atom(name, _, p) = a else {
-                                    return Err(a.error(format!("Unexpected argument: {a}")));
-                                };
-                                parse_column(name, *p)
-                            })
-                            .collect::<Result<Vec<Column>, UserError>>()?;
-                        state.columns = cols;
-                    }
-                    p @ ParsedArg::Pair(_, _) => {
-                        return Err(p.error(format!("Unexpected argument: {p}")));
-                    }
-                },
-            }
-
-            Ok((state, view))
-        }
-
         Command {
             name: "columns",
             aliases: &[],
@@ -95,8 +32,118 @@ Available columns:
 ",
             signature: "columns [+COL | -COL | (COL,*)]",
             exec: &columns,
+            complete_arg: &complete_arg,
         }
     }
+}
+
+fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
+    if index > 0 {
+        return Completion::None;
+    }
+
+    let arg = match arg.map(|a| &a.kind) {
+        Some(ParsedArgKind::Atom(a, false, _)) => &a,
+        // A group reaches here while it is still open, which is what a
+        // half-typed one looks like: `columns (time me`. The names in a group
+        // carry no sign -- `(+time)` is not a set of columns -- so only the
+        // names themselves are offered inside one.
+        Some(ParsedArgKind::Group(group)) => {
+            return super::complete_column_group(group, |typed| {
+                Column::ALL
+                    .iter()
+                    .filter_map(|c| {
+                        let s = c.to_string();
+                        s.starts_with(typed).then(|| format!("{s} "))
+                    })
+                    .collect()
+            });
+        }
+        None => "",
+        _ => return Completion::None,
+    };
+
+    // A finished name is followed by a space, since there is nothing more to
+    // type of it; a sign or a paren is not, since what comes after it is the
+    // rest of the same argument.
+    Completion::Suggestions(if arg.starts_with(&['+', '-']) {
+        let col = &arg[1..];
+        Column::ALL
+            .iter()
+            .filter_map(|c| {
+                let s = c.to_string();
+                s.starts_with(col).then(|| format!("{}{s} ", &arg[0..1]))
+            })
+            .collect()
+    } else {
+        vec!["+".to_owned(), "-".to_owned(), "(".to_owned()]
+    })
+}
+
+// todo non-fatal errors should still render
+fn columns(
+    mut state: State,
+    mut view: ViewState,
+    args: Vec<ParsedArg>,
+) -> Result<(State, ViewState), UserError> {
+    match args.first() {
+        None => {
+            view.status.set_message(format!(
+                "Currently displayed columns: {}.",
+                column_list(&state.columns)
+            ));
+        }
+        Some(arg) => match &arg.kind {
+            ParsedArgKind::Atom(name, _, pos) => match name.chars().next() {
+                Some('+') => {
+                    let col: Column = parse_column(&name[1..], pos + 1)?;
+                    if !state.columns.contains(&col) {
+                        state.columns.push(col);
+                    } else {
+                        return Err(arg.error(format!("Column already displayed: {col}")));
+                    }
+                }
+                Some('-') => {
+                    let col: Column = parse_column(&name[1..], pos + 1)?;
+                    if !state.columns.contains(&col) {
+                        return Err(arg.error(format!("Column not displayed: {col}")));
+                    } else {
+                        state.columns.retain(|c| *c != col);
+                    }
+                }
+                // The forms an argument can take are a list to pick
+                // from rather than part of the sentence, so they are
+                // suggestions and get a line of their own.
+                _ => {
+                    return Err(arg
+                        .error(format!("Unexpected argument: {name}"))
+                        .suggesting(
+                            "expected one of",
+                            ["`+COL`", "`-COL`", "`(COL,*)`"]
+                                .map(str::to_owned)
+                                .to_vec(),
+                        ));
+                }
+            },
+            ParsedArgKind::Group(cols) => {
+                let cols = cols
+                    .iter()
+                    .map(|a| {
+                        let ParsedArgKind::Atom(name, _, p) = &a.kind else {
+                            return Err(a.error(format!("Unexpected argument: {a}")));
+                        };
+                        parse_column(name, *p)
+                    })
+                    .collect::<Result<Vec<Column>, UserError>>()?;
+                state.columns = cols;
+            }
+            ParsedArgKind::Pair(_, _) => {
+                return Err(arg.error(format!("Unexpected argument: {arg}")));
+            }
+        },
+    }
+
+    Ok((state, view))
 }
 
 /// One column name, with the span it was typed over kept on the error so it
@@ -141,7 +188,7 @@ mod tests {
     fn error_span(args: &str) -> Option<(usize, usize)> {
         match exec_args(&Command::columns(), args) {
             Ok(_) => panic!("`columns {args}` did not fail"),
-            Err(UserError::InputError(e)) => Some(e.span()),
+            Err(UserError::InputError(e) | UserError::UnclosedParen(e, _)) => Some(e.span()),
             Err(UserError::Other(_)) => None,
         }
     }

@@ -167,11 +167,9 @@ impl Session {
         }
     }
 
-    /// Put a problem where the user will see it: the status bar, on the next
-    /// draw.
     fn fail(&mut self, e: UserError, view: &dyn View) {
         match e {
-            UserError::InputError(e) => {
+            UserError::InputError(e) | UserError::UnclosedParen(e, _) => {
                 let (position, len) = e.span();
                 let mut message = format!(
                     "{}{} - {}",
@@ -195,17 +193,86 @@ impl Session {
         view.invalidate(&self.view_state);
     }
 
-    pub fn complete(&mut self, input: &str) -> Vec<String> {
-        let Ok(Some(command)) = crate::cmd::parse(input) else {
-            return vec![];
+    pub fn complete(&mut self, input: &str) -> Completion {
+        let parsed = match crate::cmd::parse_for_completion(input) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return Completion::None,
+            Err(e) => {
+                self.view_state.status.set_message(format!(
+                    "Error parsing user input for completion: {}",
+                    e.message()
+                ));
+                return Completion::None;
+            }
         };
-        // todo
-        vec![]
+
+        let command = match self
+            .commands
+            .lookup_cmd(&parsed.name)
+            .map_err(|e| e.shift(parsed.name_position))
+        {
+            Ok(c) => c,
+            Err(UserError::InputError(e)) if e.suggestions.is_some() => {
+                // Each name the word could have been, put back in the line
+                // in place of the word, behind the line as it stands.
+                let prefix: String = input.chars().take(e.position).collect();
+                let suffix: String = input.chars().skip(e.position + e.len).collect();
+                // A word at the end of the line is finished by naming it, so
+                // it is followed by the space its arguments come after. One
+                // with the rest of a line behind it is already followed by
+                // whatever the user typed there.
+                let trailing = if suffix.is_empty() { " " } else { "" };
+                return Completion::Suggestions(
+                    [input.to_owned()]
+                        .into_iter()
+                        .chain(
+                            e.suggestions
+                                .unwrap()
+                                .1
+                                .iter()
+                                .map(|s| format!("{prefix}{s}{trailing}{suffix}")),
+                        )
+                        .collect(),
+                );
+            }
+            Err(e) => {
+                self.view_state.status.set_message(format!(
+                    "Error parsing user input for completion: {}",
+                    e.message()
+                ));
+                return Completion::None;
+            }
+        };
+
+        command.completions(&parsed, input)
     }
 
     // todo navigate history
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum Completion {
+    None,
+    Suggestions(Vec<String>),
+    Placeholder(String, usize),
+}
+
+#[cfg(test)]
+impl Completion {
+    /// The suggestions, for a completion which is a list of them.
+    ///
+    /// An empty list is [`Completion::None`]'s to say, so a `Suggestions`
+    /// holding one is a caller which has not said what it meant.
+    pub(crate) fn suggestions(&self) -> &[String] {
+        match self {
+            Completion::Suggestions(suggestions) => {
+                assert!(!suggestions.is_empty(), "no suggestions to suggest");
+                suggestions
+            }
+            other => panic!("not a list of suggestions: {other:?}"),
+        }
+    }
+}
 #[derive(Default)]
 pub struct History {
     // todo command inputs
@@ -480,6 +547,42 @@ mod tests {
         assert_eq!(
             session.view_state.input_message,
             "^ - `s` is ambiguous\n- could be any of: search, sort"
+        );
+    }
+
+    #[test]
+    fn a_word_which_names_several_commands_completes_to_each_of_them() {
+        // Each name goes back into the line in place of the word, so what the
+        // user typed around it survives being completed -- behind the line as
+        // it stands, which leads every list of candidates.
+        let mut session = session();
+        assert_eq!(
+            session.complete("s").suggestions(),
+            ["s", "search ", "sort "]
+        );
+        assert_eq!(
+            session.complete("  s x").suggestions(),
+            ["  s x", "  search x", "  sort x"]
+        );
+    }
+
+    #[test]
+    fn a_half_typed_group_is_completed_rather_than_reported() {
+        // A line with a group still open does not parse, which is the error
+        // the prompt has to complete through: it is what every group looks
+        // like while it is being typed, and saying so instead would leave the
+        // user with nothing.
+        let mut session = session();
+        assert_eq!(
+            session.complete("columns (ti").suggestions(),
+            ["columns (ti", "columns (time "]
+        );
+        // And nothing is complained about, since it is not a mistake yet --
+        // the opening message is still the one on the screen.
+        assert!(
+            !matches!(session.view_state.status.message, StatusMessage::Error(_)),
+            "{:?}",
+            session.view_state.status.message
         );
     }
 

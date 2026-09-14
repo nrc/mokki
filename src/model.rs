@@ -175,7 +175,7 @@ pub enum Column {
 impl Column {
     /// Every column there is, for the searches which read all of them rather
     /// than the displayed set.
-    const ALL: [Column; 6] = [
+    pub const ALL: [Column; 6] = [
         Column::Date,
         Column::Time,
         Column::Message,

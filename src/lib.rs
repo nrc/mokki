@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::{
+    cmd::args::ParsedArg,
     input::{CommandInput, FileInput, Input, NoInput},
     model::Model,
 };
@@ -39,6 +40,8 @@ pub enum UserError {
     InputError(InputError),
     #[display("{0}")]
     Other(String),
+    #[display("{0}")]
+    UnclosedParen(InputError, ParsedArg),
 }
 
 impl UserError {
@@ -49,7 +52,7 @@ impl UserError {
     /// another error quoting this one -- wants this and not `to_string`.
     fn message(&self) -> &str {
         match self {
-            UserError::InputError(e) => &e.message,
+            UserError::InputError(e) | UserError::UnclosedParen(e, _) => &e.message,
             UserError::Other(message) => message,
         }
     }
@@ -65,6 +68,14 @@ impl UserError {
     fn shift(self, offset: usize) -> UserError {
         match self {
             UserError::InputError(e) => UserError::InputError(e.shift(offset)),
+            // The arguments which did parse are counted from the same place
+            // the span is, so they move with it.
+            UserError::UnclosedParen(e, arg) => UserError::UnclosedParen(
+                e.shift(offset),
+                cmd::args::shift_positions(vec![arg], offset)
+                    .pop()
+                    .expect("one argument in, one argument out"),
+            ),
             // Nothing in the line to point at, so nothing to move.
             e @ UserError::Other(_) => e,
         }
@@ -75,7 +86,10 @@ impl UserError {
     fn suggesting(self, label: &str, suggestions: Vec<String>) -> UserError {
         match self {
             UserError::InputError(e) => UserError::InputError(e.suggesting(label, suggestions)),
-            UserError::Other(message) => unreachable!(),
+            UserError::UnclosedParen(e, arg) => {
+                UserError::UnclosedParen(e.suggesting(label, suggestions), arg)
+            }
+            UserError::Other(_) => unreachable!(),
         }
     }
 }

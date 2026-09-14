@@ -1,7 +1,11 @@
 use crate::{
     UserError,
-    cmd::{Command, args::ParsedArg, predicate::Predicate},
-    session::{State, ViewState},
+    cmd::{
+        Command,
+        args::{ParsedArg, ParsedArgKind},
+        predicate::Predicate,
+    },
+    session::{Completion, State, ViewState},
 };
 
 impl Command {
@@ -13,7 +17,12 @@ impl Command {
         ) -> Result<(State, ViewState), UserError> {
             let clear = match args.as_slice() {
                 [] => true,
-                [ParsedArg::Group(group)] => group.is_empty(),
+                [
+                    ParsedArg {
+                        kind: ParsedArgKind::Group(group),
+                        ..
+                    },
+                ] => group.is_empty(),
                 _ => false,
             };
 
@@ -50,7 +59,17 @@ A quoted string is always a string, not a column or number.
 ",
             signature: "filter [PREDICATE]",
             exec: &filter,
+            complete_arg: &complete_arg,
         }
+    }
+}
+
+// todo completions for predicates
+fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
+    if index > 0 || arg.is_some() {
+        Completion::None
+    } else {
+        Completion::Placeholder("<PREDICATE>".to_owned(), 11)
     }
 }
 

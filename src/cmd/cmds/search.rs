@@ -1,7 +1,10 @@
 use crate::{
     UserError,
-    cmd::{Command, args::ParsedArg},
-    session::{State, ViewState},
+    cmd::{
+        Command,
+        args::{ParsedArg, ParsedArgKind},
+    },
+    session::{Completion, State, ViewState},
 };
 
 impl Command {
@@ -13,7 +16,12 @@ impl Command {
         ) -> Result<(State, ViewState), UserError> {
             state.search = match args.as_slice() {
                 [] => None,
-                [ParsedArg::Atom(term, _, _)] => Some(term.clone()),
+                [
+                    ParsedArg {
+                        kind: ParsedArgKind::Atom(term, _, _),
+                        ..
+                    },
+                ] => Some(term.clone()),
                 [arg] => {
                     return Err(arg.error(format!(
                         "Unexpected argument: `{arg}`, expected a search term"
@@ -42,7 +50,16 @@ With no argument, drops the search term and shows all events.
 ",
             signature: "search [TERM]",
             exec: &search,
+            complete_arg: &complete_arg,
         }
+    }
+}
+
+fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
+    if index > 0 || arg.is_some() {
+        Completion::None
+    } else {
+        Completion::Placeholder("<TERM?>".to_owned(), 7)
     }
 }
 

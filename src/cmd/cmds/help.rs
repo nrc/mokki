@@ -2,8 +2,13 @@ use std::sync::LazyLock;
 
 use crate::{
     UserError,
-    cmd::{Command, args::ParsedArg, cmds::COMMANDS, lookup_cmd},
-    session::{Session, SidebarController, State, View, ViewState},
+    cmd::{
+        Command,
+        args::{ParsedArg, ParsedArgKind},
+        cmds::COMMANDS,
+        lookup_cmd,
+    },
+    session::{Completion, Session, SidebarController, State, View, ViewState},
 };
 
 impl Command {
@@ -16,8 +21,32 @@ impl Command {
 COMMAND: a command to provide detailed help for",
             signature: "help [COMMAND]",
             exec: &show_help,
+            complete_arg: &complete_arg,
         }
     }
+}
+
+fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
+    if index > 0 {
+        return Completion::None;
+    }
+
+    let arg = match arg.map(|a| &a.kind) {
+        Some(ParsedArgKind::Atom(a, false, _)) => &a,
+        None => "",
+        _ => return Completion::None,
+    };
+
+    // A finished name is followed by a space: the word is done, and whatever
+    // the user types next is the next thing rather than more of it.
+    Completion::Suggestions(
+        COMMANDS
+            .iter()
+            .flat_map(|c| [c.name].into_iter().chain(c.aliases.iter().copied()))
+            .filter(|c| c.starts_with(arg))
+            .map(|c| format!("{c} "))
+            .collect(),
+    )
 }
 
 fn show_help(
@@ -26,7 +55,12 @@ fn show_help(
     args: Vec<ParsedArg>,
 ) -> Result<(State, ViewState), UserError> {
     let sidebar = match args.first() {
-        Some(arg @ ParsedArg::Atom(n, _, _)) => {
+        Some(
+            arg @ ParsedArg {
+                kind: ParsedArgKind::Atom(n, _, _),
+                ..
+            },
+        ) => {
             let Ok(cmd) = lookup_cmd(n) else {
                 return Err(arg.error(format!("Unknown command: {n}")));
             };
@@ -133,6 +167,25 @@ mod tests {
         };
         assert_eq!(e.span(), (0, 3));
         assert_eq!(error.message(), "Unknown command: zzz");
+    }
+
+    #[test]
+    fn an_argument_completes_to_an_alias_as_well_as_to_a_name() {
+        // `help` is given either, so both are words the argument could
+        // become, and a word which starts an alias is finished as that alias
+        // rather than as the name it reaches.
+        let args = crate::cmd::args::parse_args("q").unwrap();
+        assert_eq!(complete_arg(0, args.first()).suggestions(), ["quit "]);
+        let args = crate::cmd::args::parse_args("e").unwrap();
+        assert_eq!(complete_arg(0, args.first()).suggestions(), ["exit "]);
+        // Every name and every alias when there is nothing to narrow them
+        // down, which is the list `help ` on its own offers.
+        let all = complete_arg(0, None);
+        assert!(all.suggestions().contains(&"quit ".to_owned()));
+        assert!(all.suggestions().contains(&"columns ".to_owned()));
+        // Only the first argument is completed: `help` takes one command,
+        // and nothing to offer is `None` rather than an empty list.
+        assert_eq!(complete_arg(1, None), Completion::None);
     }
 
     #[test]

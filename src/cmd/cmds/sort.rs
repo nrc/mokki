@@ -1,57 +1,15 @@
 use crate::{
     InputError, UserError,
-    cmd::{Command, args::ParsedArg},
+    cmd::{
+        Command,
+        args::{ParsedArg, ParsedArgKind},
+    },
     model::Column,
-    session::{Order, State, ViewState},
+    session::{Completion, Order, State, ViewState},
 };
 
 impl Command {
     pub const fn sort() -> Self {
-        fn sort(
-            mut state: State,
-            mut view: ViewState,
-            args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), UserError> {
-            match args.first() {
-                None if state.sort.is_empty() => {
-                    view.status.set_message("No sort order.".to_owned());
-                }
-                None => {
-                    view.status
-                        .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
-                }
-                Some(ParsedArg::Atom(arg, _, pos)) => {
-                    state.sort = vec![parse_sort_column(arg, *pos)?]
-                }
-                Some(ParsedArg::Group(args)) => {
-                    // The argument each column was read from is carried along
-                    // with it, so that the second of two can be pointed at
-                    // rather than only named.
-                    let cols = args
-                        .iter()
-                        .map(|a| {
-                            let ParsedArg::Atom(name, _, p) = a else {
-                                return Err(a.error(format!("Unexpected argument: `{a}`")));
-                            };
-                            Ok((parse_sort_column(name, *p)?, a))
-                        })
-                        .collect::<Result<Vec<((Column, Order), &ParsedArg)>, UserError>>()?;
-
-                    for (i, ((col, _), arg)) in cols.iter().enumerate() {
-                        if cols[..i].iter().any(|((c, _), _)| c == col) {
-                            return Err(arg.error(format!("Duplicate sort column: `{col}`")));
-                        }
-                    }
-                    state.sort = cols.into_iter().map(|(col, _)| col).collect();
-                }
-                Some(p @ ParsedArg::Pair(_, _)) => {
-                    return Err(p.error(format!("Unexpected argument: `{p}`")));
-                }
-            }
-
-            Ok((state, view))
-        }
-
         Command {
             name: "sort",
             aliases: &[],
@@ -73,8 +31,111 @@ Available columns:
   ",
             signature: "sort [[+|-]?COL | ([+|-]?COL,*)]",
             exec: &sort,
+            complete_arg: &complete_arg,
         }
     }
+}
+
+fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
+    if index > 0 {
+        return Completion::None;
+    }
+
+    let arg = match arg.map(|a| &a.kind) {
+        Some(ParsedArgKind::Atom(a, false, _)) => &a,
+        // A group reaches here while it is still open, which is what a
+        // half-typed one looks like: `sort (time -me`. Each name in a group
+        // takes a sign of its own, so the word being finished is completed the
+        // way a lone argument is.
+        Some(ParsedArgKind::Group(group)) => {
+            return super::complete_column_group(group, column_candidates);
+        }
+        None => "",
+        _ => return Completion::None,
+    };
+
+    let candidates = if arg.is_empty() {
+        // The forms an argument can take, as well as the names: `(` opens a
+        // set and a sign turns one column around, and neither is reachable
+        // from a bare name.
+        column_candidates("")
+            .into_iter()
+            .chain(["+".to_owned(), "-".to_owned(), "(".to_owned()])
+            .collect()
+    } else {
+        column_candidates(arg)
+    };
+
+    if candidates.is_empty() {
+        Completion::None
+    } else {
+        Completion::Suggestions(candidates)
+    }
+}
+
+/// The column names a word could be finished as, with its sign carried along:
+/// `-me` is finished as `-message`, since the sign is part of what was typed
+/// and a candidate replaces the whole of it.
+///
+/// Each of them ends in a space: the name is finished, so what the user types
+/// next is the next column rather than more of this one. The signs and the `(`
+/// offered alongside them are not, since they are the start of an argument
+/// rather than the whole of one.
+fn column_candidates(typed: &str) -> Vec<String> {
+    let (sign, name) = match typed.starts_with(['+', '-']) {
+        true => typed.split_at(1),
+        false => ("", typed),
+    };
+    Column::ALL
+        .iter()
+        .filter_map(|c| {
+            let s = c.to_string();
+            s.starts_with(name).then(|| format!("{sign}{s} "))
+        })
+        .collect()
+}
+
+fn sort(
+    mut state: State,
+    mut view: ViewState,
+    args: Vec<ParsedArg>,
+) -> Result<(State, ViewState), UserError> {
+    match args.first().map(|a| &a.kind) {
+        None if state.sort.is_empty() => {
+            view.status.set_message("No sort order.".to_owned());
+        }
+        None => {
+            view.status
+                .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
+        }
+        Some(ParsedArgKind::Atom(arg, _, pos)) => state.sort = vec![parse_sort_column(arg, *pos)?],
+        Some(ParsedArgKind::Group(args)) => {
+            // The argument each column was read from is carried along
+            // with it, so that the second of two can be pointed at
+            // rather than only named.
+            let cols = args
+                .iter()
+                .map(|a| {
+                    let ParsedArgKind::Atom(name, _, p) = &a.kind else {
+                        return Err(a.error(format!("Unexpected argument: `{a}`")));
+                    };
+                    Ok((parse_sort_column(name, *p)?, a))
+                })
+                .collect::<Result<Vec<((Column, Order), &ParsedArg)>, UserError>>()?;
+
+            for (i, ((col, _), arg)) in cols.iter().enumerate() {
+                if cols[..i].iter().any(|((c, _), _)| c == col) {
+                    return Err(arg.error(format!("Duplicate sort column: `{col}`")));
+                }
+            }
+            state.sort = cols.into_iter().map(|(col, _)| col).collect();
+        }
+        Some(p @ ParsedArgKind::Pair(_, _)) => {
+            return Err(UserError::Other(format!("Unexpected argument: `{p}`")));
+        }
+    }
+
+    Ok((state, view))
 }
 
 /// One sort column, read from `COL`, `+COL` or `-COL`.
@@ -143,7 +204,7 @@ mod tests {
     fn error_span(args: &str) -> Option<(usize, usize)> {
         match exec_args(&Command::sort(), args) {
             Ok(_) => panic!("`sort {args}` did not fail"),
-            Err(UserError::InputError(e)) => Some(e.span()),
+            Err(UserError::InputError(e) | UserError::UnclosedParen(e, _)) => Some(e.span()),
             Err(UserError::Other(_)) => None,
         }
     }

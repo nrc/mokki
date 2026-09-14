@@ -12,6 +12,7 @@ impl Command {
             help: "Exit Sawmill (ctrl + c).",
             signature: "exit",
             exec: &exit,
+            complete_arg: &super::no_args_complete,
         }
     }
 }

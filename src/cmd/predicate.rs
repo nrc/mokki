@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
     UserError,
-    cmd::args::{ParsedArg, Symbol, is_symbol},
+    cmd::args::{ParsedArg, ParsedArgKind, Symbol, is_symbol},
     model::Column,
 };
 
@@ -206,9 +206,13 @@ impl Predicate {
     /// parentheses of `!(a == b)`.
     fn unary(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
         match args {
-            [ParsedArg::Atom(op, false, _), rest @ ..]
-                if op.parse::<Symbol>() == Ok(Symbol::Not) =>
-            {
+            [
+                ParsedArg {
+                    kind: ParsedArgKind::Atom(op, false, _),
+                    ..
+                },
+                rest @ ..,
+            ] if op.parse::<Symbol>() == Ok(Symbol::Not) => {
                 let (predicate, rest) = Predicate::unary(rest)?;
                 Ok((Predicate::Not(Box::new(predicate)), rest))
             }
@@ -222,8 +226,8 @@ impl Predicate {
     /// A column, or a parenthesised predicate -- which is where precedence
     /// starts again from the loosest binding.
     fn operand(arg: &ParsedArg) -> Result<Predicate, UserError> {
-        match arg {
-            ParsedArg::Atom(name, quoted, _) => {
+        match &arg.kind {
+            ParsedArgKind::Atom(name, quoted, _) => {
                 // An operator lands here when it is used where a predicate
                 // was expected, and `no column named `>=`` would say the
                 // wrong thing about it. Quoted, the same characters are a
@@ -233,8 +237,8 @@ impl Predicate {
                 }
                 Ok(Predicate::Atom(Atom::parse(name, *quoted)))
             }
-            ParsedArg::Group(args) => Predicate::parse(args),
-            ParsedArg::Pair(..) => Err(arg.error(format!("expected a predicate, found {arg}"))),
+            ParsedArgKind::Group(args) => Predicate::parse(args),
+            ParsedArgKind::Pair(..) => Err(arg.error(format!("expected a predicate, found {arg}"))),
         }
     }
 
@@ -272,7 +276,7 @@ impl Predicate {
 fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
     // A quoted atom is a string, so `'&'` joins nothing -- it is a value to
     // compare against, in an operator's place.
-    let ParsedArg::Atom(op, false, _) = arg else {
+    let ParsedArgKind::Atom(op, false, _) = &arg.kind else {
         return Err(arg.error(format!("expected an operator, found {arg}")));
     };
     let Ok(symbol) = op.parse::<Symbol>();
@@ -359,7 +363,7 @@ mod tests {
     fn error_span(input: &str) -> Option<(usize, usize)> {
         match Predicate::parse(&args(input)) {
             Ok(p) => panic!("`{input}` reads as a predicate: {p:?}"),
-            Err(UserError::InputError(e)) => Some(e.span()),
+            Err(UserError::InputError(e) | UserError::UnclosedParen(e, _)) => Some(e.span()),
             Err(UserError::Other(_)) => None,
         }
     }

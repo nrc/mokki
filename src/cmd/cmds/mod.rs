@@ -1,4 +1,10 @@
-use crate::cmd::Command;
+use crate::{
+    cmd::{
+        Command,
+        args::{ParsedArg, ParsedArgKind},
+    },
+    session::Completion,
+};
 
 mod columns;
 mod exit;
@@ -17,3 +23,69 @@ pub const COMMANDS: [Command; 6] = [
 ];
 
 pub const CMD_HELP_BREAKS: [bool; 6] = [false, true, false, false, true, false];
+
+fn no_args_complete(_index: usize, _arg: Option<&ParsedArg>) -> Completion {
+    Completion::None
+}
+
+/// Candidates for a group of column names which is still being typed, as both
+/// `columns` and `sort` take one.
+///
+/// A group only reaches here while its `(` is still open, since that is what a
+/// half-typed group looks like. The whole group is what gets replaced -- the
+/// `(` was typed as part of the argument -- so the names already in it are
+/// written back in front of each candidate, with the last of them taken as the
+/// word being finished.
+///
+/// `candidates` is what that word could be finished as, which is where the two
+/// commands differ: `sort` reads a `+` or `-` in front of a name and `columns`
+/// does not.
+///
+/// Anything but a plain word in the group is nothing this can complete: a
+/// quoted string or a pair names no column, and guessing at one would replace
+/// what the user typed with something else.
+fn complete_column_group(
+    group: &[ParsedArg],
+    candidates: impl Fn(&str) -> Vec<String>,
+) -> Completion {
+    // The last name in the group is the one being finished, unless it is
+    // finished already -- `(time ` is a group waiting for a second name, not
+    // one with `time` still being typed -- in which case a new name is being
+    // started and every name in the group is kept in front of it. `(` with
+    // nothing after it at all is the same case with nothing to keep.
+    let (typed, done) = match group.split_last() {
+        Some((last, rest)) if !last.closed => match &last.kind {
+            ParsedArgKind::Atom(a, false, _) => (a.as_str(), rest),
+            _ => return Completion::None,
+        },
+        Some(_) => ("", group),
+        None => ("", &[][..]),
+    };
+
+    let mut prefix = "(".to_owned();
+    for arg in done {
+        let ParsedArgKind::Atom(name, false, _) = &arg.kind else {
+            return Completion::None;
+        };
+        prefix.push_str(name);
+        prefix.push(' ');
+    }
+
+    let mut suggestions: Vec<String> = candidates(typed)
+        .into_iter()
+        .map(|c| format!("{prefix}{c}"))
+        .collect();
+    // With nothing half-typed inside it, the group is one which could be
+    // finished here rather than carried on, so closing it is as much a way of
+    // going on as another name is. It is not offered after a name which is
+    // still being typed, since that name would be thrown away.
+    if typed.is_empty() {
+        suggestions.push(format!("{prefix})"));
+    }
+
+    if suggestions.is_empty() {
+        Completion::None
+    } else {
+        Completion::Suggestions(suggestions)
+    }
+}
