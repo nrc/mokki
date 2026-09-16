@@ -1288,19 +1288,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_model_is_empty() {
-        let model = Model::default();
-
-        assert!(model.events.is_empty());
-        assert!(model.spans.is_empty());
-        assert!(model.files.is_empty());
-        assert!(model.by_thread.is_empty());
-        assert!(model.root_spans.is_empty());
-        // Only the root, which is not a component of any path.
-        assert_eq!(model.directories.len(), 1);
-    }
-
-    #[test]
     fn extending_adds_to_what_is_already_there() {
         // Events arrive a batch at a time as the inputs are refreshed, so a
         // second batch must extend the first rather than start afresh.

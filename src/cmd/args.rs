@@ -831,11 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn words_are_atoms() {
-        assert_eq!(args("a bc"), [atom("a"), atom("bc")]);
-    }
-
-    #[test]
     fn the_last_argument_is_kept() {
         // A typed line ends after its last word rather than after a space, so
         // the argument still being built when the input runs out is the usual

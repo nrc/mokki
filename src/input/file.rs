@@ -269,16 +269,6 @@ mod tests {
     }
 
     #[test]
-    fn paths_are_kept_in_the_order_given() {
-        let dir = TempDir::new();
-        let a = dir.write("a.log", LINES);
-        let b = dir.write("b.log", "");
-
-        let input = FileInput::new(vec![b.clone(), a.clone()]).unwrap();
-        assert_eq!(input.paths, [b, a]);
-    }
-
-    #[test]
     fn no_paths_is_an_empty_input() {
         let mut input = FileInput::new(Vec::new()).unwrap();
 

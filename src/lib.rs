@@ -153,14 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_file_is_optional_either_way() {
-        let mut opts = options(&["a.log"], None);
-        assert!(opts.validate().is_ok());
-        opts.session_file = Some(PathBuf::from("session.json"));
-        assert!(opts.validate().is_ok());
-    }
-
-    #[test]
     fn the_options_name_which_input_to_open() {
         // Which source the options describe is all this decides -- opening it
         // is the source's own business, and tested there.

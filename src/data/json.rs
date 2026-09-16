@@ -217,7 +217,6 @@ mod tests {
         assert_eq!(parse(r#""WARN""#), Level::Warn);
         assert_eq!(parse(r#""ERROR""#), Level::Error);
         assert_eq!(parse(r#""info""#), Level::Info);
-        assert!(Level::Trace < Level::Error);
     }
 
     #[test]

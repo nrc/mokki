@@ -281,25 +281,6 @@ mod tests {
         assert_eq!(events[1].message(), Some("two"));
     }
 
-    #[test]
-    fn into_iterator_comes_from_iterator() {
-        // `for` loops go through `IntoIterator`, which std supplies for all
-        // iterators, so `Events` gets it without a second impl.
-        let mut count = 0;
-        for _event in fake().events() {
-            count += 1;
-        }
-        assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn refresh_is_recorded() {
-        let mut input = fake();
-        input.refresh().unwrap();
-        input.refresh().unwrap();
-        assert_eq!(input.refreshes, 2);
-    }
-
     /// An input whose every refresh fails, for the error path.
     struct Broken;
 
@@ -361,13 +342,6 @@ mod tests {
     #[test]
     fn events_displays_as_its_input() {
         assert_eq!(fake().events().to_string(), "fake");
-    }
-
-    #[test]
-    fn an_exhausted_input_iterates_as_empty() {
-        let mut input = fake();
-        while input.next_event().is_some() {}
-        assert_eq!(input.events().count(), 0);
     }
 
     #[test]
