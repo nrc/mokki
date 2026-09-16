@@ -1,4 +1,3 @@
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -42,10 +41,6 @@ impl FileInput {
         };
         let errors = input.reread();
         (input, errors)
-    }
-
-    pub fn paths(&self) -> &[PathBuf] {
-        &self.paths
     }
 
     /// Every event read so far, including those already handed out.
@@ -109,18 +104,6 @@ impl Input for FileInput {
         let event = self.events.get(self.next)?.clone();
         self.next += 1;
         Some(event)
-    }
-}
-
-impl fmt::Display for FileInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, path) in self.paths.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "{}", path.display())?;
-        }
-        Ok(())
     }
 }
 
@@ -190,19 +173,6 @@ mod tests {
             .collect();
         assert_eq!(messages, ["one", "two", "three"]);
         assert!(input.next_event().is_none());
-    }
-
-    #[test]
-    fn display_lists_filenames() {
-        let dir = TempDir::new();
-        let a = dir.write("a.log", LINES);
-        let b = dir.write("b.log", "");
-
-        let input = FileInput::new(vec![a.clone(), b.clone()]).unwrap();
-        assert_eq!(
-            input.to_string(),
-            format!("{}, {}", a.display(), b.display())
-        );
     }
 
     #[test]
@@ -305,17 +275,16 @@ mod tests {
         let b = dir.write("b.log", "");
 
         let input = FileInput::new(vec![b.clone(), a.clone()]).unwrap();
-        assert_eq!(input.paths(), [b, a]);
+        assert_eq!(input.paths, [b, a]);
     }
 
     #[test]
     fn no_paths_is_an_empty_input() {
         let mut input = FileInput::new(Vec::new()).unwrap();
 
-        assert!(input.paths().is_empty());
+        assert!(input.paths.is_empty());
         assert!(input.all_events().is_empty());
         assert!(input.next_event().is_none());
-        assert_eq!(input.to_string(), "");
         input.refresh().unwrap();
     }
 

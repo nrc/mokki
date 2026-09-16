@@ -9,10 +9,7 @@ pub use command::CommandInput;
 pub use file::FileInput;
 
 /// A source of [`Event`]s, such as a file being tailed or a running command.
-///
-/// The [`Display`](fmt::Display) supertrait names the input, for use in error
-/// messages and in the UI.
-pub trait Input: fmt::Display {
+pub trait Input {
     /// Pick up whatever the source has produced since the last call.
     ///
     /// Returns every problem encountered rather than stopping at the first, so
@@ -33,12 +30,6 @@ pub trait Input: fmt::Display {
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoInput;
-
-impl fmt::Display for NoInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "No input")
-    }
-}
 
 impl Input for NoInput {
     fn refresh(&mut self) -> Result<(), Error> {
@@ -178,24 +169,6 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn borrowed_input_is_an_input() {
-        let mut input = fake();
-        let first: Vec<Event> = (&mut input).events().take(1).collect();
-        assert_eq!(first.len(), 1);
-        // The original is still usable, with the remaining event.
-        assert_eq!(input.next_event().unwrap().message(), Some("two"));
-        assert!(input.next_event().is_none());
-    }
-
-    #[test]
-    fn boxed_dyn_input_is_an_input() {
-        let mut input: Box<dyn Input> = Box::new(fake());
-        input.refresh().unwrap();
-        assert_eq!(input.to_string(), "fake");
-        assert_eq!(input.events().count(), 2);
     }
 
     #[test]

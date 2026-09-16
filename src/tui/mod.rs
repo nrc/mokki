@@ -1097,7 +1097,6 @@ mod tests {
     use ratatui::style::Modifier;
 
     use super::*;
-    use crate::input::NoInput;
     use crate::model::Model;
     use crate::session::SidebarController;
 
@@ -1128,7 +1127,10 @@ mod tests {
     /// A session which has read nothing, as one started with no input files
     /// and no command line.
     fn session() -> Arc<Mutex<Session>> {
-        Arc::new(Mutex::new(Session::new(&NoInput, Model::new())))
+        Arc::new(Mutex::new(Session::new(
+            crate::InputSource::None,
+            Model::new(),
+        )))
     }
 
     /// A [`Tui`] over an empty session, and that session, so a test can look at

@@ -30,12 +30,11 @@ fn exit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::NoInput;
 
     /// Run a command against the state of a session which has read nothing, as
     /// the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
-        let view_state = ViewState::new(&NoInput, crate::display::Data::None);
+        let view_state = ViewState::new(&crate::InputSource::None, crate::display::Data::None);
         (command.exec)(State::default(), view_state, Vec::new()).unwrap()
     }
 

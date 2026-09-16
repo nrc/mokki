@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    Error, Options, UserError,
+    Error, InputSource, Options, UserError,
     cmd::{Dispatcher, predicate::Predicate},
     display,
     input::Input,
@@ -25,9 +25,10 @@ impl Runtime {
     // todo reload from session file
 
     pub fn init(opts: Options) -> Result<Runtime, Error> {
-        let mut input = opts.input()?;
+        let source = opts.input();
+        let mut input = source.clone().open()?;
         let model = crate::parse_input(&mut input);
-        let session = Arc::new(Mutex::new(Session::new(&input, model)));
+        let session = Arc::new(Mutex::new(Session::new(source, model)));
 
         Ok(Runtime {
             view: Box::new(Tui::new(Arc::clone(&session))),
@@ -51,19 +52,18 @@ pub struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(input: &dyn Input, model: Model) -> Self {
+    pub(crate) fn new(input: InputSource, model: Model) -> Self {
         let state = State::default();
         Session {
-            view_state: ViewState::new(input, model.render(&state)),
+            view_state: ViewState::new(&input, model.render(&state)),
             state,
-            history: History::default(),
+            history: History::new(input),
             model,
             commands: Dispatcher {},
         }
     }
 
     pub fn exit(&mut self) {
-        // todo remove the exit flag from tui
         self.view_state.terminate = true;
     }
 
@@ -127,8 +127,14 @@ impl Session {
 
     pub fn handle_input(&mut self, input: &str, view: &dyn View) {
         let command = match crate::cmd::parse(input) {
-            // A blank line: nothing to run, and nothing to say about it.
-            Ok(None) => return,
+            // A blank line runs nothing, but pressing enter at an empty
+            // prompt is how the user says they have read what the status bar
+            // is telling them: it is what takes the message away.
+            Ok(None) => {
+                self.view_state.status.message = StatusMessage::None;
+                view.invalidate(&self.view_state);
+                return;
+            }
             Ok(Some(command)) => command,
             Err(e) => return self.fail(e, view),
         };
@@ -144,7 +150,11 @@ impl Session {
             Err(e) => return self.fail(e, view),
         };
 
-        self.history.states.push(self.state.clone());
+        self.history.states.push(HistoryFrame::new(
+            self.state.clone(),
+            self.view_state.persisted(),
+            input.to_owned(),
+        ));
         self.view_state.status.message = StatusMessage::None;
 
         match f(
@@ -160,8 +170,22 @@ impl Session {
                 view.invalidate(&self.view_state);
             }
             Err(e) => {
-                // todo restore view_state
-                self.state = self.history.states.pop().unwrap_or_default();
+                match self.history.states.pop() {
+                    Some(history) => {
+                        self.state = history.state;
+                        self.view_state = ViewState::from_persisted(
+                            &self.history.input,
+                            &self.model,
+                            &self.state,
+                            history.view_state,
+                        );
+                    }
+                    None => {
+                        self.state = State::default();
+                        self.view_state =
+                            ViewState::new(&self.history.input, self.model.render(&self.state));
+                    }
+                }
                 self.fail(e, view);
             }
         }
@@ -273,14 +297,40 @@ impl Completion {
         }
     }
 }
-#[derive(Default)]
+
+#[derive(Debug, Clone)]
 pub struct History {
-    // todo command inputs
-    states: Vec<State>,
+    input: InputSource,
+    states: Vec<HistoryFrame>,
     // todo abandoned forks
 }
 
-#[derive(Clone)]
+impl History {
+    fn new(input: InputSource) -> Self {
+        History {
+            input,
+            states: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HistoryFrame {
+    state: State,
+    view_state: PersistedViewState,
+    user_input: String,
+}
+
+impl HistoryFrame {
+    fn new(state: State, view_state: PersistedViewState, user_input: String) -> Self {
+        HistoryFrame {
+            state,
+            view_state,
+            user_input,
+        }
+    }
+}
+#[derive(Debug, Clone)]
 pub struct State {
     pub columns: Vec<Column>,
     pub sort: Vec<(Column, Order)>,
@@ -352,8 +402,14 @@ pub struct ViewState {
     pub terminate: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PersistedViewState {
+    shown_init_sidebar_msg: bool,
+    message: StatusMessage,
+}
+
 impl ViewState {
-    pub(crate) fn new(input: &dyn Input, content: display::Data) -> Self {
+    pub(crate) fn new(input: &InputSource, content: display::Data) -> Self {
         ViewState {
             content,
             status: Status {
@@ -366,6 +422,36 @@ impl ViewState {
 
             shown_init_sidebar_msg: false,
             terminate: false,
+        }
+    }
+
+    fn from_persisted(
+        input: &InputSource,
+        model: &Model,
+        state: &State,
+        view_state: PersistedViewState,
+    ) -> Self {
+        let mut status = Status {
+            input: input.to_string(),
+            summary: String::new(),
+            message: view_state.message,
+        };
+        status.update_from_state(state);
+        ViewState {
+            content: model.render(state),
+            status,
+            input_message: String::new(),
+            side_bar: None,
+
+            shown_init_sidebar_msg: view_state.shown_init_sidebar_msg,
+            terminate: false,
+        }
+    }
+
+    fn persisted(&self) -> PersistedViewState {
+        PersistedViewState {
+            shown_init_sidebar_msg: self.shown_init_sidebar_msg,
+            message: self.status.message.clone(),
         }
     }
 
@@ -472,7 +558,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::{input::NoInput, model::Model};
+    use crate::model::Model;
 
     /// A view which records what it is shown, so a session can be driven
     /// without a terminal.
@@ -494,7 +580,7 @@ mod tests {
     }
 
     fn session() -> Session {
-        Session::new(&NoInput, Model::new())
+        Session::new(InputSource::None, Model::new())
     }
 
     /// Run a line against a fresh session, and give back both sides.
@@ -507,16 +593,35 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_line_runs_nothing_and_says_nothing() {
+    fn a_blank_line_runs_nothing_and_clears_the_status_message() {
         // Enter at an empty prompt is how a user looks at the screen without
-        // asking for anything, so it must not reach a command, report a
-        // problem, or wipe the message already there.
+        // asking for anything, so it must not reach a command or report a
+        // problem -- and it is how they say they have read the message which
+        // is there, whether that is the opening one or a command's answer.
         for input in ["", "  ", "\t"] {
             let (session, view) = handle(input);
-            assert_eq!(session.view_state.status.message, StatusMessage::Init);
+            assert_eq!(
+                session.view_state.status.message,
+                StatusMessage::None,
+                "{input:?}"
+            );
             assert!(session.history.states.is_empty(), "{input:?}");
-            assert!(view.0.borrow().is_empty(), "{input:?}");
+            // The view is told, since nothing else will tell it what changed.
+            assert_eq!(*view.0.borrow(), [StatusMessage::None], "{input:?}");
         }
+    }
+
+    #[test]
+    fn a_blank_line_leaves_the_message_cleared() {
+        // A second one has nothing left to take away, and must not put
+        // anything back in its place.
+        let mut session = session();
+        let view = Recorder::default();
+        session.handle_input("zzz", &view);
+        session.handle_input("", &view);
+        session.handle_input("", &view);
+
+        assert_eq!(session.view_state.status.message, StatusMessage::None);
     }
 
     #[test]

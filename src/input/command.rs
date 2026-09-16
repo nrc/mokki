@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::fmt;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -126,12 +125,6 @@ impl Input for CommandInput {
     }
 }
 
-impl fmt::Display for CommandInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.cmd_line)
-    }
-}
-
 impl Drop for CommandInput {
     fn drop(&mut self) {
         // Nothing will read the command's output once this is gone, so stop it
@@ -220,13 +213,6 @@ mod tests {
         let mut input = CommandInput::new(format!("sleep 0.3; printf '%s\\n' '{ONE}'")).unwrap();
         assert!(input.next_event().is_none());
         assert_eq!(wait_for_event(&mut input).message(), Some("one"));
-    }
-
-    #[test]
-    fn display_is_the_command_line() {
-        let cmd = format!("printf '%s\\n' '{ONE}'");
-        let input = CommandInput::new(cmd.clone()).unwrap();
-        assert_eq!(input.to_string(), cmd);
     }
 
     #[test]

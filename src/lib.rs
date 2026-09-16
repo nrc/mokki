@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 
 use crate::{
     cmd::args::ParsedArg,
@@ -223,27 +223,58 @@ impl Options {
         Ok(())
     }
 
-    /// Open whichever input the options describe: the listed files, the
+    /// Extract whichever input the options describe: the listed files, the
     /// command line, or nothing at all.
     ///
+    /// precondition: `self.validate().is_ok()`
+    fn input(&self) -> InputSource {
+        if let Some(cmd_line) = &self.cmd_line {
+            InputSource::CommandLine(cmd_line.clone())
+        } else if self.input_files.is_empty() {
+            InputSource::None
+        } else {
+            InputSource::Files(self.input_files.clone())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum InputSource {
+    None,
+    Files(Vec<PathBuf>),
+    CommandLine(String),
+}
+
+impl InputSource {
     /// Opening happens here, before the TUI starts, because this is the last
     /// point at which a failure can be printed: an error reported once the TUI
     /// holds the terminal would be wiped by the alternate screen.
     ///
-    /// precondition: `self.validate().is_ok()`
-    fn input(&self) -> Result<Box<dyn Input>, Error> {
-        if let Some(cmd_line) = &self.cmd_line {
-            Ok(Box::new(CommandInput::new(cmd_line)?))
-        } else if self.input_files.is_empty() {
-            // Nothing named, so nothing to read or to fail on -- an empty
-            // session, which a command typed at the prompt can still fill.
-            Ok(Box::new(NoInput))
-        } else {
-            // Strict: a file which cannot be read, or a line which is not a
-            // tracing event, stops us here.
+    fn open(self) -> Result<Box<dyn Input>, Error> {
+        match self {
+            InputSource::None => Ok(Box::new(NoInput)),
             // todo carry on with `FileInput::new_lossy` and show the problems
             // in the status bar, once the status bar shows anything
-            Ok(Box::new(FileInput::new(self.input_files.clone())?))
+            InputSource::Files(paths) => Ok(Box::new(FileInput::new(paths)?)),
+            InputSource::CommandLine(l) => Ok(Box::new(CommandInput::new(l)?)),
+        }
+    }
+}
+
+impl fmt::Display for InputSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InputSource::None => write!(f, "No input"),
+            InputSource::Files(paths) => {
+                for (i, path) in paths.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", path.display())?;
+                }
+                Ok(())
+            }
+            InputSource::CommandLine(cmd_line) => f.write_str(cmd_line),
         }
     }
 }
@@ -416,13 +447,27 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sawmill-options-{}.log", std::process::id()));
         fs::write(&path, LINE).unwrap();
 
-        let input = options(&[path.to_str().unwrap()], None).input();
+        let source = options(&[path.to_str().unwrap()], None).input();
+        // Naming the input is the source's job rather than the opened input's:
+        // the session keeps the source, so that what it was started on can be
+        // named again -- and opened again -- after the state is restored.
+        assert_eq!(source.to_string(), path.display().to_string());
+
+        let input = source.open();
         // `FileInput` reads everything up front, so the file has done its job
         // by now; removing it before asserting keeps a failure from leaving it
         // behind.
         fs::remove_file(&path).unwrap();
 
-        assert_eq!(input.unwrap().to_string(), path.display().to_string());
+        assert!(input.is_ok(), "a file which is there should open");
+    }
+
+    #[test]
+    fn several_input_files_are_named_as_one_input() {
+        // The name is what the status bar says the session was started on, so
+        // it has to hold every file rather than just the first of them.
+        let source = options(&["a.log", "b.log"], None).input();
+        assert_eq!(source.to_string(), "a.log, b.log");
     }
 
     #[test]
@@ -430,7 +475,7 @@ mod tests {
         let missing = std::env::temp_dir().join("sawmill-no-such-file.log");
         // `Box<dyn Input>` is not `Debug`, so the error comes out by pattern
         // rather than through `unwrap_err`.
-        let Err(error) = options(&[missing.to_str().unwrap()], None).input() else {
+        let Err(error) = options(&[missing.to_str().unwrap()], None).input().open() else {
             panic!("a file which is not there should not open");
         };
 
@@ -449,8 +494,10 @@ mod tests {
 
     #[test]
     fn no_input_opens_on_nothing() {
-        let input = options(&[], None).input().unwrap();
-        assert_eq!(input.to_string(), "No input");
+        // Nothing named still has a name, since the status bar shows it.
+        let source = options(&[], None).input();
+        assert_eq!(source.to_string(), "No input");
+        assert!(source.open().is_ok(), "nothing to read is not a failure");
     }
 
     #[test]
@@ -464,10 +511,11 @@ mod tests {
 
     #[test]
     fn a_command_line_is_run() {
-        // `true` produces no events, which is enough: the input names the
-        // command line it was given.
-        let input = options(&[], Some("true")).input().unwrap();
-        assert_eq!(input.to_string(), "true");
+        // `true` produces no events, which is enough: the source names the
+        // command line it was given, and opening it runs that line.
+        let source = options(&[], Some("true")).input();
+        assert_eq!(source.to_string(), "true");
+        assert!(source.open().is_ok(), "`true` should run");
     }
 
     #[test]

@@ -76,11 +76,11 @@ fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cmd::args::parse_args, input::NoInput};
+    use crate::cmd::args::parse_args;
 
     /// Run a command with the arguments a typed line would have carried it.
     fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
-        let view_state = ViewState::new(&NoInput, crate::display::Data::None);
+        let view_state = ViewState::new(&crate::InputSource::None, crate::display::Data::None);
         (command.exec)(
             State::default(),
             view_state,

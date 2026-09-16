@@ -257,7 +257,6 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::NoInput;
 
     #[test]
     fn every_command_has_a_distinct_name() {
@@ -294,7 +293,7 @@ mod tests {
         // through the alias.
         for typed in ["exit", "e", "quit", "q"] {
             let exec = Dispatcher {}.lookup(typed).unwrap();
-            let view_state = ViewState::new(&NoInput, crate::display::Data::None);
+            let view_state = ViewState::new(&crate::InputSource::None, crate::display::Data::None);
             let (_, view) = exec(State::default(), view_state, Vec::new()).unwrap();
             assert!(view.terminate, "`{typed}` did not reach exit");
         }
