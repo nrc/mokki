@@ -115,6 +115,10 @@ pub struct Command {
     name: &'static str,
     /// Other names the command answers to. Matched exactly like `name` is, so a
     /// prefix of an alias finds the command too -- `q` reaches `exit` via `quit`.
+    ///
+    /// An alias may share a prefix with the name it stands for -- `cols` with
+    /// `columns` -- since both spellings reach the same command; what a word
+    /// must not do is reach two commands.
     aliases: &'static [&'static str],
     help: &'static str,
     signature: &'static str,
@@ -129,6 +133,28 @@ impl Command {
         self.name.starts_with(typed) || self.aliases.iter().any(|a| a.starts_with(typed))
     }
 
+    /// The words a typed one could be finished as to name this command.
+    ///
+    /// A word which starts the name is finished as the name, and the aliases
+    /// it also starts are left out: `col` starts both `columns` and `cols`,
+    /// and the two spell one command, so offering both would be a choice
+    /// between nothing. The name is the spelling the command is written under,
+    /// so it is the one kept.
+    ///
+    /// Only when the name is out of reach do the aliases stand on their own --
+    /// `q` is no part of `exit`, and finishing it as `exit` would replace what
+    /// the user typed rather than carry it on.
+    fn completion_names(&self, typed: &str) -> Vec<&'static str> {
+        if self.name.starts_with(typed) {
+            return vec![self.name];
+        }
+        self.aliases
+            .iter()
+            .copied()
+            .filter(|a| a.starts_with(typed))
+            .collect()
+    }
+
     /// What the typed line could become, whole lines for the prompt to be
     /// replaced with.
     ///
@@ -141,12 +167,10 @@ impl Command {
         if parsed.args.is_empty() {
             // The command word, while the line still ends in it: what comes
             // next is the rest of the word rather than an argument. An alias
-            // is finished as readily as the name -- `q` is the start of
-            // `quit`, and finishing it as `exit` would replace what the user
-            // typed rather than carry it on -- and a word which starts both is
-            // offered as both.
+            // is finished as readily as the name, and a word which starts both
+            // is finished as the name alone; see [`completion_names`].
             if input.ends_with(parsed.name.as_str()) {
-                let words = [self.name].into_iter().chain(self.aliases.iter().copied());
+                let words = self.completion_names(parsed.name.as_str()).into_iter();
                 // With the space which follows a finished word: the command
                 // is named, and what comes next is its arguments.
                 let finished: Vec<String> = words
@@ -444,6 +468,31 @@ mod tests {
         // an alias as much as for the ones which do not.
         assert_eq!(completions("ex"), ["ex", "exit "]);
         assert_eq!(completions("so"), ["so", "sort "]);
+    }
+
+    #[test]
+    fn a_word_which_starts_both_a_name_and_its_alias_names_the_one_command() {
+        // `col` is the start of `columns` and of `cols`, which are two
+        // spellings of one command rather than two commands: the word is not
+        // ambiguous, and the lookup has to find the command rather than ask
+        // which of the two the user meant.
+        for typed in ["c", "co", "col", "cols", "columns"] {
+            let command = lookup_cmd(typed).unwrap_or_else(|e| panic!("`{typed}`: {e}"));
+            assert_eq!(command.name, "columns", "`{typed}`");
+        }
+    }
+
+    #[test]
+    fn a_word_which_starts_both_a_name_and_its_alias_completes_to_the_name() {
+        // Completing it to both would be a choice between nothing, since
+        // either one names the same command; the name is what it is written
+        // under, so that is the one offered.
+        assert_eq!(completions("col"), ["col", "columns "]);
+        assert_eq!(completions("c"), ["c", "columns "]);
+        // The alias once it is no longer a prefix of the name is finished as
+        // itself, as `quit` is, and the finished alias moves on to arguments
+        // rather than being spelled out as the name.
+        assert_eq!(completions("cols"), ["cols", "cols +", "cols -", "cols ("]);
     }
 
     #[test]

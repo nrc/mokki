@@ -11,7 +11,7 @@ impl Command {
     pub const fn columns() -> Self {
         Command {
             name: "columns",
-            aliases: &[],
+            aliases: &["cols"],
             help: "Manage the columns displayed in tables of events.
 
 COL: the name of a column.

@@ -39,11 +39,14 @@ fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
 
     // A finished name is followed by a space: the word is done, and whatever
     // the user types next is the next thing rather than more of it.
+    //
+    // The words come from the commands themselves, so a word which starts both
+    // a name and one of that command's aliases is offered once, as the name --
+    // the argument names a command, and both spellings reach the same one.
     Completion::Suggestions(
         COMMANDS
             .iter()
-            .flat_map(|c| [c.name].into_iter().chain(c.aliases.iter().copied()))
-            .filter(|c| c.starts_with(arg))
+            .flat_map(|c| c.completion_names(arg))
             .map(|c| format!("{c} "))
             .collect(),
     )
@@ -178,11 +181,20 @@ mod tests {
         assert_eq!(complete_arg(0, args.first()).suggestions(), ["quit "]);
         let args = crate::cmd::args::parse_args("e").unwrap();
         assert_eq!(complete_arg(0, args.first()).suggestions(), ["exit "]);
-        // Every name and every alias when there is nothing to narrow them
-        // down, which is the list `help ` on its own offers.
+        // A word which starts both a name and that command's own alias is
+        // offered once, as the name: `col` reaches `columns` whichever
+        // spelling it is finished as, so two candidates would be a choice
+        // between nothing.
+        let args = crate::cmd::args::parse_args("col").unwrap();
+        assert_eq!(complete_arg(0, args.first()).suggestions(), ["columns "]);
+        // Every command when there is nothing to narrow them down, which is
+        // the list `help ` on its own offers -- each under its name, by the
+        // same rule: the empty word starts every alias as well.
         let all = complete_arg(0, None);
-        assert!(all.suggestions().contains(&"quit ".to_owned()));
-        assert!(all.suggestions().contains(&"columns ".to_owned()));
+        let all = all.suggestions();
+        assert_eq!(all.len(), COMMANDS.len(), "{all:?}");
+        assert!(all.contains(&"exit ".to_owned()), "{all:?}");
+        assert!(all.contains(&"columns ".to_owned()), "{all:?}");
         // Only the first argument is completed: `help` takes one command,
         // and nothing to offer is `None` rather than an empty list.
         assert_eq!(complete_arg(1, None), Completion::None);
