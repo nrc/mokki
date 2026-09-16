@@ -18,8 +18,9 @@
 //! The line counts are of the text inside each panel; the border drawn around
 //! it takes two more rows on the screen.
 //!
-//! The command input is the only area which takes keyboard input; everything
-//! else is driven from there.
+//! Exactly one of the main panel, the side panel and the command input has the
+//! focus, and the keys go to that one; see [`Focus`]. The command input starts
+//! with it, since typing a command is what the other panels are driven from.
 
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -27,14 +28,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Margin, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
+    Block, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
 };
 use ratatui::{DefaultTerminal, Frame};
 
@@ -44,7 +47,7 @@ use crate::session::{Completion, Session, View, ViewState};
 mod screen;
 mod wrap;
 
-use screen::{Screen, panel_block};
+use screen::{Screen, panel_block, panel_title};
 use wrap::wrap;
 
 /// The prompt drawn at the start of the command input.
@@ -154,6 +157,8 @@ pub struct Tui {
     /// keystroke only, which is how long it takes for the line to be the
     /// user's again.
     completed_space: bool,
+    /// Which panel the keys go to; see [`Focus`].
+    focus: Focus,
     /// The first row of the main panel's table which is drawn: what the up and
     /// down keys move.
     scroll: usize,
@@ -165,6 +170,16 @@ pub struct Tui {
     /// the panel is, and a frame is drawn before every key is read, so what it
     /// leaves here is what the next key press works from.
     body_height: Cell<u16>,
+    /// The first line of the side panel's text which is drawn: what the up and
+    /// down keys move while that panel has the focus.
+    scroll_side: usize,
+    /// How many lines the side panel's text came to once wrapped, and how many
+    /// rows the last frame had room for.
+    ///
+    /// Kept for the same reason as [`Tui::body_height`], and in a pair because
+    /// the wrapping is the drawing's too: how many lines there are to scroll
+    /// through depends on how wide the panel was when they were wrapped.
+    side_extent: Cell<(usize, u16)>,
     /// What the session last said to draw; see [`Shown`].
     shown: RefCell<Shown>,
 }
@@ -227,6 +242,38 @@ fn byte_at(text: &str, n: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
+/// Which panel the user's keys go to.
+///
+/// The variants are in the order the panels are drawn around the screen -- the
+/// main panel on the left, the side panel on the right of it, the command
+/// input along the bottom -- so stepping forwards through them is stepping
+/// clockwise.
+///
+/// The status bar is not here: it shows what the session has to say and takes
+/// nothing back, so a focus which stopped there would be a step which did
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Focus {
+    Main,
+    Side,
+    Input,
+}
+
+impl Focus {
+    /// The panels which can hold the focus, clockwise, given whether the side
+    /// panel is on the screen.
+    ///
+    /// A panel which is not drawn is not in the ring: the focus would be on
+    /// something the user cannot see.
+    fn ring(side_panel: bool) -> &'static [Focus] {
+        if side_panel {
+            &[Focus::Main, Focus::Side, Focus::Input]
+        } else {
+            &[Focus::Main, Focus::Input]
+        }
+    }
+}
+
 /// How far one press of a scrolling key moves the main panel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Scroll {
@@ -271,7 +318,12 @@ impl Tui {
             cycle: None,
             placeholder: 0,
             completed_space: false,
+            // The command input: the panel everything else is driven from, and
+            // the one a user who has not asked for anything else wants.
+            focus: Focus::Input,
             scroll: 0,
+            scroll_side: 0,
+            side_extent: Cell::new((0, 0)),
             body_height: Cell::new(0),
             shown: RefCell::new(shown),
         }
@@ -503,6 +555,21 @@ impl Tui {
         }
     }
 
+    /// Move the focus one panel round the screen, clockwise or back.
+    ///
+    /// The ring is read fresh each time, since the side panel comes and goes:
+    /// a focus which is no longer in it -- the side bar closed while it held
+    /// the focus -- starts again from the front rather than being stepped on
+    /// from nowhere.
+    fn shift_focus(&mut self, clockwise: bool) {
+        let ring = Focus::ring(self.shown.borrow().side_bar.is_some());
+        let index = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
+        // Stepping back is `+ len - 1` rather than `- 1`, which would underflow
+        // at the first panel instead of wrapping to the last.
+        let step = if clockwise { 1 } else { ring.len() - 1 };
+        self.focus = ring[(index + step) % ring.len()];
+    }
+
     fn draw(&self, frame: &mut Frame) {
         let shown = self.shown.borrow();
         let screen = Screen::new(frame.area(), shown.side_bar.is_some());
@@ -516,8 +583,6 @@ impl Tui {
                 .block(panel_block().title(shown.status_title.as_str())),
             screen.status_bar,
         );
-        // No title on the main panel: it is what the screen is for, and a label
-        // would only spend part of the border saying so.
         self.draw_main(frame, screen.main_panel, &shown.content);
         // The side panel is labelled, since what is in it changes: the label is
         // the controller's own title, so a side bar names itself.
@@ -527,9 +592,18 @@ impl Tui {
             // whose own wrapping has no hanging indent to offer. The block
             // has already taken its border and padding out of `inner`, so
             // that width is the columns the text really gets.
-            let block = panel_block().title(title.as_str());
-            let text = wrap(text, block.inner(area).width);
-            frame.render_widget(Paragraph::new(text).block(block), area);
+            let block = panel_block().title(panel_title(title, self.focus == Focus::Side));
+            let inner = block.inner(area);
+            let text = wrap(text, inner.width);
+            let lines = text.lines().count();
+            self.side_extent.set((lines, inner.height));
+
+            // Clamped again here, and not only where the keys move it: the
+            // side bar can be replaced by a shorter one while the scroll stays
+            // where it was, which would otherwise leave the panel empty.
+            let offset = self.scroll_side.min(lines.saturating_sub(1));
+            let offset = u16::try_from(offset).unwrap_or(u16::MAX);
+            frame.render_widget(Paragraph::new(text).block(block).scroll((offset, 0)), area);
         }
 
         self.draw_input(frame, screen.input);
@@ -541,15 +615,22 @@ impl Tui {
             Data::Table(table) => self.draw_table(frame, area, table),
             Data::None => {
                 self.body_height.set(0);
-                frame.render_widget(panel_block(), area);
+                frame.render_widget(self.main_block(), area);
             }
         }
+    }
+
+    /// The main panel's block. Untitled -- it is what the screen is for, and a
+    /// label would only spend part of the border saying so -- so its border
+    /// carries the focus marks and nothing else.
+    fn main_block(&self) -> Block<'static> {
+        panel_block().title(panel_title("", self.focus == Focus::Main))
     }
 
     /// Draw a table, with its header held still above the rows the scroll has
     /// reached, and both marks of where in it those rows are.
     fn draw_table(&self, frame: &mut Frame, area: Rect, table: &display::Table) {
-        let block = panel_block();
+        let block = self.main_block();
         let inner = block.inner(area);
         // One row of the panel goes to the header, which is drawn in place of
         // the first row rather than above the panel: what is left is the body.
@@ -636,10 +717,30 @@ impl Tui {
             .min(rows.saturating_sub(visible));
     }
 
+    /// Move the side panel up or down, as far as its text allows.
+    ///
+    /// Only by a line at a time: the panel holds what a side bar has to say
+    /// rather than a list to page through.
+    fn scroll_side(&mut self, down: bool) {
+        if !down {
+            self.scroll_side = self.scroll_side.saturating_sub(1);
+            return;
+        }
+
+        // Down stops with the last line at the foot of the panel, as the main
+        // panel's does: scrolling on into lines which are not there would only
+        // empty the panel.
+        let (lines, height) = self.side_extent.get();
+        self.scroll_side = self
+            .scroll_side
+            .saturating_add(1)
+            .min(lines.saturating_sub(usize::from(height)));
+    }
+
     fn draw_input(&self, frame: &mut Frame, area: Rect) {
         // Untitled, like the main panel: the prompt inside it already says what
-        // it is.
-        let block = panel_block();
+        // it is, so the border carries the focus marks alone.
+        let block = panel_block().title(panel_title("", self.focus == Focus::Input));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -765,6 +866,19 @@ impl Tui {
         // after every event, through the same one place which reads it.
         let session = self.session();
         self.invalidate(session.view_state());
+        drop(session);
+
+        // A panel which has gone cannot keep the focus: the side bar can be
+        // closed by the very key aimed at it, and by a command as well. Read
+        // after the state is taken, since that is what says the panel has gone.
+        if self.shown.borrow().side_bar.is_none() {
+            if self.focus == Focus::Side {
+                self.focus = Focus::Input;
+            }
+            // The next side bar is a fresh piece of text, and starts at the top
+            // of it rather than wherever the last one was left.
+            self.scroll_side = 0;
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -777,10 +891,21 @@ impl Tui {
             return;
         }
 
-        // Everything else goes to the command input, the only part of the TUI
-        // which takes input. Modified keys are left alone, to keep them free
-        // for commands bound later -- including during a cycle, so that a
-        // chord aimed at a command yet to exist does not end one.
+        // Ctrl and tab move the focus round the screen, which is the one thing
+        // besides quitting which is not the focused panel's to handle.
+        // Terminals send shift-tab as `BackTab`, so ctrl-shift-tab arrives as
+        // `BackTab` with ctrl still on it.
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Tab => return self.shift_focus(true),
+                KeyCode::BackTab => return self.shift_focus(false),
+                _ => {}
+            }
+        }
+
+        // Modified keys are left alone, to keep them free for commands bound
+        // later -- including during a cycle, so that a chord aimed at a command
+        // yet to exist does not end one.
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -788,6 +913,40 @@ impl Tui {
             return;
         }
 
+        // Esc is the way back out of wherever the user has got to: it closes
+        // the side bar, which is what the status bar says it does, and it hands
+        // the focus back to the command input from any panel, so that typing a
+        // command is always one key away. The command input has a use of its
+        // own for it -- giving up on a cycle -- so it is only taken here when
+        // the focus is elsewhere.
+        if key.code == KeyCode::Esc && self.focus != Focus::Input {
+            self.focus = Focus::Input;
+            self.session().close();
+            return;
+        }
+
+        match self.focus {
+            Focus::Input => self.handle_input_key(key),
+            Focus::Main => match key.code {
+                KeyCode::Up => self.scroll_main(Scroll::Up),
+                KeyCode::Down => self.scroll_main(Scroll::Down),
+                KeyCode::PageUp => self.scroll_main(Scroll::PageUp),
+                KeyCode::PageDown => self.scroll_main(Scroll::PageDown),
+                _ => {}
+            },
+            // The arrows are all the side panel takes: `SidebarController` has
+            // an `on_press` for the rest, but nothing calls it yet.
+            Focus::Side => match key.code {
+                KeyCode::Up => self.scroll_side(false),
+                KeyCode::Down => self.scroll_side(true),
+                _ => {}
+            },
+        }
+    }
+
+    /// Handle a key while the command input has the focus: everything which
+    /// types, edits, completes or runs the line.
+    fn handle_input_key(&mut self, key: KeyEvent) {
         // A placeholder is the session's text rather than the user's, and it
         // lasts until the next key: the keys which put something in the line
         // put it where the placeholder was, and the ones which do not leave
@@ -844,16 +1003,11 @@ impl Tui {
             KeyCode::Delete => self.delete(),
             KeyCode::Left => self.move_left(),
             KeyCode::Right => self.move_right(),
-            // The main panel is the only thing which scrolls, so the arrows
-            // and the page keys do not have to be aimed at it first.
-            KeyCode::Up => self.scroll_main(Scroll::Up),
-            KeyCode::Down => self.scroll_main(Scroll::Down),
-            KeyCode::PageUp => self.scroll_main(Scroll::PageUp),
-            KeyCode::PageDown => self.scroll_main(Scroll::PageDown),
             KeyCode::Enter => self.submit(),
             KeyCode::Tab => self.complete(),
             // Esc reaches the session only once nothing here has a use for it:
-            // a cycle takes it first, above, and closing is what is left.
+            // a cycle takes it first, above, and closing the side bar is what
+            // is left, as it is from any other panel.
             KeyCode::Esc => self.session().close(),
             _ => {}
         }
@@ -900,10 +1054,32 @@ impl View for Tui {
             return Err(e.into());
         }
 
+        // Ctrl-tab has no encoding in the classic terminal protocol: ctrl and
+        // tab arrive as the one byte tab sends on its own, so the key which
+        // moves the focus cannot be told from the key which completes a line.
+        // The kitty keyboard protocol does encode it, and a terminal which
+        // speaks it says so when asked. One which does not is left as it is --
+        // the focus keys are then the only thing missing, which is no reason
+        // not to start.
+        let enhanced = supports_keyboard_enhancement().unwrap_or(false);
+        if enhanced
+            && let Err(e) = execute!(
+                io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+        {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
+            ratatui::restore();
+            return Err(e.into());
+        }
+
         let result = self.event_loop(terminal);
         // Undone before `restore`, and separately from it: ratatui's panic
-        // hook does not know about bracketed paste, so leaving it on would
-        // outlive us and confuse whatever reads the terminal next.
+        // hook knows about neither of these, so leaving either on would outlive
+        // us and confuse whatever reads the terminal next.
+        if enhanced {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         ratatui::restore();
 
@@ -937,6 +1113,16 @@ mod tests {
     /// The quit key.
     fn ctrl_c() -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+    }
+
+    /// The key which moves the focus one panel clockwise, or back.
+    fn ctrl_tab(clockwise: bool) -> Event {
+        let code = if clockwise {
+            KeyCode::Tab
+        } else {
+            KeyCode::BackTab
+        };
+        Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL))
     }
 
     /// A session which has read nothing, as one started with no input files
@@ -1032,6 +1218,29 @@ mod tests {
             .collect()
     }
 
+    /// The rows of the side panel, top to bottom, with the borders and the
+    /// padding taken off.
+    fn side_panel(tui: &Tui, width: u16, height: u16) -> Vec<String> {
+        let screen = Screen::new(Rect::new(0, 0, width, height), true);
+        let inner = panel_block().inner(screen.side_panel.expect("a side panel was asked for"));
+        drawn(tui, width, height)
+            .lines()
+            .skip(usize::from(inner.y))
+            .take(usize::from(inner.height))
+            .map(|line| {
+                // Each row is drawn quoted; the border and the padding are one
+                // column each side of the text.
+                let row: Vec<char> = line.chars().collect();
+                let start = usize::from(inner.x) + 1;
+                row[start..start + usize::from(inner.width)]
+                    .iter()
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
     /// Show a side bar on the session, and tell the view about it, as running a
     /// command would.
     fn show_side_bar(
@@ -1050,7 +1259,12 @@ mod tests {
     ///
     /// Scrolling is clamped against the height of the last frame drawn, so a
     /// key which arrives before anything has been drawn has no panel to go on.
+    ///
+    /// The focus goes to the main panel, since the scrolling keys reach it
+    /// only there; which panel they reach is what
+    /// [`the_main_panel_scrolls_only_while_it_has_the_focus`] is about.
     fn press_after_drawing(tui: &mut Tui, code: KeyCode) {
+        tui.focus = Focus::Main;
         drawn(tui, 40, 20);
         tui.handle_event(press(code));
     }
@@ -1735,6 +1949,232 @@ mod tests {
     }
 
     #[test]
+    fn the_command_input_starts_with_the_focus() {
+        // It is what everything else is driven from, so a user who has not
+        // asked for another panel is typing a command.
+        assert_eq!(tui().focus, Focus::Input);
+    }
+
+    #[test]
+    fn ctrl_tab_moves_the_focus_clockwise_and_back() {
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "text");
+
+        // Clockwise from the command input along the bottom: up to the main
+        // panel on the left, across to the side panel on the right, and back
+        // down again.
+        for expected in [Focus::Main, Focus::Side, Focus::Input, Focus::Main] {
+            tui.handle_event(ctrl_tab(true));
+            assert_eq!(tui.focus, expected);
+        }
+
+        for expected in [Focus::Input, Focus::Side, Focus::Main] {
+            tui.handle_event(ctrl_tab(false));
+            assert_eq!(tui.focus, expected);
+        }
+    }
+
+    #[test]
+    fn the_side_panel_takes_the_focus_only_while_it_is_shown() {
+        // A hidden panel is one the user cannot see the focus on, so the ring
+        // is the two panels which are always there.
+        let (mut tui, session) = bound();
+        tui.handle_event(ctrl_tab(true));
+        assert_eq!(tui.focus, Focus::Main);
+        tui.handle_event(ctrl_tab(true));
+        assert_eq!(tui.focus, Focus::Input);
+
+        show_side_bar(&tui, &session, "help", "text");
+        tui.handle_event(ctrl_tab(false));
+        assert_eq!(tui.focus, Focus::Side);
+    }
+
+    #[test]
+    fn closing_the_side_bar_hands_the_focus_back_to_the_command_input() {
+        // The panel the focus was on is no longer drawn, and a command can
+        // close it just as the key pressed at it can.
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "text");
+        tui.handle_event(ctrl_tab(false));
+        assert_eq!(tui.focus, Focus::Side);
+
+        session.lock().unwrap().close();
+        tui.handle_event(Event::FocusGained);
+        assert!(tui.shown.borrow().side_bar.is_none());
+        assert_eq!(tui.focus, Focus::Input);
+    }
+
+    #[test]
+    fn esc_brings_the_focus_back_to_the_command_input() {
+        // Whatever the user has got to, typing a command is one key away --
+        // with a side bar to close on the way or without one.
+        let (mut tui, session) = bound();
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Esc));
+        assert_eq!(tui.focus, Focus::Input);
+
+        show_side_bar(&tui, &session, "help", "text");
+        tui.focus = Focus::Side;
+        tui.handle_event(press(KeyCode::Esc));
+        assert_eq!(tui.focus, Focus::Input);
+        assert!(tui.shown.borrow().side_bar.is_none());
+    }
+
+    #[test]
+    fn typing_reaches_the_command_input_only_while_it_has_the_focus() {
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "text");
+
+        for focus in [Focus::Main, Focus::Side] {
+            tui.focus = focus;
+            type_str(&mut tui, "abc");
+            tui.handle_event(press(KeyCode::Enter));
+            assert_eq!(tui.input, "", "{focus:?}");
+            // Nor did the line which was never typed run.
+            assert_eq!(tui.previous, "", "{focus:?}");
+        }
+
+        tui.focus = Focus::Input;
+        type_str(&mut tui, "abc");
+        assert_eq!(tui.input, "abc");
+    }
+
+    #[test]
+    fn the_main_panel_scrolls_only_while_it_has_the_focus() {
+        // The arrows are the command input's own while it has the focus --
+        // they step a completion there -- so the panel they move is the one
+        // being pointed at.
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+
+        drawn(&tui, 40, 20);
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::PageDown));
+        assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
+
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(main_panel(&tui, 40, 20)[1], "row1");
+    }
+
+    #[test]
+    fn the_side_panel_scrolls_while_it_has_the_focus() {
+        // Six words at this width are one to a line, and the panel holds four
+        // of them.
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "one\ntwo\nthree\nfour\nfive\nsix");
+        assert_eq!(side_panel(&tui, 40, 18), ["one", "two", "three", "four"]);
+
+        // The arrows are the command input's own while it has the focus, so
+        // the panel only moves once it is the one being pointed at.
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(side_panel(&tui, 40, 18)[0], "one");
+
+        tui.focus = Focus::Side;
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(side_panel(&tui, 40, 18), ["two", "three", "four", "five"]);
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(side_panel(&tui, 40, 18)[0], "one");
+    }
+
+    #[test]
+    fn the_side_panel_stops_at_both_ends_of_its_text() {
+        // And keeps no debt at the top: pressing up there must not have to be
+        // undone by as many presses of down before anything moves.
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "one\ntwo\nthree\nfour\nfive\nsix");
+        tui.focus = Focus::Side;
+        side_panel(&tui, 40, 18);
+
+        for _ in 0..5 {
+            tui.handle_event(press(KeyCode::Up));
+        }
+        assert_eq!(side_panel(&tui, 40, 18)[0], "one");
+
+        // Four lines fit and there are six, so it stops with the last one at
+        // the foot of the panel rather than scrolling into an empty panel.
+        for _ in 0..10 {
+            tui.handle_event(press(KeyCode::Down));
+        }
+        assert_eq!(side_panel(&tui, 40, 18), ["three", "four", "five", "six"]);
+    }
+
+    #[test]
+    fn a_text_which_fits_does_not_scroll_at_all() {
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "one\ntwo");
+        tui.focus = Focus::Side;
+        side_panel(&tui, 40, 18);
+
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(side_panel(&tui, 40, 18)[..2], ["one", "two"]);
+    }
+
+    #[test]
+    fn the_next_side_bar_starts_at_the_top_of_its_own_text() {
+        // The scroll is where the last side bar left it, which the new one may
+        // have no line at -- and is about text the user has finished with.
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "one\ntwo\nthree\nfour\nfive\nsix");
+        tui.focus = Focus::Side;
+        side_panel(&tui, 40, 18);
+        for _ in 0..3 {
+            tui.handle_event(press(KeyCode::Down));
+        }
+        assert_eq!(side_panel(&tui, 40, 18)[0], "three");
+
+        session.lock().unwrap().close();
+        tui.handle_event(Event::FocusGained);
+        show_side_bar(&tui, &session, "other", "alpha\nbeta\ngamma\ndelta");
+        assert_eq!(side_panel(&tui, 40, 18)[0], "alpha");
+    }
+
+    #[test]
+    fn esc_closes_the_side_bar_from_whichever_panel_has_the_focus() {
+        // The status bar says `<esc> to hide side bar` without saying where to
+        // stand to press it.
+        for focus in [Focus::Input, Focus::Main, Focus::Side] {
+            let (mut tui, session) = bound();
+            show_side_bar(&tui, &session, "help", "text");
+            tui.focus = focus;
+
+            tui.handle_event(press(KeyCode::Esc));
+            assert!(!session.lock().unwrap().has_sidebar(), "{focus:?}");
+            assert_eq!(tui.focus, Focus::Input, "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn the_panel_with_the_focus_is_the_one_marked() {
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "text");
+
+        // The command input and the main panel have no title, so their marks
+        // close around nothing; the side panel's close around its own.
+        let input = drawn(&tui, 40, 16);
+        assert_eq!(input.matches(" >< ").count(), 1, "{input}");
+        assert!(input.contains("   help   "), "{input}");
+
+        tui.focus = Focus::Side;
+        let side = drawn(&tui, 40, 16);
+        assert!(side.contains(" > help < "), "{side}");
+        // Both of the untitled panels are unmarked now, and the marks are
+        // nowhere twice.
+        assert_eq!(side.matches(" >< ").count(), 0, "{side}");
+
+        tui.focus = Focus::Main;
+        let main = drawn(&tui, 40, 16);
+        assert_eq!(main.matches(" >< ").count(), 1, "{main}");
+        assert!(main.contains("   help   "), "{main}");
+        // The status bar is not in the ring, so it keeps its plain title
+        // whatever has the focus.
+        for drawn in [&input, &side, &main] {
+            assert!(drawn.contains("Sawmill"), "{drawn}");
+            assert!(!drawn.contains("> Sawmill <"), "{drawn}");
+        }
+    }
+
+    #[test]
     fn the_side_panel_follows_the_session_s_side_bar() {
         // The panel is not the view's to show or hide: it is there for as long
         // as the session has a side bar to put in it.
@@ -2046,7 +2486,8 @@ mod tests {
 
     #[test]
     fn the_arrows_walk_the_candidates_rather_than_the_rows_while_cycling() {
-        // Both are bound to up and down, and the cycle has the keys first.
+        // Up and down step the cycle in the command input, which is where the
+        // focus is while one is open, so the rows stay where they are.
         let (mut tui, session) = bound();
         show_content(&tui, &session, numbered(20));
         tui.complete_with(suggestions(&["", "exit", "export"]));
@@ -2178,7 +2619,9 @@ mod tests {
         // nothing.
         let tui = tui();
         let drawn = drawn(&tui, 40, 16);
-        assert_eq!(drawn.matches('>').count(), 1, "{drawn}");
+        // Counted as rows of the panel rather than as characters: the focus
+        // mark on the border is a `>` too.
+        assert_eq!(drawn.matches("│ > ").count(), 1, "{drawn}");
     }
 
     #[test]

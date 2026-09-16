@@ -28,6 +28,25 @@ pub(super) fn panel_block() -> Block<'static> {
     Block::bordered().padding(Padding::horizontal(1))
 }
 
+/// A panel's border label, marked according to whether the panel has the
+/// focus.
+///
+/// The marks are what says where the keys are going, so an untitled panel gets
+/// them too, with nothing between them. A panel which has no focus to take --
+/// the status bar -- keeps its plain title instead, so the marks are never
+/// missing from something which could have had them.
+///
+/// The unfocused form is as wide as the focused one, so that the title does not
+/// shuffle along the border as the focus moves.
+pub(super) fn panel_title(title: &str, focused: bool) -> String {
+    match (focused, title.is_empty()) {
+        (true, true) => " >< ".to_owned(),
+        (true, false) => format!(" > {title} < "),
+        (false, true) => "    ".to_owned(),
+        (false, false) => format!("   {title}   "),
+    }
+}
+
 /// Where each part of the TUI is drawn, for one size of terminal.
 ///
 /// The status bar and the command input are fixed height and full width; the
@@ -146,6 +165,26 @@ mod tests {
         assert_eq!(screen.status_bar.height, STATUS_BAR_HEIGHT + BORDER_HEIGHT);
         assert_eq!(screen.input.height, INPUT_HEIGHT + BORDER_HEIGHT);
         assert_eq!(screen.main_panel.height, 0);
+    }
+
+    #[test]
+    fn a_focused_panel_is_marked_on_its_border() {
+        // The marks close around the title, and around nothing at all on the
+        // panels which have no title to close around.
+        assert_eq!(panel_title("help", true), " > help < ");
+        assert_eq!(panel_title("", true), " >< ");
+    }
+
+    #[test]
+    fn an_unfocused_panel_keeps_the_room_the_marks_took() {
+        // Same width as the focused form, so the title stays where it is on
+        // the border as the focus comes and goes.
+        assert_eq!(
+            panel_title("help", false).len(),
+            panel_title("help", true).len()
+        );
+        assert_eq!(panel_title("help", false), "   help   ");
+        assert_eq!(panel_title("", false), "    ");
     }
 
     #[test]

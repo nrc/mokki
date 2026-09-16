@@ -121,7 +121,7 @@ impl SidebarController for HelpSidebar {
 }
 
 fn help_msg() -> String {
-    let mut result = "Commands:\n\n".to_owned();
+    let mut result = "Use `ctrl + tab` to cycle focus between panels.\n\nUse `tab` for autocomplete.\n\nCommands:\n\n".to_owned();
     for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
         result.push('`');
         result.push_str(c.name);
