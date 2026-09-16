@@ -5,14 +5,14 @@ use std::{
 
 use crate::{
     Error, Options, UserError,
-    cmd::Column,
     cmd::{
-        Dispatcher,
+        Column, Dispatcher,
         parse::{parse, parse_for_completion},
         predicate::Predicate,
     },
     data::{display, model::Model},
     input::{Input, InputSource},
+    session::view::PersistedViewState,
     tui::Tui,
 };
 
@@ -21,7 +21,7 @@ mod view;
 
 pub use view::{View, ViewState};
 
-use history::{History, HistoryFrame};
+use history::{Frame, History};
 use view::StatusMessage;
 
 pub struct Runtime {
@@ -56,6 +56,7 @@ impl Runtime {
 pub struct Session {
     state: State,
     view_state: ViewState,
+    undo_view_state: Option<(State, PersistedViewState)>,
     history: History,
     // todo need to be able to update the model as input progresses
     model: Model,
@@ -67,6 +68,7 @@ impl Session {
         let state = State::default();
         Session {
             view_state: ViewState::new(&input, display::render(&model, &state)),
+            undo_view_state: None,
             state,
             history: History::new(input),
             model,
@@ -127,6 +129,45 @@ impl Session {
         self.view_state.input_message = message.to_owned();
     }
 
+    pub fn history_next(&mut self, view: &dyn View) {
+        if let Some(f) = self.history.next() {
+            if self.undo_view_state.is_none() {
+                self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
+            }
+            self.state = f.state.clone();
+            self.view_state
+                .with_persisted(&self.model, &self.state, f.view_state.clone());
+            view.invalidate(&self.view_state());
+        }
+    }
+
+    pub fn history_prev(&mut self, view: &dyn View) {
+        if let Some(f) = self.history.prev() {
+            if self.undo_view_state.is_none() {
+                self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
+            }
+            self.state = f.state.clone();
+            self.view_state
+                .with_persisted(&self.model, &self.state, f.view_state.clone());
+            view.invalidate(&self.view_state());
+        }
+    }
+
+    pub fn history_reset(&mut self, view: &dyn View) {
+        self.history.reset();
+        if let Some((s, v)) = self.undo_view_state.take() {
+            self.state = s;
+            self.view_state.with_persisted(&self.model, &self.state, v);
+            view.invalidate(&self.view_state());
+        }
+    }
+
+    pub fn history_indicator(&self) -> Option<(String, usize, usize)> {
+        let (n, m) = self.history.indicator()?;
+        let input = self.history.current_frame()?.user_input.clone();
+        Some((input, n, m))
+    }
+
     /// Whether the session has been asked to end, by `exit` or by ctrl-c.
     ///
     /// The view does not need this any more -- it stops on the `terminate` it
@@ -137,13 +178,16 @@ impl Session {
     }
 
     pub fn handle_input(&mut self, input: &str, view: &dyn View) {
+        self.view_state.input_message = String::new();
+
         let command = match parse(input) {
             // A blank line runs nothing, but pressing enter at an empty
             // prompt is how the user says they have read what the status bar
             // is telling them: it is what takes the message away.
             Ok(None) => {
+                self.history_reset(view);
                 self.view_state.status.message = StatusMessage::None;
-                view.invalidate(&self.view_state);
+                view.invalidate(&self.view_state());
                 return;
             }
             Ok(Some(command)) => command,
@@ -161,11 +205,12 @@ impl Session {
             Err(e) => return self.fail(e, view),
         };
 
-        self.history.states.push(HistoryFrame::new(
+        self.history.push_frame(
             self.state.clone(),
             self.view_state.persisted(),
             input.to_owned(),
-        ));
+        );
+        self.undo_view_state = None;
         self.view_state.status.message = StatusMessage::None;
 
         match f(
@@ -178,10 +223,10 @@ impl Session {
                 self.view_state.status.update_from_state(&state);
                 self.view_state.content = display::render(&self.model, &state);
                 self.state = state;
-                view.invalidate(&self.view_state);
+                view.invalidate(&self.view_state());
             }
             Err(e) => {
-                match self.history.states.pop() {
+                match self.history.frames.pop() {
                     Some(history) => {
                         self.state = history.state;
                         self.view_state = ViewState::from_persisted(
@@ -205,6 +250,8 @@ impl Session {
     }
 
     fn fail(&mut self, e: UserError, view: &dyn View) {
+        self.history_reset(view);
+
         match e {
             UserError::InputError(e) | UserError::UnclosedParen(e, _) => {
                 let (position, len) = e.span();
@@ -227,7 +274,7 @@ impl Session {
             UserError::Other(s) => self.view_state.status.message = StatusMessage::Error(s),
         }
 
-        view.invalidate(&self.view_state);
+        view.invalidate(&self.view_state());
     }
 
     pub fn complete(&mut self, input: &str) -> Completion {
@@ -284,8 +331,6 @@ impl Session {
 
         command.completions(&parsed, input)
     }
-
-    // todo navigate history
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -435,7 +480,7 @@ mod tests {
                 StatusMessage::None,
                 "{input:?}"
             );
-            assert!(session.history.states.is_empty(), "{input:?}");
+            assert!(session.history.frames.is_empty(), "{input:?}");
             // The view is told, since nothing else will tell it what changed.
             assert_eq!(*view.0.borrow(), [StatusMessage::None], "{input:?}");
         }
@@ -469,7 +514,7 @@ mod tests {
         assert_eq!(view.0.borrow().len(), 1);
         assert!(!session.terminated());
         // Nothing ran, so there is nothing to undo.
-        assert!(session.history.states.is_empty());
+        assert!(session.history.frames.is_empty());
     }
 
     #[test]
@@ -542,7 +587,7 @@ mod tests {
     #[test]
     fn a_command_which_runs_is_recorded_in_the_history() {
         let (session, _) = handle("exit");
-        assert_eq!(session.history.states.len(), 1);
+        assert_eq!(session.history.frames.len(), 1);
         assert!(session.terminated());
     }
 }

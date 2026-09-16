@@ -31,8 +31,15 @@ pub(super) enum Action {
     /// Ask what this line could become, and hand the answer to
     /// [`Prompt::complete_with`].
     Complete(String),
-    /// Nothing here wanted the key: esc, which closes the side bar.
+    /// Nothing here wanted the key: esc, which leaves the session's history or
+    /// closes the side bar.
     Close,
+    /// Walk one line back through the lines already run; see
+    /// [`Prompt::recall_prev`]. The caller supplies the anchor, which is the
+    /// session's to know.
+    RecallPrev,
+    /// Walk one line forward through them; see [`Prompt::recall_next`].
+    RecallNext,
 }
 
 /// The command input's state.
@@ -70,6 +77,29 @@ pub(super) struct Prompt {
     /// keystroke only, which is how long it takes for the line to be the
     /// user's again.
     pub(super) completed_space: bool,
+    /// Every line the user has run, oldest first, and what up and down walk
+    /// back through.
+    ///
+    /// Kept here rather than read from the session's history, which is not the
+    /// same list: a line which never ran -- a command nobody knows, a group
+    /// left open -- makes no frame there, and that is exactly the line a user
+    /// reaches for, to fix it rather than type it again.
+    pub(super) history: Vec<String>,
+    /// The walk back through `history`, while one is; see [`Recall`].
+    pub(super) recall: Option<Recall>,
+}
+
+/// Where a walk back through the lines already run has got to.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Recall {
+    /// The line which was being typed when the walk started.
+    ///
+    /// Two things at once: what the lines walked to have to start with, so
+    /// that a half-typed line narrows the walk to the lines it could become,
+    /// and what esc puts back at the end of it.
+    draft: String,
+    /// Which line of [`Prompt::history`] is in the prompt.
+    position: usize,
 }
 
 /// The candidates from [`Session::complete`], and which of them is on show.
@@ -110,6 +140,7 @@ impl Prompt {
 
     /// Type one character at the cursor.
     fn insert(&mut self, c: char) {
+        self.recall = None;
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
     }
@@ -141,6 +172,7 @@ impl Prompt {
             })
             .collect();
 
+        self.recall = None;
         self.input.insert_str(self.cursor, &flattened);
         self.cursor += flattened.len();
     }
@@ -148,6 +180,7 @@ impl Prompt {
     /// Delete the character before the cursor, if there is one.
     fn backspace(&mut self) {
         if let Some(prev) = self.prev_boundary() {
+            self.recall = None;
             self.input.remove(prev);
             self.cursor = prev;
         }
@@ -156,6 +189,7 @@ impl Prompt {
     /// Delete the character under the cursor, if there is one.
     fn delete(&mut self) {
         if self.next_boundary().is_some() {
+            self.recall = None;
             self.input.remove(self.cursor);
         }
     }
@@ -188,14 +222,125 @@ impl Prompt {
     fn take_line(&mut self) -> String {
         let line = std::mem::take(&mut self.input);
         self.cursor = 0;
+        // The line about to run is the newest line there is, so whatever walk
+        // was going is over: the next one starts from this line.
+        self.recall = None;
         // A blank line runs nothing, so it does not take the place above the
         // prompt either -- pressing enter to look at the screen must not wipe
         // the line which put it there.
         if !line.trim().is_empty() {
             self.previous = line.clone();
+            // Kept whether or not it runs: see [`Prompt::history`].
+            self.history.push(line.clone());
         }
 
         line
+    }
+
+    /// Walk one line back through the lines already run, putting it in the
+    /// prompt.
+    ///
+    /// The walk starts at the end of the list, so the first press lands on the
+    /// line last run, and it stops at the oldest line which matches rather
+    /// than stepping off the end of the list -- there is nothing further back
+    /// to show, and taking the line away would be worse than not moving.
+    ///
+    /// `anchor` is the line which ran the frame the session's history has been
+    /// walked to, when it is being walked; see [`Prompt::begin_at_anchor`].
+    pub(super) fn recall_prev(&mut self, anchor: Option<&str>) {
+        if self.recall.is_none() && self.begin_at_anchor(anchor) {
+            return;
+        }
+
+        // A walk which has not started looks back from past the end of the
+        // list, so that the first step lands on the newest line which matches.
+        let (draft, position) = match &self.recall {
+            Some(recall) => (recall.draft.clone(), recall.position),
+            None => (self.input.clone(), self.history.len()),
+        };
+
+        let Some(position) = self.history[..position]
+            .iter()
+            .rposition(|line| line.starts_with(&draft))
+        else {
+            return;
+        };
+
+        let line = self.history[position].clone();
+        self.recall = Some(Recall { draft, position });
+        self.set_input(line);
+    }
+
+    /// Walk one line forward through them.
+    ///
+    /// Past the newest line which matches is the line the user was typing when
+    /// the walk started, which ends the walk as well as the list: down is the
+    /// way back to the prompt as it was, the same way esc is.
+    ///
+    /// Down with no walk going has nowhere to go -- the prompt is already the
+    /// newest line there is -- except from the session's history, which it
+    /// starts a walk at just as up does.
+    pub(super) fn recall_next(&mut self, anchor: Option<&str>) {
+        let Some(mut recall) = self.recall.take() else {
+            self.begin_at_anchor(anchor);
+            return;
+        };
+
+        let found = self.history[recall.position + 1..]
+            .iter()
+            .position(|line| line.starts_with(&recall.draft));
+
+        match found {
+            Some(step) => {
+                recall.position += step + 1;
+                let line = self.history[recall.position].clone();
+                self.recall = Some(recall);
+                self.set_input(line);
+            }
+            None => self.set_input(recall.draft),
+        }
+    }
+
+    /// Start a walk at `anchor`, the line which ran the frame the session's
+    /// history has been walked to. Whether one was started, which is all the
+    /// keystroke does when it was.
+    ///
+    /// That frame is what the screen is showing, so it is where the user is,
+    /// and the lines around it are the ones they mean -- not the end of the
+    /// list, which is where they were before they walked back. The line goes
+    /// into the prompt whichever way they pressed, and whether or not it
+    /// starts with what they had typed: they asked for that frame's line.
+    /// Every step after this one is filtered as usual.
+    ///
+    /// The list is searched from the back, so a line run more than once starts
+    /// at the last time it was run.
+    fn begin_at_anchor(&mut self, anchor: Option<&str>) -> bool {
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        let Some(position) = self.history.iter().rposition(|line| line == anchor) else {
+            return false;
+        };
+
+        let line = self.history[position].clone();
+        self.recall = Some(Recall {
+            draft: self.input.clone(),
+            position,
+        });
+        self.set_input(line);
+        true
+    }
+
+    /// Give up on the walk, putting back the line which was being typed when
+    /// it started. Whether there was a walk to give up on.
+    fn cancel_recall(&mut self) -> bool {
+        match self.recall.take() {
+            Some(recall) => {
+                self.set_input(recall.draft);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Act on what the session found: cycle through a list of lines, stand a
@@ -301,7 +446,19 @@ impl Prompt {
 
     /// Draw the command input, with `message` -- what the session said about
     /// the line last run -- between that line and the prompt.
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, focused: bool, message: &str) {
+    ///
+    /// `history` is [`Session::history_indicator`](crate::session::Session::history_indicator):
+    /// while the user is walking the history, the line above the prompt is the
+    /// line which ran the frame they have reached rather than the line they
+    /// last ran, and how far through the history they are is drawn beside it.
+    pub(super) fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        focused: bool,
+        message: &str,
+        history: Option<(&str, usize, usize)>,
+    ) {
         // Untitled, like the main panel: the prompt inside it already says what
         // it is, so the border carries the focus marks alone.
         let block = panel_block().title(panel_title("", focused));
@@ -312,7 +469,11 @@ impl Prompt {
             return;
         }
 
-        let lines = self.lines(inner.width, message);
+        // The history's line stands in for the line last run, rather than
+        // being drawn as well: they are the same part of the panel, and the
+        // one the user is looking at is the frame they have walked to.
+        let previous = history.map_or(self.previous.as_str(), |(line, _, _)| line);
+        let lines = self.lines(inner.width, message, previous);
         // The prompt is the last line, and the one the user is looking at, so
         // it is the top of the panel which is given up when there are more
         // lines than rows.
@@ -334,6 +495,21 @@ impl Prompt {
             ]);
         }
         frame.render_widget(Paragraph::new(text), inner);
+
+        // Which frame of how many, against the right edge of the row the
+        // frame's line is drawn on -- the first line of the panel, which is
+        // only on the screen when nothing has been scrolled off the top.
+        if let Some((_, n, m)) = history
+            && hidden == 0
+            && !lines.is_empty()
+        {
+            let indicator = format!("{n}/{m}");
+            let width = u16::try_from(indicator.chars().count())
+                .unwrap_or(u16::MAX)
+                .min(inner.width);
+            let area = Rect::new(inner.right() - width, inner.y, width, 1);
+            frame.render_widget(Paragraph::new(indicator).right_aligned(), area);
+        }
 
         let y = inner.y.saturating_add(prompt_row).min(inner.bottom() - 1);
 
@@ -378,17 +554,18 @@ impl Prompt {
         frame.set_cursor_position((x, y));
     }
 
-    /// The input panel's lines, top to bottom: the line last run, what the
-    /// session said about it, and the line being typed.
+    /// The input panel's lines, top to bottom: `previous` -- the line last
+    /// run, or the one history navigation has reached -- what the session said
+    /// about it, and the line being typed.
     ///
     /// Only the lines which have something in them, so the prompt starts at
     /// the top of an empty panel and moves down as the lines above it appear;
     /// the last line is always the prompt.
-    fn lines(&self, width: u16, message: &str) -> Vec<String> {
+    fn lines(&self, width: u16, message: &str, previous: &str) -> Vec<String> {
         let mut lines = Vec::new();
 
-        if !self.previous.is_empty() {
-            lines.push(format!("{PROMPT}{}", self.previous));
+        if !previous.is_empty() {
+            lines.push(format!("{PROMPT}{previous}"));
         }
 
         if !message.is_empty() {
@@ -470,11 +647,22 @@ impl Prompt {
             KeyCode::Left => self.move_left(),
             KeyCode::Right => self.move_right(),
             KeyCode::Enter => return Some(Action::Submit(self.take_line())),
+            // Back and forth through the lines already run. The caller has the
+            // session, which is where the anchor comes from, so the keys go
+            // out and come back rather than being handled here.
+            KeyCode::Up => return Some(Action::RecallPrev),
+            KeyCode::Down => return Some(Action::RecallNext),
             KeyCode::Tab => return Some(Action::Complete(self.input.clone())),
             // Esc reaches the session only once nothing here has a use for it:
-            // a cycle takes it first, above, and closing the side bar is what
-            // is left, as it is from any other panel.
-            KeyCode::Esc => return Some(Action::Close),
+            // a cycle takes it first, above, then a walk back through the
+            // lines already run, and what is left is the session's history and
+            // the side bar, in that order.
+            KeyCode::Esc => {
+                if self.cancel_recall() {
+                    return None;
+                }
+                return Some(Action::Close);
+            }
             _ => {}
         }
 
@@ -508,6 +696,27 @@ mod tests {
     /// of the line afterwards.
     fn press(prompt: &mut Prompt, code: KeyCode) {
         let _ = prompt.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// A prompt which has run each of these lines, as typing them and
+    /// pressing enter does.
+    fn ran(lines: &[&str]) -> Prompt {
+        let mut prompt = prompt();
+        for line in lines {
+            prompt.set_input((*line).to_owned());
+            press(&mut prompt, KeyCode::Enter);
+        }
+        prompt
+    }
+
+    /// Walk back through the lines already run, with no frame to start at.
+    fn recall_prev(prompt: &mut Prompt) {
+        prompt.recall_prev(None);
+    }
+
+    /// Walk forward through them.
+    fn recall_next(prompt: &mut Prompt) {
+        prompt.recall_next(None);
     }
 
     /// Feed key presses to a fresh prompt, as the TUI would.
@@ -791,5 +1000,257 @@ mod tests {
 
         assert_eq!(prompt.input, "exit now");
         assert!(prompt.cycle.is_none());
+    }
+
+    #[test]
+    fn up_puts_the_line_last_run_back_in_the_prompt() {
+        // The first press lands on the newest line rather than the one before
+        // it: nothing has been walked to yet for it to step back from.
+        let mut prompt = ran(&["one", "two", "three"]);
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "three");
+        // With the cursor at the end of it, which is where the user carries on
+        // typing from.
+        assert_eq!(prompt.cursor, 5);
+
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "two");
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "one");
+    }
+
+    #[test]
+    fn up_at_the_oldest_line_stays_on_it() {
+        // Keeping no debt at the top: pressing up there must not have to be
+        // undone by as many presses of down before anything moves, and taking
+        // the line away would be worse than not moving.
+        let mut prompt = ran(&["one", "two"]);
+        for _ in 0..5 {
+            recall_prev(&mut prompt);
+        }
+        assert_eq!(prompt.input, "one");
+
+        recall_next(&mut prompt);
+        assert_eq!(prompt.input, "two");
+    }
+
+    #[test]
+    fn down_past_the_newest_line_puts_back_the_line_being_typed() {
+        // Down is the way back to the prompt as it was, so the walk ends where
+        // it started -- with the half-typed line, not with an empty prompt.
+        let mut prompt = ran(&["two", "ten"]);
+        prompt.set_input("t".to_owned());
+
+        recall_prev(&mut prompt);
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "two");
+        recall_next(&mut prompt);
+        assert_eq!(prompt.input, "ten");
+        recall_next(&mut prompt);
+        assert_eq!(prompt.input, "t");
+        assert_eq!(prompt.recall, None);
+    }
+
+    #[test]
+    fn down_with_no_walk_going_does_nothing() {
+        // The prompt is already the newest line there is.
+        let mut prompt = ran(&["one"]);
+        prompt.set_input("half".to_owned());
+        recall_next(&mut prompt);
+        assert_eq!(prompt.input, "half");
+        assert_eq!(prompt.recall, None);
+    }
+
+    #[test]
+    fn up_with_nothing_run_yet_does_nothing() {
+        let mut prompt = prompt();
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "");
+        // And no walk was started, so esc is still the session's to have.
+        assert_eq!(prompt.recall, None);
+    }
+
+    #[test]
+    fn only_the_lines_which_start_with_what_is_typed_are_walked_to() {
+        // A half-typed line is the user saying which lines they mean, the way
+        // a terminal's history search does: the rest are stepped over.
+        let mut prompt = ran(&["sort time", "search foo", "sort level"]);
+        prompt.set_input("so".to_owned());
+
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "sort level");
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "sort time");
+        // And the walk back stops there rather than reaching `search foo`.
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "sort time");
+
+        // Forward again over the same lines, and back to what was typed.
+        recall_next(&mut prompt);
+        assert_eq!(prompt.input, "sort level");
+        recall_next(&mut prompt);
+        assert_eq!(prompt.input, "so");
+    }
+
+    #[test]
+    fn what_was_typed_keeps_choosing_the_lines_for_the_whole_walk() {
+        // The prompt holds a line from the list once the walk starts, so the
+        // text it is matching against has to be the one kept from the start --
+        // matching the line on show would only ever find that line.
+        let mut prompt = ran(&["sort time", "sort level"]);
+        prompt.set_input("sort ".to_owned());
+
+        recall_prev(&mut prompt);
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "sort time");
+    }
+
+    #[test]
+    fn esc_puts_back_the_line_being_typed() {
+        let mut prompt = ran(&["one", "half two"]);
+        prompt.set_input("hal".to_owned());
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "half two");
+
+        press(&mut prompt, KeyCode::Esc);
+        assert_eq!(prompt.input, "hal");
+        assert_eq!(prompt.cursor, 3);
+        assert_eq!(prompt.recall, None);
+    }
+
+    #[test]
+    fn esc_is_only_the_walks_while_there_is_one() {
+        // Esc has the side bar and the session's history to close as well, so
+        // it only stops here while there is a walk to give up on.
+        let mut prompt = ran(&["one"]);
+        prompt.set_input("o".to_owned());
+        assert!(matches!(
+            prompt.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(Action::Close)
+        ));
+
+        recall_prev(&mut prompt);
+        assert!(
+            prompt
+                .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn editing_a_line_walked_to_makes_it_the_users_own() {
+        // The line is theirs to change, and once changed it is what the next
+        // walk is matched against -- not the line they had before this one.
+        let mut prompt = ran(&["sort time", "search foo"]);
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "search foo");
+
+        press(&mut prompt, KeyCode::Backspace);
+        assert_eq!(prompt.recall, None);
+        // So esc has nothing to put back, and up searches for the edited line.
+        press(&mut prompt, KeyCode::Esc);
+        assert_eq!(prompt.input, "search fo");
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "search foo");
+    }
+
+    #[test]
+    fn a_key_which_changes_nothing_leaves_the_walk_alone() {
+        // Backspace at the start of the line and delete at the end of it type
+        // nothing, so the line on show is still the list's rather than the
+        // user's; nor does moving the cursor through it change it.
+        let mut prompt = ran(&["one"]);
+        recall_prev(&mut prompt);
+
+        prompt.cursor = 0;
+        press(&mut prompt, KeyCode::Backspace);
+        press(&mut prompt, KeyCode::Right);
+        assert_eq!(prompt.input, "one");
+        assert!(prompt.recall.is_some());
+    }
+
+    #[test]
+    fn running_a_line_ends_the_walk_and_joins_the_list() {
+        let mut prompt = ran(&["one", "two"]);
+        recall_prev(&mut prompt);
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "one");
+
+        press(&mut prompt, KeyCode::Enter);
+        assert_eq!(prompt.recall, None);
+        // The line which just ran is the newest there is, whether or not it
+        // was already in the list.
+        assert_eq!(prompt.history, ["one", "two", "one"]);
+        recall_prev(&mut prompt);
+        assert_eq!(prompt.input, "one");
+    }
+
+    #[test]
+    fn a_blank_line_is_not_kept() {
+        // Enter at an empty prompt runs nothing, so there is nothing to get
+        // back -- and a list of blank lines would be in the way of the lines
+        // which are worth walking to.
+        let prompt = ran(&["one", "", "  "]);
+        assert_eq!(prompt.history, ["one"]);
+    }
+
+    #[test]
+    fn a_walk_from_a_frame_starts_at_the_line_which_ran_it() {
+        // The frame the session's history has been walked to is what the
+        // screen is showing, so the lines around it are the ones the user
+        // means -- not the end of the list, which is where they were before
+        // they walked back.
+        let mut prompt = ran(&["one", "two", "three"]);
+        prompt.recall_prev(Some("two"));
+        assert_eq!(prompt.input, "two");
+        // The first press only lands there; the next one steps from it.
+        prompt.recall_prev(Some("two"));
+        assert_eq!(prompt.input, "one");
+
+        // Down starts a walk there just the same, since the frame is where the
+        // user is either way.
+        let mut prompt = ran(&["one", "two", "three"]);
+        prompt.recall_next(Some("two"));
+        assert_eq!(prompt.input, "two");
+        prompt.recall_next(Some("two"));
+        assert_eq!(prompt.input, "three");
+    }
+
+    #[test]
+    fn the_frames_line_goes_in_whether_or_not_it_matches_what_was_typed() {
+        // The user asked for that frame's line by walking to it; the filter is
+        // for the steps they take from there.
+        let mut prompt = ran(&["sort time", "search foo", "sort level"]);
+        prompt.set_input("so".to_owned());
+        prompt.recall_prev(Some("search foo"));
+        assert_eq!(prompt.input, "search foo");
+
+        prompt.recall_prev(Some("search foo"));
+        assert_eq!(prompt.input, "sort time");
+        // And esc still puts back what was being typed.
+        press(&mut prompt, KeyCode::Esc);
+        assert_eq!(prompt.input, "so");
+    }
+
+    #[test]
+    fn a_line_run_more_than_once_is_started_at_its_latest_run() {
+        // Which is the frame the user is most likely looking at, and the only
+        // one of the two a line can be told apart by.
+        let mut prompt = ran(&["one", "two", "one", "three"]);
+        prompt.recall_prev(Some("one"));
+        prompt.recall_next(Some("one"));
+        assert_eq!(prompt.input, "three");
+    }
+
+    #[test]
+    fn a_walk_already_going_is_not_restarted_at_the_frame() {
+        // The anchor is where a walk begins, not somewhere it is dragged back
+        // to on every press: the user is stepping through the list now.
+        let mut prompt = ran(&["one", "two", "three"]);
+        prompt.recall_prev(Some("three"));
+        prompt.recall_prev(Some("three"));
+        assert_eq!(prompt.input, "two");
+        prompt.recall_prev(Some("three"));
+        assert_eq!(prompt.input, "one");
     }
 }

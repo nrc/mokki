@@ -152,6 +152,14 @@ pub struct Tui {
     side_extent: Cell<(usize, u16)>,
     /// What the session last said to draw; see [`Shown`].
     shown: RefCell<Shown>,
+    /// Where in the session's history the user has walked to: the line which
+    /// ran that frame, its one-based position, and how many frames there are.
+    /// `None` when the history is not being walked, which is the usual state.
+    ///
+    /// Taken from the session after every event rather than kept here: the
+    /// history moves under commands as well as under the arrows -- running a
+    /// line ends the walk -- and this is only what to draw.
+    history: Option<(String, usize, usize)>,
 }
 
 /// The parts of a [`ViewState`] the TUI draws, as of the last
@@ -264,6 +272,7 @@ impl Tui {
             side_extent: Cell::new((0, 0)),
             body_height: Cell::new(0),
             shown: RefCell::new(shown),
+            history: None,
         }
     }
 
@@ -301,9 +310,35 @@ impl Tui {
                 let completion = self.session().complete(&line);
                 self.prompt.complete_with(completion);
             }
-            Some(Action::Close) => self.session().close(),
+            // Esc leaves the history before it closes the side bar: the walk
+            // is the thing the user is in the middle of, and the side bar is
+            // still one more esc away.
+            Some(Action::Close) => {
+                if self.history.is_some() {
+                    self.session().history_reset(self);
+                } else {
+                    self.session().close();
+                }
+            }
+            // The anchor is the session's part of a walk the prompt does the
+            // rest of: where the session's history has been walked to is where
+            // the lines already run are read from; see `Prompt::recall_prev`.
+            Some(Action::RecallPrev) => {
+                let anchor = self.anchor();
+                self.prompt.recall_prev(anchor.as_deref());
+            }
+            Some(Action::RecallNext) => {
+                let anchor = self.anchor();
+                self.prompt.recall_next(anchor.as_deref());
+            }
             None => {}
         }
+    }
+
+    /// The line which ran the frame the session's history has been walked to,
+    /// or `None` when it is not being walked.
+    fn anchor(&self) -> Option<String> {
+        self.history.as_ref().map(|(line, _, _)| line.clone())
     }
 
     /// Move the focus one panel round the screen, clockwise or back.
@@ -361,7 +396,10 @@ impl Tui {
             frame,
             screen.input,
             self.focus == Focus::Input,
-            &self.shown.borrow().input_message,
+            &shown.input_message,
+            self.history
+                .as_ref()
+                .map(|(line, n, m)| (line.as_str(), *n, *m)),
         );
     }
 
@@ -508,7 +546,11 @@ impl Tui {
         // after every event, through the same one place which reads it.
         let session = self.session();
         self.invalidate(session.view_state());
+        // And where the history has been walked to, which is the session's as
+        // well but is not part of what it hands the view to draw.
+        let history = session.history_indicator();
         drop(session);
+        self.history = history;
 
         // A panel which has gone cannot keep the focus: the side bar can be
         // closed by the very key aimed at it, and by a command as well. Read
@@ -541,6 +583,17 @@ impl Tui {
             match key.code {
                 KeyCode::Tab => return self.shift_focus(true),
                 KeyCode::BackTab => return self.shift_focus(false),
+                // Ctrl and the arrows walk the session's history, which the
+                // arrows alone used to do: those are the lines already run
+                // now, which is what a terminal's arrows do and what the user
+                // reaches for far more often. Only from the command input,
+                // which is the panel a walk is driven and drawn from.
+                KeyCode::Up if self.focus == Focus::Input => {
+                    return self.session().history_prev(self);
+                }
+                KeyCode::Down if self.focus == Focus::Input => {
+                    return self.session().history_next(self);
+                }
                 _ => {}
             }
         }
@@ -688,6 +741,13 @@ mod tests {
         Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
     }
 
+    /// The keys which walk the session's history: the arrows alone are the
+    /// prompt's own now.
+    fn ctrl_arrow(up: bool) -> Event {
+        let code = if up { KeyCode::Up } else { KeyCode::Down };
+        Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL))
+    }
+
     /// The key which moves the focus one panel clockwise, or back.
     fn ctrl_tab(clockwise: bool) -> Event {
         let code = if clockwise {
@@ -814,6 +874,31 @@ mod tests {
             .collect()
     }
 
+    /// The rows of the command input, top to bottom, with the borders and the
+    /// padding taken off.
+    ///
+    /// Not trimmed at the right, unlike the other panels': the history's
+    /// indicator is drawn against that edge, so where it sits is part of what
+    /// a test is looking at.
+    fn input_panel(tui: &Tui, width: u16, height: u16) -> Vec<String> {
+        let screen = Screen::new(Rect::new(0, 0, width, height), false);
+        let inner = panel_block().inner(screen.input);
+        drawn(tui, width, height)
+            .lines()
+            .skip(usize::from(inner.y))
+            .take(usize::from(inner.height))
+            .map(|line| {
+                // Each row is drawn quoted; the border and the padding are one
+                // column each side of the text.
+                let row: Vec<char> = line.chars().collect();
+                let start = usize::from(inner.x) + 1;
+                row[start..start + usize::from(inner.width)]
+                    .iter()
+                    .collect()
+            })
+            .collect()
+    }
+
     /// Show a side bar on the session, and tell the view about it, as running a
     /// command would.
     fn show_side_bar(
@@ -840,6 +925,14 @@ mod tests {
         tui.focus = Focus::Main;
         drawn(tui, 40, 20);
         tui.handle_event(press(code));
+    }
+
+    /// Type each line and press enter, as a user filling the history does.
+    fn run_lines(tui: &mut Tui, lines: &[&str]) {
+        for line in lines {
+            type_str(tui, line);
+            tui.handle_event(press(KeyCode::Enter));
+        }
     }
 
     /// Feed key presses to a fresh [`Tui`], as the event loop would.
@@ -2109,5 +2202,245 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ctrl_up_and_down_walk_the_history_while_the_command_input_has_the_focus() {
+        // Ctrl-up is a step back into the frames already run, so the first press
+        // lands on the last of them rather than the one before it: nothing has
+        // been walked to yet for it to step back from.
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time", "search foo"]);
+
+        tui.handle_event(ctrl_arrow(true));
+        assert_eq!(
+            tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
+            Some(("search foo", 2, 2))
+        );
+        tui.handle_event(ctrl_arrow(true));
+        assert_eq!(
+            tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
+            Some(("sort time", 1, 2))
+        );
+        tui.handle_event(ctrl_arrow(false));
+        assert_eq!(
+            tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
+            Some(("search foo", 2, 2))
+        );
+    }
+
+    #[test]
+    fn the_frame_walked_to_is_drawn_above_the_prompt_with_how_far_it_is_through() {
+        // In place of the line last run, which is the same part of the panel:
+        // what the screen is showing is the frame, so the line which asked for
+        // it is the one to have in view.
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time", "search foo"]);
+        assert_eq!(
+            input_panel(&tui, 40, 16)[0],
+            "> search foo                        "
+        );
+
+        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(ctrl_arrow(true));
+        // The indicator is against the right edge of the frame's own row.
+        assert_eq!(
+            input_panel(&tui, 40, 16)[0],
+            "> sort time                      1/2"
+        );
+    }
+
+    #[test]
+    fn walking_the_history_leaves_the_line_being_typed_alone() {
+        // The history is not the prompt's: a user who walks back to look at
+        // what a command did must find the half-typed line still there.
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time"]);
+        type_str(&mut tui, "sea");
+
+        tui.handle_event(ctrl_arrow(true));
+        assert_eq!(tui.prompt.input, "sea");
+        assert_eq!(tui.prompt.cursor, 3);
+        assert_eq!(input_panel(&tui, 40, 16)[1].trim_end(), "> sea");
+
+        // And typing does not end the walk of the frames, which nothing the
+        // user types reaches: the frame stays on the screen until a line runs.
+        type_str(&mut tui, "rch");
+        assert_eq!(tui.history.as_ref().map(|(_, n, m)| (*n, *m)), Some((1, 1)));
+    }
+
+    #[test]
+    fn down_past_the_last_frame_leaves_the_history() {
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time"]);
+
+        tui.handle_event(ctrl_arrow(true));
+        assert!(tui.history.is_some());
+        tui.handle_event(ctrl_arrow(false));
+        assert_eq!(tui.history, None);
+        // And the line last run is back above the prompt.
+        assert_eq!(input_panel(&tui, 40, 16)[0].trim_end(), "> sort time");
+    }
+
+    #[test]
+    fn ctrl_up_at_the_first_frame_stays_on_it() {
+        // Keeping no debt at the top: pressing up there must not have to be
+        // undone by as many presses of down before anything moves.
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time", "search foo"]);
+
+        for _ in 0..5 {
+            tui.handle_event(ctrl_arrow(true));
+        }
+        assert_eq!(tui.history.as_ref().map(|(_, n, m)| (*n, *m)), Some((1, 2)));
+        tui.handle_event(ctrl_arrow(false));
+        assert_eq!(tui.history.as_ref().map(|(_, n, m)| (*n, *m)), Some((2, 2)));
+    }
+
+    #[test]
+    fn ctrl_up_with_nothing_run_yet_does_nothing() {
+        let mut tui = tui();
+        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(ctrl_arrow(false));
+        assert_eq!(tui.history, None);
+    }
+
+    #[test]
+    fn esc_leaves_the_history_before_it_closes_the_side_bar() {
+        // Two things answer to esc in the command input, and the walk is the
+        // one the user is in the middle of; the side bar is still one more
+        // press away.
+        let (mut tui, session) = bound();
+        run_lines(&mut tui, &["sort time"]);
+        show_side_bar(&tui, &session, "help", "text");
+
+        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(press(KeyCode::Esc));
+        assert_eq!(tui.history, None);
+        assert!(session.lock().unwrap().has_sidebar());
+
+        tui.handle_event(press(KeyCode::Esc));
+        assert!(!session.lock().unwrap().has_sidebar());
+    }
+
+    #[test]
+    fn running_a_line_ends_the_walk() {
+        // The line the user has just run is the one the panel has to show,
+        // and it goes on the end of the history rather than into the middle
+        // of where they had walked to.
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time", "search foo"]);
+        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(ctrl_arrow(true));
+
+        run_lines(&mut tui, &["sort level"]);
+        assert_eq!(tui.history, None);
+        assert_eq!(input_panel(&tui, 40, 16)[0].trim_end(), "> sort level");
+    }
+
+    #[test]
+    fn a_cycle_takes_the_arrows_before_the_recall_does() {
+        // Tab opens a list to step through with the same keys, and it is the
+        // nearest of the three: the user is looking at the candidates.
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time"]);
+        tui.prompt
+            .complete_with(suggestions(&["s", "search ", "sort "]));
+
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(tui.prompt.input, "sort ");
+        assert_eq!(tui.prompt.recall, None);
+    }
+
+    #[test]
+    fn the_arrows_walk_the_lines_already_run() {
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time", "search foo"]);
+
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(tui.prompt.input, "search foo");
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(tui.prompt.input, "sort time");
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(tui.prompt.input, "search foo");
+        // And the session's history was never touched by any of it.
+        assert_eq!(tui.history, None);
+    }
+
+    #[test]
+    fn a_line_which_did_not_run_is_walked_to_as_well() {
+        // The session keeps the frames commands made, so a line which named no
+        // command left nothing there -- and that is the line a user most wants
+        // back, to fix rather than type again.
+        let mut tui = tui();
+        run_lines(&mut tui, &["zzz", "sort time"]);
+        assert_eq!(tui.prompt.history, ["zzz", "sort time"]);
+
+        tui.handle_event(press(KeyCode::Up));
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(tui.prompt.input, "zzz");
+    }
+
+    #[test]
+    fn the_arrows_reach_the_command_input_only_while_it_has_the_focus() {
+        // They scroll whichever panel is being pointed at, as they always did.
+        let (mut tui, session) = bound();
+        run_lines(&mut tui, &["sort time"]);
+        show_side_bar(&tui, &session, "help", "text");
+
+        for focus in [Focus::Main, Focus::Side] {
+            tui.focus = focus;
+            tui.handle_event(press(KeyCode::Up));
+            assert_eq!(tui.prompt.input, "", "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn the_arrows_start_at_the_frame_the_session_history_has_reached() {
+        // Ctrl-up put that frame on the screen, so the line which ran it is
+        // where the user is: the arrows carry on from there rather than from
+        // the end of the list.
+        let mut tui = tui();
+        run_lines(&mut tui, &["sort time", "search foo", "sort level"]);
+        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(ctrl_arrow(true));
+        assert_eq!(
+            tui.history.as_ref().map(|(l, ..)| l.as_str()),
+            Some("search foo")
+        );
+
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(tui.prompt.input, "search foo");
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(tui.prompt.input, "sort time");
+        // The frame is still the one on the screen: walking the lines is not
+        // walking the frames.
+        assert_eq!(tui.history.as_ref().map(|(_, n, m)| (*n, *m)), Some((2, 3)));
+    }
+
+    #[test]
+    fn esc_unwinds_the_walk_then_the_frames_then_the_side_bar() {
+        // Three things answer to esc in the command input, and each press
+        // takes the nearest of them: the line the user is looking at, the
+        // frame on the screen, and then the panel beside it.
+        let (mut tui, session) = bound();
+        run_lines(&mut tui, &["sort time", "search foo"]);
+        show_side_bar(&tui, &session, "help", "text");
+        type_str(&mut tui, "so");
+        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(tui.prompt.input, "search foo");
+
+        tui.handle_event(press(KeyCode::Esc));
+        assert_eq!(tui.prompt.input, "so");
+        assert!(tui.history.is_some());
+        assert!(session.lock().unwrap().has_sidebar());
+
+        tui.handle_event(press(KeyCode::Esc));
+        assert_eq!(tui.history, None);
+        assert!(session.lock().unwrap().has_sidebar());
+
+        tui.handle_event(press(KeyCode::Esc));
+        assert!(!session.lock().unwrap().has_sidebar());
     }
 }

@@ -64,6 +64,19 @@ impl ViewState {
         }
     }
 
+    pub(crate) fn with_persisted(
+        &mut self,
+        model: &Model,
+        state: &State,
+        view_state: PersistedViewState,
+    ) {
+        self.status.message = view_state.message;
+        self.status.update_from_state(state);
+        self.content = display::render(model, state);
+        self.input_message = String::new();
+        self.shown_init_sidebar_msg = view_state.shown_init_sidebar_msg;
+    }
+
     pub(crate) fn persisted(&self) -> PersistedViewState {
         PersistedViewState {
             shown_init_sidebar_msg: self.shown_init_sidebar_msg,

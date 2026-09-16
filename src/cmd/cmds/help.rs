@@ -15,7 +15,7 @@ impl Command {
     pub const fn help() -> Self {
         Command {
             name: "help",
-            aliases: &[],
+            aliases: &["h"],
             help: "Display this help message, or detailed help for any command.
 
 COMMAND: a command to provide detailed help for",
@@ -124,7 +124,7 @@ impl SidebarController for HelpSidebar {
 }
 
 fn help_msg() -> String {
-    let mut result = "Use `ctrl + tab` to cycle focus between panels.\n\nUse `tab` for autocomplete.\n\nCommands:\n\n".to_owned();
+    let mut result = "Use `ctrl + tab` to cycle focus between panels.\n\nUse `tab` for autocomplete.\n\nUse `ctrl` + `up`/`down` to browse history.\n\nCommands:\n\n".to_owned();
     for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
         result.push('`');
         result.push_str(c.name);
