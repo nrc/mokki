@@ -35,23 +35,22 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Margin, Rect};
 use ratatui::style::Stylize;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::{
     Block, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
 };
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::display::{self, Data};
-use crate::session::{Completion, Session, View, ViewState};
+use crate::data::display::{self, Data};
+use crate::session::{Session, View, ViewState};
 
+mod prompt;
 mod screen;
 mod wrap;
 
+use prompt::{Action, Prompt};
 use screen::{Screen, panel_block, panel_title};
 use wrap::wrap;
-
-/// The prompt drawn at the start of the command input.
-const PROMPT: &str = "> ";
 
 /// The columns left blank between one table column and the next.
 const COLUMN_GAP: u16 = 2;
@@ -125,38 +124,9 @@ fn text_width(text: &str) -> u16 {
 pub struct Tui {
     /// The session being displayed, which every command typed here runs against.
     session: Arc<Mutex<Session>>,
-    /// The text typed into the command input, without the [`PROMPT`].
-    input: String,
-    /// Where in `input` the next character goes, as a byte index.
-    ///
-    /// A byte index rather than a character count so that inserting and
-    /// deleting are `String` operations; it is always on a character boundary,
-    /// which is what every move through it is careful to keep.
-    cursor: usize,
-    /// The line last handed to the session, drawn above the prompt so that
-    /// what the screen shows has the line which asked for it in view. Empty
-    /// until something has been run.
-    previous: String,
-    /// The completion being cycled through, while one is; see [`Cycle`].
-    cycle: Option<Cycle>,
-    /// How many characters at the end of the prompt are a placeholder --
-    /// text the session put there to say what belongs in that spot, such as
-    /// `<TERM?>` -- rather than anything the user typed. Zero when there is
-    /// none.
-    ///
-    /// It is drawn as selected text and dropped by the next keystroke, so
-    /// what it says never reaches the line which runs.
-    placeholder: usize,
-    /// Whether the space at the end of the prompt was put there by a
-    /// completion rather than typed.
-    ///
-    /// A completion which finishes a word leaves a space after it, ready for
-    /// what comes next. If what comes next is a space of the user's own, or
-    /// the punctuation which goes straight after a word, that space is one
-    /// too many and is taken back. It belongs to the completion for one
-    /// keystroke only, which is how long it takes for the line to be the
-    /// user's again.
-    completed_space: bool,
+    /// The command input: the line being typed, and everything which types,
+    /// edits or completes it; see [`Prompt`].
+    prompt: Prompt,
     /// Which panel the keys go to; see [`Focus`].
     focus: Focus,
     /// The first row of the main panel's table which is drawn: what the up and
@@ -194,7 +164,7 @@ pub struct Tui {
 #[derive(Debug, Clone, Default)]
 struct Shown {
     /// The main panel's text.
-    content: crate::display::Data,
+    content: display::Data,
     /// The status bar's border label.
     status_title: String,
     /// The status bar's text. Always there, unlike the side bar's: the bar is
@@ -230,16 +200,6 @@ impl Shown {
             input_message: state.input_message.clone(),
         }
     }
-}
-
-/// The byte the `n`th character of `text` starts at, or the end of it.
-///
-/// Positions in the prompt are counted in characters, the way the cursor
-/// moves through it; slicing the line needs bytes.
-fn byte_at(text: &str, n: usize) -> usize {
-    text.char_indices()
-        .nth(n)
-        .map_or(text.len(), |(byte, _)| byte)
 }
 
 /// Which panel the user's keys go to.
@@ -286,23 +246,6 @@ enum Scroll {
     PageDown,
 }
 
-/// The candidates from [`Session::complete`], and which of them is on show.
-///
-/// Cycling replaces the whole prompt with a candidate as the user moves
-/// through the list, so the text the prompt held first has to be kept
-/// somewhere to put back if they give up on it.
-#[derive(Debug, Clone, PartialEq)]
-struct Cycle {
-    /// What the prompt held when the cycle started; `esc` puts it back.
-    original: String,
-    /// Every candidate, in the order the session gave them, the line as it
-    /// stands first. Never fewer than two -- a list of only that line is
-    /// nothing to cycle through.
-    candidates: Vec<String>,
-    /// Which candidate is in the prompt.
-    index: usize,
-}
-
 impl Tui {
     pub fn new(session: Arc<Mutex<Session>>) -> Tui {
         // Taken now rather than left empty until the first command: the first
@@ -312,12 +255,7 @@ impl Tui {
 
         Tui {
             session,
-            input: String::new(),
-            cursor: 0,
-            previous: String::new(),
-            cycle: None,
-            placeholder: 0,
-            completed_space: false,
+            prompt: Prompt::default(),
             // The command input: the panel everything else is driven from, and
             // the one a user who has not asked for anything else wants.
             focus: Focus::Input,
@@ -351,207 +289,20 @@ impl Tui {
         Ok(())
     }
 
-    /// The byte index of the character before the cursor, or `None` at the
-    /// start of the input.
-    fn prev_boundary(&self) -> Option<usize> {
-        self.input[..self.cursor]
-            .chars()
-            .next_back()
-            .map(|c| self.cursor - c.len_utf8())
-    }
-
-    /// The byte index just past the character under the cursor, or `None` at
-    /// the end of the input.
-    fn next_boundary(&self) -> Option<usize> {
-        self.input[self.cursor..]
-            .chars()
-            .next()
-            .map(|c| self.cursor + c.len_utf8())
-    }
-
-    /// Type one character at the cursor.
-    fn insert(&mut self, c: char) {
-        self.input.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-    }
-
-    /// Insert pasted text at the cursor.
+    /// Handle a key the command input has the focus for, and do whatever it
+    /// asks of the session.
     ///
-    /// The prompt is one line, so the newlines a pasted log line or a wrapped
-    /// command brings with it would corrupt the drawing: those become spaces,
-    /// and the other control characters are dropped, leaving one line of text.
-    fn paste(&mut self, text: &str) {
-        let flattened: String = text
-            .chars()
-            .filter_map(|c| match c {
-                '\n' | '\r' | '\t' => Some(' '),
-                c if c.is_control() => None,
-                c => Some(c),
-            })
-            .collect();
-
-        self.input.insert_str(self.cursor, &flattened);
-        self.cursor += flattened.len();
-    }
-
-    /// Delete the character before the cursor, if there is one.
-    fn backspace(&mut self) {
-        if let Some(prev) = self.prev_boundary() {
-            self.input.remove(prev);
-            self.cursor = prev;
-        }
-    }
-
-    /// Delete the character under the cursor, if there is one.
-    fn delete(&mut self) {
-        if self.next_boundary().is_some() {
-            self.input.remove(self.cursor);
-        }
-    }
-
-    /// Move the cursor one character towards the start.
-    fn move_left(&mut self) {
-        if let Some(prev) = self.prev_boundary() {
-            self.cursor = prev;
-        }
-    }
-
-    /// Move the cursor one character towards the end.
-    fn move_right(&mut self) {
-        if let Some(next) = self.next_boundary() {
-            self.cursor = next;
-        }
-    }
-
-    /// Replace the whole prompt, leaving the cursor at the end of it.
-    fn set_input(&mut self, text: String) {
-        self.input = text;
-        self.cursor = self.input.len();
-    }
-
-    /// Hand the typed line to the session, and start a fresh one.
-    ///
-    /// The prompt is cleared first: the session may draw through the view
-    /// while handling the line, and what it draws is the next prompt, not the
-    /// line being run.
-    fn submit(&mut self) {
-        let line = std::mem::take(&mut self.input);
-        self.cursor = 0;
-        // A blank line runs nothing, so it does not take the place above the
-        // prompt either -- pressing enter to look at the screen must not wipe
-        // the line which put it there.
-        if !line.trim().is_empty() {
-            self.previous = line.clone();
-        }
-        // `invalidate` deliberately takes no lock, so handing the session to
-        // itself here cannot deadlock against the guard this holds.
-        self.session().handle_input(&line, self);
-    }
-
-    /// Complete the prompt, asking the session what it could become.
-    fn complete(&mut self) {
-        let candidates = self.session().complete(&self.input);
-        self.complete_with(candidates);
-    }
-
-    /// Act on what the session found: cycle through a list of lines, stand a
-    /// placeholder in the prompt, or leave the prompt alone.
-    ///
-    /// The first candidate of a list is the line as it stands, which the
-    /// prompt is showing already, so the cycle opens on the one after it --
-    /// the first real completion -- and a list of only that one holds nothing
-    /// to show. Cycling still walks over it, so tab comes back round to what
-    /// was typed without the user having to leave the cycle to get there.
-    ///
-    /// A placeholder is not one of several, so there is nothing to cycle
-    /// through and nothing to accept: it goes into the prompt as it stands,
-    /// with the part the user has to write over marked as selected.
-    ///
-    /// Split from [`Tui::complete`] so the tests can supply completions
-    /// without a session which can produce them.
-    fn complete_with(&mut self, completion: Completion) {
-        match completion {
-            // Nothing to offer, which is what an empty list would say too.
-            Completion::None => {}
-            Completion::Suggestions(candidates) => {
-                if candidates.len() < 2 {
-                    return;
-                }
-
-                self.cycle = Some(Cycle {
-                    original: self.input.clone(),
-                    candidates,
-                    index: 1,
-                });
-                self.show_candidate();
+    /// `invalidate` deliberately takes no lock, so handing the session to
+    /// itself here cannot deadlock against the guard this holds.
+    fn handle_prompt_key(&mut self, key: KeyEvent) {
+        match self.prompt.handle_key(key) {
+            Some(Action::Submit(line)) => self.session().handle_input(&line, self),
+            Some(Action::Complete(line)) => {
+                let completion = self.session().complete(&line);
+                self.prompt.complete_with(completion);
             }
-            Completion::Placeholder(line, len) => {
-                self.set_input(line);
-                // Counted off the end, since the placeholder is what was put
-                // after what the user typed, and the cursor goes in front of
-                // it: that is where their own text will land.
-                self.placeholder = len.min(self.input.chars().count());
-                self.cursor = byte_at(&self.input, self.input.chars().count() - self.placeholder);
-            }
-        }
-    }
-
-    /// Drop the placeholder from the prompt, leaving the line the user typed.
-    ///
-    /// The placeholder stands in the prompt only until the next keystroke,
-    /// which replaces it: typing puts the character where it was, and enter
-    /// runs the line without it. Nothing else in the prompt moves, since a
-    /// placeholder is only ever put at the end.
-    fn clear_placeholder(&mut self) {
-        if self.placeholder == 0 {
-            return;
-        }
-
-        // The cursor was left at the front of the placeholder, which is where
-        // the line has to be cut.
-        self.input.truncate(self.cursor);
-        self.placeholder = 0;
-    }
-
-    /// Put the candidate the cycle has reached into the prompt.
-    fn show_candidate(&mut self) {
-        if let Some(cycle) = &self.cycle {
-            let shown = cycle.candidates[cycle.index].clone();
-            // A candidate which finishes a word ends in a space, which is the
-            // completion's until the user types. The first candidate is the
-            // line as it was typed rather than a completion of it, so a space
-            // at the end of that one is the user's own.
-            self.completed_space = cycle.index != 0 && shown.ends_with(' ');
-            self.set_input(shown);
-        }
-    }
-
-    /// Move to the next candidate, or the previous one, wrapping at each end.
-    fn step_cycle(&mut self, forwards: bool) {
-        if let Some(cycle) = &mut self.cycle {
-            let len = cycle.candidates.len();
-            // Stepping back is `+ len - 1` rather than `- 1`, which would
-            // underflow at the first candidate instead of wrapping to the last.
-            cycle.index = if forwards {
-                (cycle.index + 1) % len
-            } else {
-                (cycle.index + len - 1) % len
-            };
-        }
-
-        self.show_candidate();
-    }
-
-    /// Leave the cycle, keeping the candidate on show.
-    fn accept_cycle(&mut self) {
-        self.cycle = None;
-    }
-
-    /// Leave the cycle, putting back what the prompt held before it started.
-    fn cancel_cycle(&mut self) {
-        if let Some(cycle) = self.cycle.take() {
-            self.completed_space = false;
-            self.set_input(cycle.original);
+            Some(Action::Close) => self.session().close(),
+            None => {}
         }
     }
 
@@ -606,7 +357,12 @@ impl Tui {
             frame.render_widget(Paragraph::new(text).block(block).scroll((offset, 0)), area);
         }
 
-        self.draw_input(frame, screen.input);
+        self.prompt.draw(
+            frame,
+            screen.input,
+            self.focus == Focus::Input,
+            &self.shown.borrow().input_message,
+        );
     }
 
     /// Draw whatever the session has rendered into the main panel.
@@ -737,126 +493,12 @@ impl Tui {
             .min(lines.saturating_sub(usize::from(height)));
     }
 
-    fn draw_input(&self, frame: &mut Frame, area: Rect) {
-        // Untitled, like the main panel: the prompt inside it already says what
-        // it is, so the border carries the focus marks alone.
-        let block = panel_block().title(panel_title("", self.focus == Focus::Input));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        if inner.is_empty() {
-            return;
-        }
-
-        let lines = self.input_lines(inner.width);
-        // The prompt is the last line, and the one the user is looking at, so
-        // it is the top of the panel which is given up when there are more
-        // lines than rows.
-        let hidden = lines.len().saturating_sub(usize::from(inner.height));
-        let prompt_row = u16::try_from(lines.len() - hidden - 1).unwrap_or(u16::MAX);
-        let mut text: Vec<Line> = lines[hidden..].iter().map(Line::raw).collect();
-        // A placeholder is drawn as selected text, which is what says it is
-        // there to be written over rather than to be kept. It is at the end
-        // of the prompt, which is the last line and the only one never
-        // wrapped, so the split is a count back from the end of it.
-        if self.placeholder > 0
-            && let Some(line) = lines.last()
-            && let Some(last) = text.last_mut()
-        {
-            let split = byte_at(line, line.chars().count() - self.placeholder);
-            *last = Line::from(vec![
-                Span::raw(&line[..split]),
-                Span::raw(&line[split..]).reversed(),
-            ]);
-        }
-        frame.render_widget(Paragraph::new(text), inner);
-
-        let y = inner.y.saturating_add(prompt_row).min(inner.bottom() - 1);
-
-        if let Some(cycle) = &self.cycle {
-            // Which candidate of how many, against the right edge of the
-            // prompt's own row and drawn last, so that a long candidate runs
-            // under it rather than over it.
-            let index = if cycle.index == 0 {
-                cycle.candidates.len()
-            } else {
-                cycle.index
-            };
-            let indicator = format!("{}/{}", index, cycle.candidates.len());
-            let width = u16::try_from(indicator.chars().count())
-                .unwrap_or(u16::MAX)
-                .min(inner.width);
-            let area = Rect::new(inner.right() - width, y, width, 1);
-            frame.render_widget(Paragraph::new(indicator).right_aligned(), area);
-
-            // No cursor while cycling: the prompt holds a candidate rather
-            // than anything the user typed, so there is nowhere in it to point
-            // at, and leaving the cursor behind would suggest otherwise.
-            return;
-        }
-
-        // Nor while a placeholder is selected. The cursor would sit on the
-        // first character of the selection and invert it back, leaving one
-        // character of the placeholder drawn the other way round from the
-        // rest of it; the selection already says where what is typed will go.
-        if self.placeholder > 0 {
-            return;
-        }
-
-        // Counting characters is only right while the input is narrow enough
-        // to fit and plain enough for one column per character; scrolling and
-        // wide characters are for when the input actually does something.
-        let before = u16::try_from(self.input[..self.cursor].chars().count()).unwrap_or(u16::MAX);
-        let offset = u16::try_from(PROMPT.len())
-            .unwrap_or(u16::MAX)
-            .saturating_add(before);
-        let x = inner.x.saturating_add(offset).min(inner.right() - 1);
-        frame.set_cursor_position((x, y));
-    }
-
-    /// The input panel's lines, top to bottom: the line last run, what the
-    /// session said about it, and the line being typed.
-    ///
-    /// Only the lines which have something in them, so the prompt starts at
-    /// the top of an empty panel and moves down as the lines above it appear;
-    /// the last line is always the prompt.
-    fn input_lines(&self, width: u16) -> Vec<String> {
-        let mut lines = Vec::new();
-
-        if !self.previous.is_empty() {
-            lines.push(format!("{PROMPT}{}", self.previous));
-        }
-
-        let message = &self.shown.borrow().input_message;
-        if !message.is_empty() {
-            // Indented to the width of the prompt rather than given one: the
-            // message is the session talking, not a line the user typed. It is
-            // wrapped in the width left over, so the indent cannot push it past
-            // the panel's edge; `wrap` indents its own continuation lines
-            // again, which sets them apart from the start of the message.
-            let indent = " ".repeat(PROMPT.len());
-            let room = width.saturating_sub(u16::try_from(PROMPT.len()).unwrap_or(u16::MAX));
-            lines.extend(wrap(message, room).lines().map(|l| format!("{indent}{l}")));
-        }
-
-        lines.push(format!("{PROMPT}{}", self.input));
-
-        lines
-    }
-
     fn handle_event(&mut self, event: Event) {
         match event {
             // Terminals which report key repeats and releases would otherwise
             // type each key more than once.
             Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
-            // A paste is not a key press, but it is still the user putting
-            // text in the prompt, so it ends any cycle the way typing does.
-            Event::Paste(text) => {
-                self.accept_cycle();
-                self.clear_placeholder();
-                self.completed_space = false;
-                self.paste(&text);
-            }
+            Event::Paste(text) => self.prompt.take_paste(&text),
             _ => {}
         }
 
@@ -926,7 +568,7 @@ impl Tui {
         }
 
         match self.focus {
-            Focus::Input => self.handle_input_key(key),
+            Focus::Input => self.handle_prompt_key(key),
             Focus::Main => match key.code {
                 KeyCode::Up => self.scroll_main(Scroll::Up),
                 KeyCode::Down => self.scroll_main(Scroll::Down),
@@ -941,75 +583,6 @@ impl Tui {
                 KeyCode::Down => self.scroll_side(true),
                 _ => {}
             },
-        }
-    }
-
-    /// Handle a key while the command input has the focus: everything which
-    /// types, edits, completes or runs the line.
-    fn handle_input_key(&mut self, key: KeyEvent) {
-        // A placeholder is the session's text rather than the user's, and it
-        // lasts until the next key: the keys which put something in the line
-        // put it where the placeholder was, and the ones which do not leave
-        // the line the user typed. Either way it goes before the key is
-        // handled, so nothing has to know it was there.
-        self.clear_placeholder();
-
-        // While cycling, tab and the arrows walk the candidates and esc gives
-        // up on them; every other key takes the candidate on show and then
-        // does what it always does, so cycling never swallows a keystroke.
-        //
-        // Tab is the key which started the cycle, so it is the one the user
-        // presses again to see the next candidate. Without it here it would
-        // take the candidate on show and then ask the session to complete
-        // that, which finds nothing to offer -- the list would never get past
-        // its first entry.
-        if self.cycle.is_some() {
-            match key.code {
-                KeyCode::Up | KeyCode::BackTab => {
-                    self.step_cycle(false);
-                    return;
-                }
-                KeyCode::Down | KeyCode::Tab => {
-                    self.step_cycle(true);
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.cancel_cycle();
-                    return;
-                }
-                _ => self.accept_cycle(),
-            }
-        }
-
-        // The space a completion left at the end of the prompt is only the
-        // completion's until the next key, whatever that key turns out to be.
-        let completed_space = std::mem::take(&mut self.completed_space);
-
-        match key.code {
-            KeyCode::Char(c) => {
-                // The characters which follow a word directly: another space
-                // would be a second one, and punctuation goes tight against
-                // the word it separates or closes.
-                if completed_space
-                    && matches!(c, ' ' | ',' | ':' | ')')
-                    && self.cursor == self.input.len()
-                    && self.input.ends_with(' ')
-                {
-                    self.backspace();
-                }
-                self.insert(c);
-            }
-            KeyCode::Backspace => self.backspace(),
-            KeyCode::Delete => self.delete(),
-            KeyCode::Left => self.move_left(),
-            KeyCode::Right => self.move_right(),
-            KeyCode::Enter => self.submit(),
-            KeyCode::Tab => self.complete(),
-            // Esc reaches the session only once nothing here has a use for it:
-            // a cycle takes it first, above, and closing the side bar is what
-            // is left, as it is from any other panel.
-            KeyCode::Esc => self.session().close(),
-            _ => {}
         }
     }
 }
@@ -1097,8 +670,9 @@ mod tests {
     use ratatui::style::Modifier;
 
     use super::*;
-    use crate::model::Model;
+    use crate::data::model::Model;
     use crate::session::SidebarController;
+    use crate::{input::InputSource, session::Completion};
 
     /// The scrollbar's thumb, as ratatui draws it: what the tests look for to
     /// tell a bar which is there from one which is not.
@@ -1127,10 +701,7 @@ mod tests {
     /// A session which has read nothing, as one started with no input files
     /// and no command line.
     fn session() -> Arc<Mutex<Session>> {
-        Arc::new(Mutex::new(Session::new(
-            crate::InputSource::None,
-            Model::new(),
-        )))
+        Arc::new(Mutex::new(Session::new(InputSource::None, Model::new())))
     }
 
     /// A [`Tui`] over an empty session, and that session, so a test can look at
@@ -1332,24 +903,6 @@ mod tests {
     }
 
     #[test]
-    fn typing_goes_to_the_command_input() {
-        let tui = typed(&[KeyCode::Char('h'), KeyCode::Char('i')]);
-        assert_eq!(tui.input, "hi");
-    }
-
-    #[test]
-    fn backspace_deletes_the_last_character() {
-        let tui = typed(&[KeyCode::Char('h'), KeyCode::Char('i'), KeyCode::Backspace]);
-        assert_eq!(tui.input, "h");
-        assert_eq!(tui.cursor, 1);
-
-        // Backspacing an empty input is not an error.
-        let tui = typed(&[KeyCode::Backspace]);
-        assert_eq!(tui.input, "");
-        assert_eq!(tui.cursor, 0);
-    }
-
-    #[test]
     fn keys_with_nothing_bound_to_them_are_ignored() {
         // `up` is bound only while cycling, and `home` not at all.
         let tui = typed(&[
@@ -1358,94 +911,9 @@ mod tests {
             KeyCode::F(2),
             KeyCode::Home,
         ]);
-        assert_eq!(tui.input, "a");
+        assert_eq!(tui.prompt.input, "a");
         assert!(!tui.terminated());
         assert!(tui.shown.borrow().side_bar.is_none());
-    }
-
-    #[test]
-    fn typing_inserts_at_the_cursor() {
-        let mut tui = tui();
-        type_str(&mut tui, "helo");
-        tui.handle_event(press(KeyCode::Left));
-        type_str(&mut tui, "l");
-
-        assert_eq!(tui.input, "hello");
-        // The typed character pushes the cursor along with it, so the rest of
-        // a word can be typed in without moving right again.
-        assert_eq!(tui.cursor, 4);
-    }
-
-    #[test]
-    fn the_cursor_stops_at_both_ends() {
-        let mut tui = tui();
-        type_str(&mut tui, "hi");
-
-        for _ in 0..5 {
-            tui.handle_event(press(KeyCode::Left));
-        }
-        assert_eq!(tui.cursor, 0);
-
-        for _ in 0..5 {
-            tui.handle_event(press(KeyCode::Right));
-        }
-        assert_eq!(tui.cursor, 2);
-    }
-
-    #[test]
-    fn backspace_and_delete_take_the_characters_either_side_of_the_cursor() {
-        let mut tui = tui();
-        type_str(&mut tui, "abc");
-        tui.handle_event(press(KeyCode::Left));
-
-        // Cursor between `b` and `c`: backspace takes the `b`, delete the `c`.
-        tui.handle_event(press(KeyCode::Backspace));
-        assert_eq!((tui.input.as_str(), tui.cursor), ("ac", 1));
-
-        tui.handle_event(press(KeyCode::Delete));
-        assert_eq!((tui.input.as_str(), tui.cursor), ("a", 1));
-
-        // Delete at the end of the input has nothing to take.
-        tui.handle_event(press(KeyCode::Delete));
-        assert_eq!((tui.input.as_str(), tui.cursor), ("a", 1));
-    }
-
-    #[test]
-    fn editing_moves_a_whole_character_at_a_time() {
-        // The cursor is a byte index, so a character which is more than one
-        // byte would leave it mid-character if it moved by bytes.
-        let mut tui = tui();
-        type_str(&mut tui, "é中");
-        assert_eq!(tui.cursor, 5);
-
-        tui.handle_event(press(KeyCode::Left));
-        assert_eq!(tui.cursor, 2);
-        tui.handle_event(press(KeyCode::Backspace));
-        assert_eq!((tui.input.as_str(), tui.cursor), ("中", 0));
-
-        tui.handle_event(press(KeyCode::Delete));
-        assert_eq!((tui.input.as_str(), tui.cursor), ("", 0));
-    }
-
-    #[test]
-    fn pasted_text_lands_at_the_cursor() {
-        let mut tui = tui();
-        type_str(&mut tui, "ac");
-        tui.handle_event(press(KeyCode::Left));
-        tui.handle_event(Event::Paste("b".to_owned()));
-
-        assert_eq!((tui.input.as_str(), tui.cursor), ("abc", 2));
-    }
-
-    #[test]
-    fn a_paste_is_flattened_onto_the_one_line_of_the_prompt() {
-        // Copying a log line brings its newline along, and the prompt has only
-        // the one line to put it on.
-        let mut tui = tui();
-        tui.handle_event(Event::Paste("one\ntwo\u{7}\n".to_owned()));
-
-        assert_eq!(tui.input, "one two ");
-        assert_eq!(tui.cursor, tui.input.len());
     }
 
     #[test]
@@ -1457,8 +925,8 @@ mod tests {
 
         // Cleared before the session sees the line, so a redraw from inside
         // `handle_input` shows the next prompt rather than the line running.
-        assert_eq!(tui.input, "");
-        assert_eq!(tui.cursor, 0);
+        assert_eq!(tui.prompt.input, "");
+        assert_eq!(tui.prompt.cursor, 0);
         // The line ran, and what it did came back through `invalidate`
         // rather than being read from the session afterwards.
         assert!(session.lock().unwrap().has_sidebar());
@@ -1474,8 +942,8 @@ mod tests {
         tui.handle_event(press(KeyCode::Enter));
         tui.handle_event(press(KeyCode::Tab));
 
-        assert_eq!((tui.input.as_str(), tui.cursor), ("", 0));
-        assert!(tui.cycle.is_none());
+        assert_eq!((tui.prompt.input.as_str(), tui.prompt.cursor), ("", 0));
+        assert!(tui.prompt.cycle.is_none());
         assert!(!session.lock().unwrap().terminated());
     }
 
@@ -1502,7 +970,7 @@ mod tests {
 
         // With the space a finished command word is followed by, so the
         // cursor is past it and ready for an argument.
-        assert_eq!((tui.input.as_str(), tui.cursor), ("help ", 5));
+        assert_eq!((tui.prompt.input.as_str(), tui.prompt.cursor), ("help ", 5));
         let drawn = drawn(&tui, 40, 16);
         assert!(drawn.contains("> help"), "{drawn}");
         assert!(drawn.contains("1/2"), "{drawn}");
@@ -1518,107 +986,14 @@ mod tests {
         type_str(&mut tui, "s");
         tui.handle_event(press(KeyCode::Tab));
 
-        assert_eq!((tui.input.as_str(), tui.cursor), ("search ", 7));
+        assert_eq!(
+            (tui.prompt.input.as_str(), tui.prompt.cursor),
+            ("search ", 7)
+        );
         let drawn = drawn(&tui, 40, 16);
         assert!(drawn.contains("> search"), "{drawn}");
         // Second of three: the line as it stands is the first.
         assert!(drawn.contains("1/3"), "{drawn}");
-    }
-
-    #[test]
-    fn tab_walks_the_candidates_once_a_cycle_is_open() {
-        // Tab is what opened the cycle, so it is what the user presses again
-        // for the next candidate. Taking the one on show and completing that
-        // instead would leave the prompt on the first of them whatever they
-        // pressed.
-        let mut tui = tui();
-        type_str(&mut tui, "s");
-        tui.handle_event(press(KeyCode::Tab));
-        assert_eq!(tui.input, "search ");
-
-        tui.handle_event(press(KeyCode::Tab));
-        assert_eq!(tui.input, "sort ");
-        // Round through the line as it stands, as the arrows go.
-        tui.handle_event(press(KeyCode::Tab));
-        assert_eq!(tui.input, "s");
-        assert!(tui.cycle.is_some());
-    }
-
-    #[test]
-    fn shift_tab_walks_the_candidates_backwards() {
-        // The other way round the list, for the candidate which has just gone
-        // past. Shift is not one of the modifiers which are left alone, so it
-        // arrives here as a key of its own.
-        let mut tui = tui();
-        type_str(&mut tui, "s");
-        tui.handle_event(press(KeyCode::Tab));
-
-        tui.handle_event(press(KeyCode::BackTab));
-        assert_eq!(tui.input, "s");
-        tui.handle_event(press(KeyCode::BackTab));
-        assert_eq!(tui.input, "sort ");
-    }
-
-    #[test]
-    fn the_space_a_completion_left_is_taken_back_by_what_follows_a_word() {
-        // The completion put the space there ready for the next argument, so
-        // a space of the user's own would be a second one.
-        let mut spaced = tui();
-        type_str(&mut spaced, "so");
-        spaced.complete_with(suggestions(&["so", "sort "]));
-        assert_eq!(spaced.input, "sort ");
-        type_str(&mut spaced, " ");
-        assert_eq!((spaced.input.as_str(), spaced.cursor), ("sort ", 5));
-
-        // The punctuation which separates or closes arguments goes straight
-        // against the word rather than a space away from it.
-        for (c, expected) in [(',', "sort,"), (':', "sort:"), (')', "sort)")] {
-            let mut punctuated = tui();
-            type_str(&mut punctuated, "so");
-            punctuated.complete_with(suggestions(&["so", "sort "]));
-            punctuated.handle_event(press(KeyCode::Char(c)));
-            assert_eq!(punctuated.input, expected);
-        }
-    }
-
-    #[test]
-    fn a_space_the_user_typed_is_left_where_it_is() {
-        // Only the completion's own space is taken back: a space the user
-        // typed is part of the line, and a second one after it is theirs too.
-        let mut own = tui();
-        type_str(&mut own, "sort ");
-        type_str(&mut own, ",");
-        assert_eq!(own.input, "sort ,");
-
-        // The space belongs to the completion for one keystroke: a letter
-        // after it makes the rest of the line the user's again.
-        let mut typed_on = tui();
-        typed_on.complete_with(suggestions(&["so", "sort "]));
-        type_str(&mut typed_on, "a,");
-        assert_eq!(typed_on.input, "sort a,");
-
-        // And the first candidate is the line as it was typed, so the space
-        // at the end of that one is not the completion's to take back.
-        let mut cycled = tui();
-        type_str(&mut cycled, "sort ");
-        cycled.complete_with(suggestions(&["sort ", "sort time "]));
-        cycled.handle_event(press(KeyCode::Tab));
-        assert_eq!(cycled.input, "sort ");
-        cycled.handle_event(press(KeyCode::Char(',')));
-        assert_eq!(cycled.input, "sort ,");
-    }
-
-    #[test]
-    fn nothing_to_complete_leaves_the_prompt_alone() {
-        // `Completion::None` is a list with nothing in it by another name:
-        // the prompt keeps what was typed, and there is nothing to cycle.
-        let mut tui = tui();
-        type_str(&mut tui, "xyz");
-        tui.complete_with(Completion::None);
-
-        assert_eq!((tui.input.as_str(), tui.cursor), ("xyz", 3));
-        assert!(tui.cycle.is_none());
-        assert_eq!(tui.placeholder, 0);
     }
 
     #[test]
@@ -1630,7 +1005,7 @@ mod tests {
         type_str(&mut tui, "search");
         tui.handle_event(press(KeyCode::Tab));
 
-        assert_eq!(tui.input, "search <TERM?>");
+        assert_eq!(tui.prompt.input, "search <TERM?>");
         // Selected, every character of it: the cursor is hidden while it is
         // shown, rather than sitting on its first character and inverting
         // that one back.
@@ -1640,7 +1015,7 @@ mod tests {
         assert!(drawn.contains("> search <TERM?>"), "{drawn}");
         // The prompt still knows where what is typed will go, which is in
         // front of the selection rather than after it.
-        assert_eq!(tui.cursor, "search ".len());
+        assert_eq!(tui.prompt.cursor, "search ".len());
     }
 
     #[test]
@@ -1651,7 +1026,7 @@ mod tests {
         type_str(&mut tui, "search");
         tui.handle_event(press(KeyCode::Tab));
 
-        assert!(tui.cycle.is_none());
+        assert!(tui.prompt.cycle.is_none());
         let drawn = drawn(&tui, 40, 16);
         assert!(!drawn.contains("1/1"), "{drawn}");
         assert!(!drawn.contains("2/2"), "{drawn}");
@@ -1666,19 +1041,12 @@ mod tests {
         tui.handle_event(press(KeyCode::Tab));
         type_str(&mut tui, "db");
 
-        assert_eq!((tui.input.as_str(), tui.cursor), ("search db", 9));
-        assert_eq!(tui.placeholder, 0);
+        assert_eq!(
+            (tui.prompt.input.as_str(), tui.prompt.cursor),
+            ("search db", 9)
+        );
+        assert_eq!(tui.prompt.placeholder, 0);
         assert_eq!(selected(&tui, 40, 16), "");
-    }
-
-    #[test]
-    fn a_pasted_line_replaces_the_placeholder_as_typing_does() {
-        let mut tui = tui();
-        type_str(&mut tui, "search");
-        tui.handle_event(press(KeyCode::Tab));
-        tui.handle_event(Event::Paste("db".to_owned()));
-
-        assert_eq!(tui.input, "search db");
     }
 
     #[test]
@@ -1691,108 +1059,12 @@ mod tests {
         tui.handle_event(press(KeyCode::Tab));
         tui.handle_event(press(KeyCode::Enter));
 
-        assert_eq!(tui.previous, "search ");
-        assert_eq!(tui.input, "");
-        assert_eq!(tui.placeholder, 0);
+        assert_eq!(tui.prompt.previous, "search ");
+        assert_eq!(tui.prompt.input, "");
+        assert_eq!(tui.prompt.placeholder, 0);
         // The line ran: a line which had not would have put a caret under it.
         let drawn = drawn(&tui, 40, 16);
         assert!(!drawn.contains('^'), "{drawn}");
-    }
-
-    #[test]
-    fn a_key_which_types_nothing_still_takes_the_placeholder_away() {
-        // The placeholder lasts until the next key, whatever it is: leaving
-        // it up while the user moves around the line would leave text in the
-        // prompt which is not theirs and is no longer about to be replaced.
-        let mut tui = tui();
-        type_str(&mut tui, "search");
-        tui.handle_event(press(KeyCode::Tab));
-        tui.handle_event(press(KeyCode::Left));
-
-        assert_eq!(tui.input, "search ");
-        assert_eq!(tui.placeholder, 0);
-    }
-
-    #[test]
-    fn no_completions_leave_the_prompt_alone() {
-        let mut tui = tui();
-        type_str(&mut tui, "xyz");
-        tui.complete_with(suggestions(&[]));
-
-        assert_eq!((tui.input.as_str(), tui.cursor), ("xyz", 3));
-        assert!(tui.cycle.is_none());
-
-        // The line as it stands and nothing else: a list which holds only
-        // what the prompt is already showing has nothing to offer.
-        tui.complete_with(suggestions(&["xyz"]));
-        assert_eq!((tui.input.as_str(), tui.cursor), ("xyz", 3));
-        assert!(tui.cycle.is_none());
-    }
-
-    #[test]
-    fn a_single_completion_replaces_the_prompt() {
-        let mut tui = tui();
-        type_str(&mut tui, "he");
-        tui.complete_with(suggestions(&["he", "help"]));
-
-        assert_eq!(tui.input, "help");
-        // Ready to keep typing where the completion left off.
-        assert_eq!(tui.cursor, 4);
-        // The cycle stays open on the one completion, so tab goes back to
-        // what was typed without esc having to.
-        tui.handle_event(press(KeyCode::Down));
-        assert_eq!(tui.input, "he");
-    }
-
-    #[test]
-    fn several_completions_are_cycled_through() {
-        let mut tui = tui();
-        type_str(&mut tui, "e");
-        tui.complete_with(suggestions(&["e", "exit", "export", "echo"]));
-        assert_eq!(tui.input, "exit");
-
-        tui.handle_event(press(KeyCode::Down));
-        assert_eq!(tui.input, "export");
-        tui.handle_event(press(KeyCode::Down));
-        assert_eq!(tui.input, "echo");
-
-        // Both directions wrap, and the line as it stands is walked over on
-        // the way round rather than skipped: it is one of the things the user
-        // may want back.
-        tui.handle_event(press(KeyCode::Down));
-        assert_eq!(tui.input, "e");
-        tui.handle_event(press(KeyCode::Down));
-        assert_eq!(tui.input, "exit");
-        tui.handle_event(press(KeyCode::Up));
-        assert_eq!(tui.input, "e");
-    }
-
-    #[test]
-    fn esc_puts_back_what_was_typed_before_the_cycle() {
-        let mut tui = tui();
-        type_str(&mut tui, "e");
-        tui.complete_with(suggestions(&["e", "exit", "export"]));
-        tui.handle_event(press(KeyCode::Down));
-
-        tui.handle_event(press(KeyCode::Esc));
-        assert_eq!((tui.input.as_str(), tui.cursor), ("e", 1));
-        assert!(tui.cycle.is_none());
-    }
-
-    #[test]
-    fn any_other_key_takes_the_candidate_and_is_still_handled() {
-        let mut tui = tui();
-        tui.complete_with(suggestions(&["", "exit", "export"]));
-
-        // The keystroke which ends the cycle is not swallowed by ending it.
-        tui.handle_event(press(KeyCode::Char('!')));
-        assert_eq!(tui.input, "exit!");
-        assert!(tui.cycle.is_none());
-
-        // And the candidate stays put once the cycle is over: esc no longer
-        // has anything to go back to.
-        tui.handle_event(press(KeyCode::Esc));
-        assert_eq!(tui.input, "exit!");
     }
 
     #[test]
@@ -1809,7 +1081,7 @@ mod tests {
         assert!(!session.lock().unwrap().has_sidebar());
         // Closing is all esc does: the line being typed is not the side bar,
         // and is still there to finish.
-        assert_eq!((tui.input.as_str(), tui.cursor), ("help", 4));
+        assert_eq!((tui.prompt.input.as_str(), tui.prompt.cursor), ("help", 4));
     }
 
     #[test]
@@ -1822,11 +1094,12 @@ mod tests {
             text: "the help text",
         }));
         type_str(&mut tui, "e");
-        tui.complete_with(suggestions(&["e", "exit", "export"]));
+        tui.prompt
+            .complete_with(suggestions(&["e", "exit", "export"]));
 
         tui.handle_event(press(KeyCode::Esc));
 
-        assert_eq!(tui.input, "e");
+        assert_eq!(tui.prompt.input, "e");
         assert!(session.lock().unwrap().has_sidebar());
 
         // The cycle is over, so the next esc closes as usual.
@@ -1835,28 +1108,19 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_ends_a_cycle_as_typing_does() {
-        let mut tui = tui();
-        tui.complete_with(suggestions(&["", "exit", "export"]));
-        tui.handle_event(Event::Paste(" now".to_owned()));
-
-        assert_eq!(tui.input, "exit now");
-        assert!(tui.cycle.is_none());
-    }
-
-    #[test]
     fn a_modified_key_does_not_end_a_cycle() {
         // Chords are being kept for commands bound later; ending the cycle on
         // one would make those commands change the prompt as a side effect.
         let mut tui = tui();
-        tui.complete_with(suggestions(&["", "exit", "export"]));
+        tui.prompt
+            .complete_with(suggestions(&["", "exit", "export"]));
         tui.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Char('a'),
             KeyModifiers::ALT,
         )));
 
-        assert_eq!(tui.input, "exit");
-        assert!(tui.cycle.is_some());
+        assert_eq!(tui.prompt.input, "exit");
+        assert!(tui.prompt.cycle.is_some());
     }
 
     #[test]
@@ -1866,7 +1130,7 @@ mod tests {
 
         assert!(tui.terminated());
         // The `c` is not also typed into the command input.
-        assert_eq!(tui.input, "");
+        assert_eq!(tui.prompt.input, "");
     }
 
     #[test]
@@ -1921,7 +1185,7 @@ mod tests {
             tui.handle_event(Event::Key(KeyEvent::new(KeyCode::Enter, modifiers)));
         }
 
-        assert_eq!(tui.input, "");
+        assert_eq!(tui.prompt.input, "");
         assert!(!tui.terminated());
     }
 
@@ -1933,7 +1197,7 @@ mod tests {
             KeyModifiers::SHIFT,
         )));
 
-        assert_eq!(tui.input, "A");
+        assert_eq!(tui.prompt.input, "A");
     }
 
     #[test]
@@ -1947,7 +1211,7 @@ mod tests {
         tui.handle_event(Event::Resize(10, 10));
         tui.handle_event(Event::FocusLost);
 
-        assert_eq!(tui.input, "");
+        assert_eq!(tui.prompt.input, "");
     }
 
     #[test]
@@ -2023,6 +1287,64 @@ mod tests {
     }
 
     #[test]
+    fn tab_walks_the_candidates_once_a_cycle_is_open() {
+        // Tab is what opened the cycle, so it is what the user presses again
+        // for the next candidate. Taking the one on show and completing that
+        // instead would leave the prompt on the first of them whatever they
+        // pressed.
+        let mut tui = tui();
+        type_str(&mut tui, "s");
+        tui.handle_event(press(KeyCode::Tab));
+        assert_eq!(tui.prompt.input, "search ");
+
+        tui.handle_event(press(KeyCode::Tab));
+        assert_eq!(tui.prompt.input, "sort ");
+        // Round through the line as it stands, as the arrows go.
+        tui.handle_event(press(KeyCode::Tab));
+        assert_eq!(tui.prompt.input, "s");
+        assert!(tui.prompt.cycle.is_some());
+    }
+
+    #[test]
+    fn shift_tab_walks_the_candidates_backwards() {
+        // The other way round the list, for the candidate which has just gone
+        // past. Shift is not one of the modifiers which are left alone, so it
+        // arrives here as a key of its own.
+        let mut tui = tui();
+        type_str(&mut tui, "s");
+        tui.handle_event(press(KeyCode::Tab));
+
+        tui.handle_event(press(KeyCode::BackTab));
+        assert_eq!(tui.prompt.input, "s");
+        tui.handle_event(press(KeyCode::BackTab));
+        assert_eq!(tui.prompt.input, "sort ");
+    }
+
+    #[test]
+    fn a_pasted_line_replaces_the_placeholder_as_typing_does() {
+        let mut tui = tui();
+        type_str(&mut tui, "search");
+        tui.handle_event(press(KeyCode::Tab));
+        tui.handle_event(Event::Paste("db".to_owned()));
+
+        assert_eq!(tui.prompt.input, "search db");
+    }
+
+    #[test]
+    fn a_key_which_types_nothing_still_takes_the_placeholder_away() {
+        // The placeholder lasts until the next key, whatever it is: leaving
+        // it up while the user moves around the line would leave text in the
+        // prompt which is not theirs and is no longer about to be replaced.
+        let mut tui = tui();
+        type_str(&mut tui, "search");
+        tui.handle_event(press(KeyCode::Tab));
+        tui.handle_event(press(KeyCode::Left));
+
+        assert_eq!(tui.prompt.input, "search ");
+        assert_eq!(tui.prompt.placeholder, 0);
+    }
+
+    #[test]
     fn typing_reaches_the_command_input_only_while_it_has_the_focus() {
         let (mut tui, session) = bound();
         show_side_bar(&tui, &session, "help", "text");
@@ -2031,14 +1353,14 @@ mod tests {
             tui.focus = focus;
             type_str(&mut tui, "abc");
             tui.handle_event(press(KeyCode::Enter));
-            assert_eq!(tui.input, "", "{focus:?}");
+            assert_eq!(tui.prompt.input, "", "{focus:?}");
             // Nor did the line which was never typed run.
-            assert_eq!(tui.previous, "", "{focus:?}");
+            assert_eq!(tui.prompt.previous, "", "{focus:?}");
         }
 
         tui.focus = Focus::Input;
         type_str(&mut tui, "abc");
-        assert_eq!(tui.input, "abc");
+        assert_eq!(tui.prompt.input, "abc");
     }
 
     #[test]
@@ -2492,10 +1814,11 @@ mod tests {
         // focus is while one is open, so the rows stay where they are.
         let (mut tui, session) = bound();
         show_content(&tui, &session, numbered(20));
-        tui.complete_with(suggestions(&["", "exit", "export"]));
+        tui.prompt
+            .complete_with(suggestions(&["", "exit", "export"]));
 
         tui.handle_event(press(KeyCode::Down));
-        assert_eq!(tui.input, "export");
+        assert_eq!(tui.prompt.input, "export");
         assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
     }
 
@@ -2546,7 +1869,7 @@ mod tests {
         show_table(&tui, &session, &["head"], &[&["content"]]);
         show_side_bar(&tui, &session, "help", "text");
         let mut tui = tui;
-        tui.set_input("hello".to_owned());
+        tui.prompt.set_input("hello".to_owned());
 
         // The padding is inside the block, so it shows up as a column of
         // spaces down each edge rather than as a wider panel.
@@ -2562,7 +1885,7 @@ mod tests {
     #[test]
     fn the_command_input_is_drawn_after_the_prompt() {
         let mut tui = tui();
-        tui.set_input("hello".to_owned());
+        tui.prompt.set_input("hello".to_owned());
 
         assert!(drawn(&tui, 40, 16).contains("> hello"));
     }
@@ -2570,7 +1893,7 @@ mod tests {
     #[test]
     fn the_cursor_follows_the_text_it_is_in() {
         let mut tui = tui();
-        tui.set_input("hello".to_owned());
+        tui.prompt.set_input("hello".to_owned());
         let end = cursor(&tui, 40, 16).expect("the cursor is shown while typing");
 
         tui.handle_event(press(KeyCode::Left));
@@ -2704,7 +2027,8 @@ mod tests {
     #[test]
     fn cycling_shows_which_candidate_of_how_many() {
         let mut tui = tui();
-        tui.complete_with(suggestions(&["", "exit", "export", "echo"]));
+        tui.prompt
+            .complete_with(suggestions(&["", "exit", "export", "echo"]));
 
         let first = drawn(&tui, 40, 16);
         assert!(first.contains("> exit"), "{first}");
@@ -2729,7 +2053,8 @@ mod tests {
         let (mut tui, _session) = bound();
         type_str(&mut tui, "help");
         tui.handle_event(press(KeyCode::Enter));
-        tui.complete_with(suggestions(&["", "exit", "export"]));
+        tui.prompt
+            .complete_with(suggestions(&["", "exit", "export"]));
 
         let drawn = drawn(&tui, 40, 16);
         let row = drawn
@@ -2742,7 +2067,8 @@ mod tests {
     #[test]
     fn cycling_hides_the_cursor() {
         let mut tui = tui();
-        tui.complete_with(suggestions(&["", "exit", "export"]));
+        tui.prompt
+            .complete_with(suggestions(&["", "exit", "export"]));
         assert_eq!(cursor(&tui, 40, 16), None);
 
         // Back once the prompt is the user's own text again.
@@ -2755,7 +2081,8 @@ mod tests {
         // The indicator is placed from the right edge inwards, so a screen
         // narrower than it must not push it off the left one.
         let mut tui = tui();
-        tui.complete_with(suggestions(&["", "exit", "export"]));
+        tui.prompt
+            .complete_with(suggestions(&["", "exit", "export"]));
 
         for width in [1, 2, 3, 4, 5, 40] {
             drawn(&tui, width, 16);
@@ -2767,7 +2094,7 @@ mod tests {
         // Every panel is squeezed to nothing at some point on the way down, and
         // the cursor still has to land somewhere inside the screen.
         let mut tui = tui();
-        tui.set_input("a long command line".to_owned());
+        tui.prompt.set_input("a long command line".to_owned());
 
         let side_bar = (
             // Longer than the panel is wide, so the title is squeezed too.

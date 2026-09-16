@@ -2,8 +2,10 @@ use std::fmt;
 
 use crate::{
     UserError,
-    cmd::args::{ParsedArg, ParsedArgKind, Symbol, is_symbol},
-    model::Column,
+    cmd::{
+        Column,
+        args::{self, ParsedArg, ParsedArgKind, Symbol, is_symbol},
+    },
 };
 
 /// A test an event either passes or fails, written as an atom, or as an
@@ -208,7 +210,12 @@ impl Predicate {
         match args {
             [
                 ParsedArg {
-                    kind: ParsedArgKind::Atom(op, false, _),
+                    kind:
+                        ParsedArgKind::Atom(args::Atom {
+                            text: op,
+                            quoted: false,
+                            ..
+                        }),
                     ..
                 },
                 rest @ ..,
@@ -227,7 +234,9 @@ impl Predicate {
     /// starts again from the loosest binding.
     fn operand(arg: &ParsedArg) -> Result<Predicate, UserError> {
         match &arg.kind {
-            ParsedArgKind::Atom(name, quoted, _) => {
+            ParsedArgKind::Atom(args::Atom {
+                text: name, quoted, ..
+            }) => {
                 // An operator lands here when it is used where a predicate
                 // was expected, and `no column named `>=`` would say the
                 // wrong thing about it. Quoted, the same characters are a
@@ -276,7 +285,12 @@ impl Predicate {
 fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
     // A quoted atom is a string, so `'&'` joins nothing -- it is a value to
     // compare against, in an operator's place.
-    let ParsedArgKind::Atom(op, false, _) = &arg.kind else {
+    let ParsedArgKind::Atom(args::Atom {
+        text: op,
+        quoted: false,
+        ..
+    }) = &arg.kind
+    else {
         return Err(arg.error(format!("expected an operator, found {arg}")));
     };
     let Ok(symbol) = op.parse::<Symbol>();

@@ -1,10 +1,9 @@
 use crate::{
     InputError, UserError,
     cmd::{
-        Command,
+        Column, Command,
         args::{ParsedArg, ParsedArgKind},
     },
-    model::Column,
     session::{Completion, Order, State, ViewState},
 };
 
@@ -42,7 +41,7 @@ fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
     }
 
     let arg = match arg.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a, false, _)) => &a,
+        Some(ParsedArgKind::Atom(a)) if !a.quoted => &a.text,
         // A group reaches here while it is still open, which is what a
         // half-typed one looks like: `sort (time -me`. Each name in a group
         // takes a sign of its own, so the word being finished is completed the
@@ -108,7 +107,9 @@ fn sort(
             view.status
                 .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
         }
-        Some(ParsedArgKind::Atom(arg, _, pos)) => state.sort = vec![parse_sort_column(arg, *pos)?],
+        Some(ParsedArgKind::Atom(a)) => {
+            state.sort = vec![parse_sort_column(&a.text, a.position as usize)?]
+        }
         Some(ParsedArgKind::Group(args)) => {
             // The argument each column was read from is carried along
             // with it, so that the second of two can be pointed at
@@ -116,10 +117,10 @@ fn sort(
             let cols = args
                 .iter()
                 .map(|a| {
-                    let ParsedArgKind::Atom(name, _, p) = &a.kind else {
+                    let ParsedArgKind::Atom(atom) = &a.kind else {
                         return Err(a.error(format!("Unexpected argument: `{a}`")));
                     };
-                    Ok((parse_sort_column(name, *p)?, a))
+                    Ok((parse_sort_column(&atom.text, atom.position as usize)?, a))
                 })
                 .collect::<Result<Vec<((Column, Order), &ParsedArg)>, UserError>>()?;
 
@@ -130,7 +131,7 @@ fn sort(
             }
             state.sort = cols.into_iter().map(|(col, _)| col).collect();
         }
-        Some(p @ ParsedArgKind::Pair(_, _)) => {
+        Some(p @ ParsedArgKind::Pair(_)) => {
             return Err(UserError::Other(format!("Unexpected argument: `{p}`")));
         }
     }
@@ -176,10 +177,11 @@ fn sort_list(columns: &[(Column, Order)]) -> String {
 mod tests {
     use super::*;
     use crate::cmd::args::parse_args;
+    use crate::{data::display::Data, input::InputSource};
 
     /// Run a command with the arguments a typed line would have carried it.
     fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
-        let view_state = ViewState::new(&crate::InputSource::None, crate::display::Data::None);
+        let view_state = ViewState::new(&InputSource::None, Data::None);
         (command.exec)(
             State::default(),
             view_state,

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::Input;
 use crate::Error;
-use crate::json::Event;
+use crate::data::json::Event;
 use crate::unless_errors;
 
 /// Reads events from a fixed set of files, merged into a single sequence.

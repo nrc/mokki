@@ -17,16 +17,105 @@ pub struct ParsedArg {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedArgKind {
-    /// A single word, number, or quoted string. The flag says whether it was
-    /// quoted, which is the only thing left of the quotes: `'level'` is a
-    /// string where `level` is the name of a column. The usize is the starting
-    /// index of the string (not including any quotes) as a character (not byte)
-    /// offset.
-    Atom(String, bool, usize),
+    /// A single word, number, or quoted string; see [`Atom`].
+    Atom(Atom),
     /// A sequence of args delimited by parens.
     Group(Vec<ParsedArg>),
-    /// A colon-separated pair: `name: value`.
-    Pair(String, String),
+    /// A colon-separated pair: `name: value`; see [`Pair`].
+    Pair(Pair),
+}
+
+/// A position or an offset in the line, as an argument stores it.
+///
+/// Saturating rather than wrapping: a line long enough to overflow this is a
+/// line nobody typed, and the last character is a better wrong answer than the
+/// first.
+fn narrow(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
+}
+
+/// A single word, number, or quoted string: one argument with text in it, as
+/// opposed to a group or a pair.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Atom {
+    /// The text, with the quotes around a quoted one left off.
+    pub text: String,
+    /// Whether it was quoted, which is the only thing left of the quotes:
+    /// `'level'` is a string where `level` is the name of a column.
+    pub quoted: bool,
+    /// Where the text starts in the line it was typed in, counted in
+    /// characters rather than bytes so that it lines up with the columns the
+    /// line is drawn in. An opening quote is not part of it, for the same
+    /// reason it is not part of `text`.
+    ///
+    /// `u32` rather than `usize` to keep the argument small -- there is one of
+    /// these per word of every line parsed -- and a line too long to count in
+    /// one is a line nobody typed.
+    pub position: u32,
+}
+
+/// A colon-separated pair: `name: value`.
+///
+/// Kept as the one string the user typed rather than as two: the name, the
+/// colon and whatever space was left around it, and the value. The two
+/// offsets are where the name ends and where the value starts, so the
+/// separator between them is whatever was written there.
+///
+/// A quoted value keeps its text and not its quotes, as a quoted [`Atom`]
+/// does, so the text is what was typed apart from those.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pair {
+    text: String,
+    /// Byte offsets into `text`, not character positions: this is sliced
+    /// rather than pointed at.
+    name_end: u32,
+    value_start: u32,
+}
+
+impl Pair {
+    /// A pair whose name has been read and whose separator is about to be.
+    fn new(name: String) -> Pair {
+        let end = narrow(name.len());
+        Pair {
+            text: name,
+            name_end: end,
+            value_start: end,
+        }
+    }
+
+    /// Take a character which separates the name from the value: the colon,
+    /// or space around it. The value starts after the last of them.
+    fn push_separator(&mut self, c: char) {
+        self.text.push(c);
+        self.value_start = narrow(self.text.len());
+    }
+
+    /// Take a character of the value.
+    fn push_value(&mut self, c: char) {
+        self.text.push(c);
+    }
+
+    /// The name, without the colon which follows it.
+    pub fn name(&self) -> &str {
+        &self.text[..self.name_end as usize]
+    }
+
+    /// The value, without the separator in front of it, and without the
+    /// quotes if it was quoted.
+    pub fn value(&self) -> &str {
+        &self.text[self.value_start as usize..]
+    }
+}
+
+impl ParsedArgKind {
+    /// An atom argument, which is what most of them are.
+    fn atom(text: String, quoted: bool, position: u32) -> ParsedArgKind {
+        ParsedArgKind::Atom(Atom {
+            text,
+            quoted,
+            position,
+        })
+    }
 }
 
 impl ParsedArg {
@@ -50,7 +139,7 @@ impl ParsedArg {
             // At least one character wide, since a caret of no width points at
             // nothing at all -- `''` is an atom of no text, and an error about
             // it still has to be shown somewhere.
-            ParsedArgKind::Atom(s, _, position) => Some((*position, s.chars().count().max(1))),
+            ParsedArgKind::Atom(a) => Some((a.position as usize, a.text.chars().count().max(1))),
             ParsedArgKind::Group(_) | ParsedArgKind::Pair(..) => None,
         }
     }
@@ -77,7 +166,7 @@ impl fmt::Display for ParsedArg {
 impl fmt::Display for ParsedArgKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParsedArgKind::Atom(s, _, _) => write!(f, "atomic argument: `{s}`"),
+            ParsedArgKind::Atom(a) => write!(f, "atomic argument: `{}`", a.text),
             ParsedArgKind::Group(args) => {
                 f.write_str("grouped argument: `(")?;
                 for (i, a) in args.iter().enumerate() {
@@ -88,7 +177,7 @@ impl fmt::Display for ParsedArgKind {
                 }
                 f.write_str(")`")
             }
-            ParsedArgKind::Pair(n, s) => write!(f, "named argument: `{n}: {s}`"),
+            ParsedArgKind::Pair(p) => write!(f, "named argument: `{}: {}`", p.name(), p.value()),
         }
     }
 }
@@ -175,8 +264,8 @@ pub(crate) fn shift_positions(args: Vec<ParsedArg>, offset: usize) -> Vec<Parsed
     args.into_iter()
         .map(|a| ParsedArg {
             kind: match a.kind {
-                ParsedArgKind::Atom(s, quoted, position) => {
-                    ParsedArgKind::Atom(s, quoted, position + offset)
+                ParsedArgKind::Atom(a) => {
+                    ParsedArgKind::atom(a.text, a.quoted, a.position.saturating_add(narrow(offset)))
                 }
                 ParsedArgKind::Group(g) => ParsedArgKind::Group(shift_positions(g, offset)),
                 // A pair carries no position to move.
@@ -240,9 +329,9 @@ pub(super) fn parse_args_and_positions(
     // them does, except the space this parser adds after the end of the input
     // to finish whatever was still being typed.
     macro_rules! push {
-        ($n:ident : $s:ident) => {
+        (pair $p:ident) => {
             let arg = ParsedArg {
-                kind: ParsedArgKind::Pair($n, $s),
+                kind: ParsedArgKind::Pair($p),
                 closed: closes,
             };
             match state_stack.last_mut() {
@@ -250,7 +339,7 @@ pub(super) fn parse_args_and_positions(
                 None => {
                     // A pair is typed from its name, which is where the `:`
                     // was remembered from.
-                    positions.push(pair_pos);
+                    positions.push(pair_pos as usize);
                     result.push(arg);
                 }
                 _ => unreachable!(),
@@ -258,7 +347,7 @@ pub(super) fn parse_args_and_positions(
         };
         ($s:ident, $q:expr, $p:expr) => {
             let arg = ParsedArg {
-                kind: ParsedArgKind::Atom($s, $q, $p),
+                kind: ParsedArgKind::atom($s, $q, $p),
                 closed: closes,
             };
             match state_stack.last_mut() {
@@ -267,7 +356,7 @@ pub(super) fn parse_args_and_positions(
                     // An atom's own position leaves the opening quote out;
                     // the quote was typed, so it is part of the argument for
                     // anything which means to replace the whole of it.
-                    positions.push(if $q { $p - 1 } else { $p });
+                    positions.push(if $q { $p - 1 } else { $p } as usize);
                     result.push(arg);
                 }
                 _ => unreachable!(),
@@ -296,13 +385,13 @@ pub(super) fn parse_args_and_positions(
         match state {
             None => match c {
                 c if c.is_alphanumeric() => {
-                    state = Some(ParsedArgKind::Atom(c.to_string(), false, i));
+                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
                 '+' | '-' => {
-                    state = Some(ParsedArgKind::Atom(c.to_string(), false, i));
+                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
                 c if is_symbol(c) => {
-                    state = Some(ParsedArgKind::Atom(c.to_string(), false, i));
+                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
                 '(' => {
                     state_stack.push(ParsedArgKind::Group(Vec::new()));
@@ -317,7 +406,7 @@ pub(super) fn parse_args_and_positions(
                     // ignore ws
                 }
                 '\'' | '"' => {
-                    state = Some(ParsedArgKind::Atom(String::new(), true, i + 1));
+                    state = Some(ParsedArgKind::atom(String::new(), true, narrow(i + 1)));
                     quoted = Some(c);
                     quote_pos = i;
                 }
@@ -330,11 +419,15 @@ pub(super) fn parse_args_and_positions(
                     .into());
                 }
             },
-            Some(ParsedArgKind::Atom(mut s, was_quoted, pos)) => match c {
+            Some(ParsedArgKind::Atom(Atom {
+                text: mut s,
+                quoted: was_quoted,
+                position: pos,
+            })) => match c {
                 '\'' | '"' => match quoted {
                     None => {
                         push!(s, was_quoted, pos);
-                        state = Some(ParsedArgKind::Atom(String::new(), true, i + 1));
+                        state = Some(ParsedArgKind::atom(String::new(), true, narrow(i + 1)));
                         quoted = Some(c);
                         quote_pos = i;
                     }
@@ -345,18 +438,20 @@ pub(super) fn parse_args_and_positions(
                             state = None;
                         } else {
                             s.push(c);
-                            state = Some(ParsedArgKind::Atom(s, was_quoted, pos));
+                            state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                         }
                     }
                     _ => unreachable!(),
                 },
                 c if quoted.is_some() => {
                     s.push(c);
-                    state = Some(ParsedArgKind::Atom(s, was_quoted, pos));
+                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                 }
                 ':' => {
                     pair_pos = pos;
-                    state = Some(ParsedArgKind::Pair(s, String::new()));
+                    let mut p = Pair::new(s);
+                    p.push_separator(c);
+                    state = Some(ParsedArgKind::Pair(p));
                 }
                 '(' => {
                     push!(s, was_quoted, pos);
@@ -375,21 +470,21 @@ pub(super) fn parse_args_and_positions(
                 // needed.
                 c if is_symbol(c) && !s.ends_with(is_symbol) => {
                     push!(s, was_quoted, pos);
-                    state = Some(ParsedArgKind::Atom(c.to_string(), false, i));
+                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
                 // A sign begins a word here for the reason it begins one at
                 // the start of an argument: `time>-1` is `time`, `>`, `-1`.
                 c if s.ends_with(is_symbol) && (c.is_alphanumeric() || c == '+' || c == '-') => {
                     push!(s, was_quoted, pos);
-                    state = Some(ParsedArgKind::Atom(c.to_string(), false, i));
+                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
                 c if is_symbol(c) => {
                     s.push(c);
-                    state = Some(ParsedArgKind::Atom(s, was_quoted, pos));
+                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                 }
                 c if c.is_alphanumeric() => {
                     s.push(c);
-                    state = Some(ParsedArgKind::Atom(s, was_quoted, pos));
+                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                 }
                 // `.` carries on a word -- a number, a version, a dotted name
                 // -- but it starts neither a word nor a run of symbols, so
@@ -397,7 +492,7 @@ pub(super) fn parse_args_and_positions(
                 // argument.
                 '.' if !s.ends_with(is_symbol) => {
                     s.push(c);
-                    state = Some(ParsedArgKind::Atom(s, was_quoted, pos));
+                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                 }
                 c if c.is_whitespace() || c == ',' => {
                     push!(s, was_quoted, pos);
@@ -413,61 +508,63 @@ pub(super) fn parse_args_and_positions(
                 }
             },
             Some(ParsedArgKind::Group(_)) => unreachable!(),
-            Some(ParsedArgKind::Pair(n, mut s)) => match c {
+            Some(ParsedArgKind::Pair(mut p)) => match c {
                 '\'' | '"' => match quoted {
                     None => {
-                        if s.is_empty() {
+                        if p.value().is_empty() {
                             quoted = Some(c);
                             quote_pos = i;
-                            state = Some(ParsedArgKind::Pair(n, s));
+                            state = Some(ParsedArgKind::Pair(p));
                         } else {
-                            push!(n: s);
-                            state = Some(ParsedArgKind::Atom(String::new(), true, i + 1));
+                            push!(pair p);
+                            state = Some(ParsedArgKind::atom(String::new(), true, narrow(i + 1)));
                             quoted = Some(c);
                             quote_pos = i;
                         }
                     }
                     Some(q @ '\'' | q @ '"') => {
                         if c == q {
-                            push!(n: s);
+                            push!(pair p);
                             quoted = None;
                             state = None;
                         } else {
-                            s.push(c);
-                            state = Some(ParsedArgKind::Pair(n, s));
+                            p.push_value(c);
+                            state = Some(ParsedArgKind::Pair(p));
                         }
                     }
                     _ => unreachable!(),
                 },
                 c if quoted.is_some() => {
-                    s.push(c);
-                    state = Some(ParsedArgKind::Pair(n, s));
+                    p.push_value(c);
+                    state = Some(ParsedArgKind::Pair(p));
                 }
                 // The value is one atom, and a run of symbols is one atom,
                 // so `n: >=` is a pair -- but the word after that run is the
                 // next argument rather than more of the value.
-                c if is_symbol(c) && (s.is_empty() || s.ends_with(is_symbol)) => {
-                    s.push(c);
-                    state = Some(ParsedArgKind::Pair(n, s));
+                c if is_symbol(c) && (p.value().is_empty() || p.value().ends_with(is_symbol)) => {
+                    p.push_value(c);
+                    state = Some(ParsedArgKind::Pair(p));
                 }
                 c if is_symbol(c) => {
-                    push!(n: s);
-                    state = Some(ParsedArgKind::Atom(c.to_string(), false, i));
+                    push!(pair p);
+                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
-                c if s.ends_with(is_symbol) && (c.is_alphanumeric() || c == '+' || c == '-') => {
-                    push!(n: s);
-                    state = Some(ParsedArgKind::Atom(c.to_string(), false, i));
+                c if p.value().ends_with(is_symbol)
+                    && (c.is_alphanumeric() || c == '+' || c == '-') =>
+                {
+                    push!(pair p);
+                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
                 c if c.is_alphanumeric() => {
-                    s.push(c);
-                    state = Some(ParsedArgKind::Pair(n, s));
+                    p.push_value(c);
+                    state = Some(ParsedArgKind::Pair(p));
                 }
-                '.' if !s.ends_with(is_symbol) => {
-                    s.push(c);
-                    state = Some(ParsedArgKind::Pair(n, s));
+                '.' if !p.value().ends_with(is_symbol) => {
+                    p.push_value(c);
+                    state = Some(ParsedArgKind::Pair(p));
                 }
                 '(' => {
-                    if s.is_empty() {
+                    if p.value().is_empty() {
                         return Err(InputError::new(
                             i,
                             1,
@@ -475,23 +572,25 @@ pub(super) fn parse_args_and_positions(
                         )
                         .into());
                     } else {
-                        push!(n: s);
+                        push!(pair p);
                         state_stack.push(ParsedArgKind::Group(Vec::new()));
                         paren_stack.push(i);
                         state = None;
                     }
                 }
-                ')' if !state_stack.is_empty() && !s.is_empty() => {
-                    push!(n: s);
+                ')' if !state_stack.is_empty() && !p.value().is_empty() => {
+                    push!(pair p);
                     push!();
                     state = None;
                 }
                 c if c.is_whitespace() || c == ',' => {
-                    if s.is_empty() {
-                        // ignore ws
-                        state = Some(ParsedArgKind::Pair(n, s));
+                    if p.value().is_empty() {
+                        // Space between the colon and the value is part of
+                        // the separator rather than part of either side.
+                        p.push_separator(c);
+                        state = Some(ParsedArgKind::Pair(p));
                     } else {
-                        push!(n: s);
+                        push!(pair p);
                         state = None;
                     }
                 }
@@ -512,8 +611,8 @@ pub(super) fn parse_args_and_positions(
     // have closed.
     if let Some(ParsedArgKind::Pair(..)) = state {
         return Err(InputError::new(
-            pair_pos,
-            end - pair_pos,
+            pair_pos as usize,
+            end - pair_pos as usize,
             "Expected an atom (quoted or unquoted) after `:`, found end of arguments".to_owned(),
         )
         .into());
@@ -586,7 +685,7 @@ mod tests {
         args.into_iter()
             .map(|a| ParsedArg {
                 kind: match a.kind {
-                    ParsedArgKind::Atom(s, q, _) => ParsedArgKind::Atom(s, q, 0),
+                    ParsedArgKind::Atom(a) => ParsedArgKind::atom(a.text, a.quoted, 0),
                     ParsedArgKind::Group(g) => ParsedArgKind::Group(normalized(g)),
                     p @ ParsedArgKind::Pair(..) => p,
                 },
@@ -601,16 +700,27 @@ mod tests {
     }
 
     fn atom(s: &str) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::Atom(s.to_owned(), false, 0))
+        ParsedArg::closed(ParsedArgKind::atom(s.to_owned(), false, 0))
     }
 
     /// The same atom, written with quotes around it.
     fn quoted(s: &str) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::Atom(s.to_owned(), true, 0))
+        ParsedArg::closed(ParsedArgKind::atom(s.to_owned(), true, 0))
     }
 
-    fn pair(name: &str, value: &str) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::Pair(name.to_owned(), value.to_owned()))
+    /// A pair, written as it was typed: name, colon, whatever space was left
+    /// around it, and value. A quoted value is written without its quotes,
+    /// since those are not kept.
+    fn pair(text: &str) -> ParsedArg {
+        let colon = text.find(':').expect("a pair is written with a colon");
+        let after = &text[colon + 1..];
+        let value_start = text.len() - after.trim_start().len();
+
+        ParsedArg::closed(ParsedArgKind::Pair(Pair {
+            text: text.to_owned(),
+            name_end: narrow(colon),
+            value_start: narrow(value_start),
+        }))
     }
 
     fn group(args: Vec<ParsedArg>) -> ParsedArg {
@@ -732,7 +842,7 @@ mod tests {
         // case, not an edge one.
         assert_eq!(args("one"), [atom("one")]);
         assert_eq!(args("a b"), [atom("a"), atom("b")]);
-        assert_eq!(args("n: v"), [pair("n", "v")]);
+        assert_eq!(args("n: v"), [pair("n: v")]);
     }
 
     #[test]
@@ -902,7 +1012,7 @@ mod tests {
             fn walk(args: &[ParsedArg], out: &mut Vec<(String, usize)>) {
                 for a in args {
                     match &a.kind {
-                        ParsedArgKind::Atom(s, _, p) => out.push((s.clone(), *p)),
+                        ParsedArgKind::Atom(a) => out.push((a.text.clone(), a.position as usize)),
                         ParsedArgKind::Group(g) => walk(g, out),
                         ParsedArgKind::Pair(..) => {}
                     }
@@ -1015,21 +1125,42 @@ mod tests {
     #[test]
     fn a_colon_makes_a_pair_of_the_words_around_it() {
         // With or without the space after it: the colon is the separator.
-        assert_eq!(args("n: v"), [pair("n", "v")]);
-        assert_eq!(args("n:v"), [pair("n", "v")]);
+        assert_eq!(args("n: v"), [pair("n: v")]);
+        assert_eq!(args("n:v"), [pair("n:v")]);
     }
 
     #[test]
     fn a_pair_value_may_be_quoted() {
-        assert_eq!(args("n: 'a b'"), [pair("n", "a b")]);
-        assert_eq!(args("n:'a b'"), [pair("n", "a b")]);
+        assert_eq!(args("n: 'a b'"), [pair("n: a b")]);
+        assert_eq!(args("n:'a b'"), [pair("n:a b")]);
+    }
+
+    #[test]
+    fn a_pair_reads_back_the_two_sides_of_its_text() {
+        // The text is the argument as it was typed, so whatever was written
+        // between the two sides is in it and in neither of them -- however
+        // much of it there was.
+        let ParsedArgKind::Pair(p) = &args("n:   v")[0].kind else {
+            panic!("`n:   v` is a pair");
+        };
+        assert_eq!(p.name(), "n");
+        assert_eq!(p.value(), "v");
+        assert_eq!(p.text, "n:   v");
+
+        // A quoted value keeps its text and not its quotes, so the text is
+        // what was typed apart from those.
+        let ParsedArgKind::Pair(p) = &args("n: 'a b'")[0].kind else {
+            panic!("`n: 'a b'` is a pair");
+        };
+        assert_eq!(p.value(), "a b");
+        assert_eq!(p.text, "n: a b");
     }
 
     #[test]
     fn a_pair_ends_at_its_value() {
         // The word after the value is an argument of its own, not more value.
-        assert_eq!(args("n: v w"), [pair("n", "v"), atom("w")]);
-        assert_eq!(args("a n: v b"), [atom("a"), pair("n", "v"), atom("b")]);
+        assert_eq!(args("n: v w"), [pair("n: v"), atom("w")]);
+        assert_eq!(args("a n: v b"), [atom("a"), pair("n: v"), atom("b")]);
     }
 
     #[test]
@@ -1051,12 +1182,12 @@ mod tests {
     #[test]
     fn a_pair_value_may_be_a_run_of_symbols() {
         // A value is one atom, and the run is one atom.
-        assert_eq!(args("n: >="), [pair("n", ">=")]);
-        assert_eq!(args("n:>="), [pair("n", ">=")]);
+        assert_eq!(args("n: >="), [pair("n: >=")]);
+        assert_eq!(args("n:>="), [pair("n:>=")]);
         // And it ends where the next argument starts, with or without the
         // whitespace which would have separated them.
-        assert_eq!(args("n:>=2"), [pair("n", ">="), atom("2")]);
-        assert_eq!(args("n:v>=2"), [pair("n", "v"), atom(">="), atom("2")]);
+        assert_eq!(args("n:>=2"), [pair("n:>="), atom("2")]);
+        assert_eq!(args("n:v>=2"), [pair("n:v"), atom(">="), atom("2")]);
     }
 
     #[test]
@@ -1081,7 +1212,7 @@ mod tests {
     fn a_group_holds_whatever_the_line_around_it_holds() {
         assert_eq!(
             args("(n: v 'a b')"),
-            [group(vec![pair("n", "v"), quoted("a b")])]
+            [group(vec![pair("n: v"), quoted("a b")])]
         );
     }
 

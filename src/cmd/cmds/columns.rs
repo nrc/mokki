@@ -1,10 +1,9 @@
 use crate::{
     InputError, UserError,
     cmd::{
-        Command,
-        args::{ParsedArg, ParsedArgKind},
+        Column, Command,
+        args::{Atom, ParsedArg, ParsedArgKind},
     },
-    model::Column,
     session::{Completion, State, ViewState},
 };
 
@@ -43,7 +42,7 @@ fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
     }
 
     let arg = match arg.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a, false, _)) => &a,
+        Some(ParsedArgKind::Atom(a)) if !a.quoted => &a.text,
         // A group reaches here while it is still open, which is what a
         // half-typed one looks like: `columns (time me`. The names in a group
         // carry no sign -- `(+time)` is not a set of columns -- so only the
@@ -94,9 +93,13 @@ fn columns(
             ));
         }
         Some(arg) => match &arg.kind {
-            ParsedArgKind::Atom(name, _, pos) => match name.chars().next() {
+            ParsedArgKind::Atom(Atom {
+                text: name,
+                position: pos,
+                ..
+            }) => match name.chars().next() {
                 Some('+') => {
-                    let col: Column = parse_column(&name[1..], pos + 1)?;
+                    let col: Column = parse_column(&name[1..], *pos as usize + 1)?;
                     if !state.columns.contains(&col) {
                         state.columns.push(col);
                     } else {
@@ -104,7 +107,7 @@ fn columns(
                     }
                 }
                 Some('-') => {
-                    let col: Column = parse_column(&name[1..], pos + 1)?;
+                    let col: Column = parse_column(&name[1..], *pos as usize + 1)?;
                     if !state.columns.contains(&col) {
                         return Err(arg.error(format!("Column not displayed: {col}")));
                     } else {
@@ -129,15 +132,15 @@ fn columns(
                 let cols = cols
                     .iter()
                     .map(|a| {
-                        let ParsedArgKind::Atom(name, _, p) = &a.kind else {
+                        let ParsedArgKind::Atom(atom) = &a.kind else {
                             return Err(a.error(format!("Unexpected argument: {a}")));
                         };
-                        parse_column(name, *p)
+                        parse_column(&atom.text, atom.position as usize)
                     })
                     .collect::<Result<Vec<Column>, UserError>>()?;
                 state.columns = cols;
             }
-            ParsedArgKind::Pair(_, _) => {
+            ParsedArgKind::Pair(_) => {
                 return Err(arg.error(format!("Unexpected argument: {arg}")));
             }
         },
@@ -168,10 +171,11 @@ fn column_list(columns: &[Column]) -> String {
 mod tests {
     use super::*;
     use crate::cmd::args::parse_args;
+    use crate::{data::display::Data, input::InputSource};
 
     /// Run a command with the arguments a typed line would have carried it.
     fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
-        let view_state = ViewState::new(&crate::InputSource::None, crate::display::Data::None);
+        let view_state = ViewState::new(&InputSource::None, Data::None);
         (command.exec)(
             State::default(),
             view_state,

@@ -1,17 +1,28 @@
 use std::{
-    fmt,
     mem::take,
     sync::{Arc, Mutex},
 };
 
 use crate::{
-    Error, InputSource, Options, UserError,
-    cmd::{Dispatcher, predicate::Predicate},
-    display,
-    input::Input,
-    model::{Column, Model},
+    Error, Options, UserError,
+    cmd::Column,
+    cmd::{
+        Dispatcher,
+        parse::{parse, parse_for_completion},
+        predicate::Predicate,
+    },
+    data::{display, model::Model},
+    input::{Input, InputSource},
     tui::Tui,
 };
+
+mod history;
+mod view;
+
+pub use view::{View, ViewState};
+
+use history::{History, HistoryFrame};
+use view::StatusMessage;
 
 pub struct Runtime {
     view: Box<dyn View>,
@@ -55,7 +66,7 @@ impl Session {
     pub(crate) fn new(input: InputSource, model: Model) -> Self {
         let state = State::default();
         Session {
-            view_state: ViewState::new(&input, model.render(&state)),
+            view_state: ViewState::new(&input, display::render(&model, &state)),
             state,
             history: History::new(input),
             model,
@@ -126,7 +137,7 @@ impl Session {
     }
 
     pub fn handle_input(&mut self, input: &str, view: &dyn View) {
-        let command = match crate::cmd::parse(input) {
+        let command = match parse(input) {
             // A blank line runs nothing, but pressing enter at an empty
             // prompt is how the user says they have read what the status bar
             // is telling them: it is what takes the message away.
@@ -165,7 +176,7 @@ impl Session {
             Ok((state, view_state)) => {
                 self.view_state = view_state;
                 self.view_state.status.update_from_state(&state);
-                self.view_state.content = self.model.render(&state);
+                self.view_state.content = display::render(&self.model, &state);
                 self.state = state;
                 view.invalidate(&self.view_state);
             }
@@ -182,8 +193,10 @@ impl Session {
                     }
                     None => {
                         self.state = State::default();
-                        self.view_state =
-                            ViewState::new(&self.history.input, self.model.render(&self.state));
+                        self.view_state = ViewState::new(
+                            &self.history.input,
+                            display::render(&self.model, &self.state),
+                        );
                     }
                 }
                 self.fail(e, view);
@@ -218,7 +231,7 @@ impl Session {
     }
 
     pub fn complete(&mut self, input: &str) -> Completion {
-        let parsed = match crate::cmd::parse_for_completion(input) {
+        let parsed = match parse_for_completion(input) {
             Ok(Some(parsed)) => parsed,
             Ok(None) => return Completion::None,
             Err(e) => {
@@ -236,11 +249,12 @@ impl Session {
             .map_err(|e| e.shift(parsed.name_position))
         {
             Ok(c) => c,
-            Err(UserError::InputError(e)) if e.suggestions.is_some() => {
+            Err(UserError::InputError(e)) if !e.suggestions.is_empty() => {
                 // Each name the word could have been, put back in the line
                 // in place of the word, behind the line as it stands.
-                let prefix: String = input.chars().take(e.position).collect();
-                let suffix: String = input.chars().skip(e.position + e.len).collect();
+                let (position, len) = e.span();
+                let prefix: String = input.chars().take(position).collect();
+                let suffix: String = input.chars().skip(position + len).collect();
                 // A word at the end of the line is finished by naming it, so
                 // it is followed by the space its arguments come after. One
                 // with the rest of a line behind it is already followed by
@@ -249,10 +263,10 @@ impl Session {
                 return Completion::Suggestions(
                     [input.to_owned()]
                         .into_iter()
+                        // Past the label, which says how to read the list
+                        // rather than being one of the things in it.
                         .chain(
-                            e.suggestions
-                                .unwrap()
-                                .1
+                            e.suggestions[1..]
                                 .iter()
                                 .map(|s| format!("{prefix}{s}{trailing}{suffix}")),
                         )
@@ -298,38 +312,6 @@ impl Completion {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct History {
-    input: InputSource,
-    states: Vec<HistoryFrame>,
-    // todo abandoned forks
-}
-
-impl History {
-    fn new(input: InputSource) -> Self {
-        History {
-            input,
-            states: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct HistoryFrame {
-    state: State,
-    view_state: PersistedViewState,
-    user_input: String,
-}
-
-impl HistoryFrame {
-    fn new(state: State, view_state: PersistedViewState, user_input: String) -> Self {
-        HistoryFrame {
-            state,
-            view_state,
-            user_input,
-        }
-    }
-}
 #[derive(Debug, Clone)]
 pub struct State {
     pub columns: Vec<Column>,
@@ -391,158 +373,6 @@ const DEFAULT_SORT_COLUMNS: [(Column, Order); 2] = [
     (Column::Span, Order::Ascending),
 ];
 
-#[derive(Default)]
-pub struct ViewState {
-    pub content: display::Data,
-    pub status: Status,
-    pub input_message: String,
-    pub side_bar: Option<Box<dyn SidebarController>>,
-
-    shown_init_sidebar_msg: bool,
-    pub terminate: bool,
-}
-
-#[derive(Debug, Clone)]
-struct PersistedViewState {
-    shown_init_sidebar_msg: bool,
-    message: StatusMessage,
-}
-
-impl ViewState {
-    pub(crate) fn new(input: &InputSource, content: display::Data) -> Self {
-        ViewState {
-            content,
-            status: Status {
-                input: input.to_string(),
-                summary: String::new(),
-                message: StatusMessage::Init,
-            },
-            input_message: String::new(),
-            side_bar: None,
-
-            shown_init_sidebar_msg: false,
-            terminate: false,
-        }
-    }
-
-    fn from_persisted(
-        input: &InputSource,
-        model: &Model,
-        state: &State,
-        view_state: PersistedViewState,
-    ) -> Self {
-        let mut status = Status {
-            input: input.to_string(),
-            summary: String::new(),
-            message: view_state.message,
-        };
-        status.update_from_state(state);
-        ViewState {
-            content: model.render(state),
-            status,
-            input_message: String::new(),
-            side_bar: None,
-
-            shown_init_sidebar_msg: view_state.shown_init_sidebar_msg,
-            terminate: false,
-        }
-    }
-
-    fn persisted(&self) -> PersistedViewState {
-        PersistedViewState {
-            shown_init_sidebar_msg: self.shown_init_sidebar_msg,
-            message: self.status.message.clone(),
-        }
-    }
-
-    pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
-        self.side_bar = Some(sidebar);
-        if !self.shown_init_sidebar_msg {
-            self.status.message = StatusMessage::InitSidebar;
-            self.shown_init_sidebar_msg = true;
-        }
-    }
-
-    fn hide_sidebar(&mut self) {
-        self.side_bar = None;
-        self.status.message = StatusMessage::None;
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Status {
-    input: String,
-    summary: String,
-    message: StatusMessage,
-}
-
-impl Status {
-    pub fn title(&self) -> String {
-        "Sawmill".to_owned()
-    }
-
-    pub fn display(&self) -> String {
-        let mut result = self.summary.clone();
-        result.push_str("\n  <- ");
-        result.push_str(&self.input);
-        result.push('\n');
-        result.push_str(&self.message.to_string());
-
-        result
-    }
-
-    pub fn set_message(&mut self, msg: String) {
-        self.message = StatusMessage::Text(msg);
-    }
-
-    fn update_from_state(&mut self, state: &State) {
-        self.summary = match (&state.filter, &state.search) {
-            (None, None) => "Showing all events".to_owned(),
-            (Some(p), None) => format!("Filter: {p}"),
-            (None, Some(t)) => format!("Search: \"{t}\""),
-            (Some(p), Some(t)) => format!("Search: \"{t}\"; filter: {p}"),
-        };
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-enum StatusMessage {
-    #[default]
-    None,
-    Init,
-    InitSidebar,
-    Text(String),
-    Error(String),
-}
-
-impl fmt::Display for StatusMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StatusMessage::None => Ok(()),
-            StatusMessage::Init => write!(
-                f,
-                "Type `help` for help with commands, <ctrl> + `c` to exit"
-            ),
-            StatusMessage::InitSidebar => write!(f, "<esc> to hide side bar"),
-            StatusMessage::Text(s) => f.write_str(s),
-            StatusMessage::Error(s) => write!(f, "** Error: {s} **"),
-        }
-    }
-}
-
-/// Whatever displays a [`Session`] and takes the user's input for it.
-///
-/// A view is constructed around the session it will drive, which it is given as
-/// an `Arc<Mutex<..>>` rather than a borrow: it holds the session for as long as
-/// it runs, and everything it does to it needs `&mut`.
-pub trait View {
-    /// Tell the view that the state it is drawing has changed.
-    fn invalidate(&self, state: &ViewState);
-
-    /// Display the session until it terminates, taking over the terminal.
-    fn run(&mut self) -> Result<(), Error>;
-}
-
 /// The contents of the side bar, and what typing does while it is shown.
 ///
 /// `Send`, as everything reachable from a [`Session`] has to be: the session is
@@ -558,7 +388,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::model::Model;
+    use crate::data::model::Model;
 
     /// A view which records what it is shown, so a session can be driven
     /// without a terminal.

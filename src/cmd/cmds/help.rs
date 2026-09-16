@@ -4,7 +4,7 @@ use crate::{
     UserError,
     cmd::{
         Command,
-        args::{ParsedArg, ParsedArgKind},
+        args::{Atom, ParsedArg, ParsedArgKind},
         cmds::COMMANDS,
         lookup_cmd,
     },
@@ -32,7 +32,7 @@ fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
     }
 
     let arg = match arg.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a, false, _)) => &a,
+        Some(ParsedArgKind::Atom(a)) if !a.quoted => &a.text,
         None => "",
         _ => return Completion::None,
     };
@@ -57,7 +57,7 @@ fn show_help(
     let sidebar = match args.first() {
         Some(
             arg @ ParsedArg {
-                kind: ParsedArgKind::Atom(n, _, _),
+                kind: ParsedArgKind::Atom(Atom { text: n, .. }),
                 ..
             },
         ) => {
@@ -144,11 +144,12 @@ fn help_msg() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{data::display::Data, input::InputSource};
 
     /// Run a command against the state of a session which has read nothing, as
     /// the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
-        let view_state = ViewState::new(&crate::InputSource::None, crate::display::Data::None);
+        let view_state = ViewState::new(&InputSource::None, Data::None);
         (command.exec)(State::default(), view_state, Vec::new()).unwrap()
     }
 
@@ -156,7 +157,7 @@ mod tests {
     fn a_word_which_names_no_command_is_pointed_at() {
         // `help` is handed the name as an argument rather than as the command
         // word, so the position is the argument's own.
-        let view_state = ViewState::new(&crate::InputSource::None, crate::display::Data::None);
+        let view_state = ViewState::new(&InputSource::None, Data::None);
         let args = crate::cmd::args::parse_args("zzz").unwrap();
         let Err(error) = show_help(State::default(), view_state, args) else {
             panic!("`zzz` names no command");

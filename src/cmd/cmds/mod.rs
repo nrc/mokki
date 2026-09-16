@@ -55,7 +55,7 @@ fn complete_column_group(
     // nothing after it at all is the same case with nothing to keep.
     let (typed, done) = match group.split_last() {
         Some((last, rest)) if !last.closed => match &last.kind {
-            ParsedArgKind::Atom(a, false, _) => (a.as_str(), rest),
+            ParsedArgKind::Atom(a) if !a.quoted => (a.text.as_str(), rest),
             _ => return Completion::None,
         },
         Some(_) => ("", group),
@@ -64,10 +64,15 @@ fn complete_column_group(
 
     let mut prefix = "(".to_owned();
     for arg in done {
-        let ParsedArgKind::Atom(name, false, _) = &arg.kind else {
+        let ParsedArgKind::Atom(name) = &arg.kind else {
             return Completion::None;
         };
-        prefix.push_str(name);
+        // A quoted name is text rather than a column, as it is for the atom
+        // still being typed above.
+        if name.quoted {
+            return Completion::None;
+        }
+        prefix.push_str(&name.text);
         prefix.push(' ');
     }
 

@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use super::Input;
-use crate::json::Event;
+use crate::data::json::Event;
 use crate::{Error, unless_errors};
 
 /// Runs a command and reads events from its output as they arrive.
