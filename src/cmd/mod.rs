@@ -93,9 +93,19 @@ impl Dispatcher {
     }
 }
 
-/// Every command a typed word could name, as a prefix of a name or an alias.
+/// Every command a typed word names when a line is run; see
+/// [`Command::matches`].
 fn matching_cmds(cmd: &str) -> Vec<&Command> {
     COMMANDS.iter().filter(|c| c.matches(cmd)).collect()
+}
+
+/// Every command a typed word could be finished into, which is the question
+/// tab asks; see [`Command::completion_matches`].
+fn completion_cmds(cmd: &str) -> Vec<&Command> {
+    COMMANDS
+        .iter()
+        .filter(|c| c.completion_matches(cmd))
+        .collect()
 }
 
 fn lookup_cmd(cmd: &str) -> Result<&Command, UserError> {
@@ -120,7 +130,7 @@ fn lookup_cmd(cmd: &str) -> Result<&Command, UserError> {
 /// runs `help`, and it is also the start of `history`, so tab has both of them
 /// to offer -- the user may be one letter into either.
 fn lookup_cmd_for_completion(cmd: &str) -> Result<&Command, UserError> {
-    match matching_cmds(cmd).as_slice() {
+    match completion_cmds(cmd).as_slice() {
         [command] => Ok(command),
         [] => Err(no_such_cmd(cmd)),
         matched => Err(ambiguous_cmd(cmd, matched)),
@@ -146,6 +156,28 @@ fn ambiguous_cmd(cmd: &str, matched: &[&Command]) -> UserError {
         names,
     )
     .into()
+}
+
+/// Whether `text` is the one character `c` and nothing else.
+fn is_only(text: &str, c: char) -> bool {
+    let mut chars = text.chars();
+    chars.next() == Some(c) && chars.next().is_none()
+}
+
+/// Put quotes around a piece of text, for the history's record of a line typed
+/// as a shorthand character.
+///
+/// Single quotes unless the text has one in it, in which case double: there is
+/// no way to escape a quote, so the one which is not in the text is the one
+/// which can go around it. Text with both in it is quoted singly and does not
+/// read back as one argument -- there is no spelling of it which would, and
+/// what the history keeps is a record rather than a line to be run again.
+fn quote(text: &str) -> String {
+    if text.contains('\'') && !text.contains('"') {
+        format!("\"{text}\"")
+    } else {
+        format!("'{text}'")
+    }
 }
 
 /// Squeeze every run of whitespace down to one space, and take the whitespace
@@ -212,6 +244,7 @@ pub struct Command {
     /// of the history altogether: it neither adds a frame nor moves a walk
     /// through the frames already there.
     historic: bool,
+    shorthand: Shorthand,
     exec: CmdFn,
     complete_arg: &'static dyn Fn(usize, Option<&ParsedArg>) -> Completion,
 }
@@ -238,6 +271,21 @@ impl Command {
     /// `sort (time)`. The prompt's own list of lines is untouched -- up and
     /// down there walk what the user typed, spelling and spacing and all.
     pub fn canonical(&self, parsed: &ParsedCmd, input: &str) -> String {
+        // A line typed as a shorthand character is written out as what the
+        // character stood for: the name, and the quotes which kept the rest of
+        // the line together. The text inside them is left exactly as it was --
+        // squeezing the spaces out of a search term would record a line which
+        // searches for something else.
+        if self.named_by_shorthand(parsed) {
+            let rest: String = input.chars().skip(parsed.name_position + 1).collect();
+            let rest = rest.trim();
+            return if rest.is_empty() {
+                self.name.to_owned()
+            } else {
+                format!("{} {}", self.name, quote(rest))
+            };
+        }
+
         // Past the command word, which is replaced by the name: the rest of
         // the line is the arguments, wherever the word was typed in it.
         let typed = parsed.name.chars().count();
@@ -254,10 +302,59 @@ impl Command {
         }
     }
 
+    /// The character which stands for this command at the front of a line,
+    /// for the one kind of shorthand which has one.
+    pub(crate) fn shorthand_char(&self) -> Option<char> {
+        match self.shorthand {
+            Shorthand::SingleQuotedArg(c) => Some(c),
+            Shorthand::Abbrev | Shorthand::None => None,
+        }
+    }
+
+    /// Whether a parsed line named this command by its shorthand character
+    /// rather than by a word.
+    ///
+    /// There is no command word in such a line: the character stands for the
+    /// name and for the quotes around everything after it, which is why the
+    /// line is neither completed nor written back out like any other.
+    fn named_by_shorthand(&self, parsed: &ParsedCmd) -> bool {
+        self.shorthand_char()
+            .is_some_and(|c| is_only(&parsed.name, c))
+    }
+
     /// Whether a typed word names this command, as a prefix of its name or of
     /// any of its aliases.
+    ///
+    /// A command which has no shorthand answers to its whole name or a whole
+    /// alias and to nothing shorter: `clear` throws the session away, and `cl`
+    /// is a word somebody is more likely to be halfway through typing than an
+    /// ask for it -- it runs `close`, which does have a shorthand. Tab still
+    /// finishes `cl` into either of them; see [`Command::completion_matches`].
     fn matches(&self, typed: &str) -> bool {
-        self.name.starts_with(typed) || self.aliases.iter().any(|a| a.starts_with(typed))
+        // The shorthand character is a name of its own: `` ` `` is `search`,
+        // however much of the line comes after it.
+        if self.shorthand_char().is_some_and(|c| is_only(typed, c)) {
+            return true;
+        }
+        match self.shorthand {
+            Shorthand::Abbrev | Shorthand::SingleQuotedArg(_) => {
+                self.name.starts_with(typed) || self.aliases.iter().any(|a| a.starts_with(typed))
+            }
+            Shorthand::None => self.is_named(typed),
+        }
+    }
+
+    /// Whether a typed word could be finished into this command's name or one
+    /// of its aliases.
+    ///
+    /// Tab is asking what the user might be typing rather than what the line
+    /// means now, and a command with no shorthand is as much a word they may
+    /// be partway through as any other: a name which cannot be run short can
+    /// still be finished.
+    fn completion_matches(&self, typed: &str) -> bool {
+        self.shorthand_char().is_some_and(|c| is_only(typed, c))
+            || self.name.starts_with(typed)
+            || self.aliases.iter().any(|a| a.starts_with(typed))
     }
 
     /// Whether a typed word is the whole of this command's name or of one of
@@ -296,6 +393,13 @@ impl Command {
     /// be left to get back to it. It is not a completion, which is why the
     /// cycle starts at the one after it.
     pub fn completions(&self, parsed: &ParsedCmd, input: &str) -> Completion {
+        // Nothing to finish in a line typed as a shorthand character: there is
+        // no word to spell out, and everything after it is text the user is
+        // writing rather than an argument to be guessed at.
+        if self.named_by_shorthand(parsed) {
+            return Completion::None;
+        }
+
         let mut result = vec![input.to_owned()];
         if parsed.args.is_empty() {
             // The command word, while the line still ends in it: what comes
@@ -358,6 +462,26 @@ impl Command {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Shorthand {
+    #[default]
+    Abbrev,
+    None,
+    SingleQuotedArg(char),
+}
+
+impl Shorthand {
+    /// The same as the derived `Default`, and callable where that is not: a
+    /// command is built in a `const fn`, which cannot reach a trait method.
+    ///
+    /// An inherent function of this name is what `Shorthand::default()` finds,
+    /// so the commands are written the way anything else would be. The two
+    /// must give back the same variant, which is what the test below is for.
+    const fn default() -> Shorthand {
+        Shorthand::Abbrev
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +540,15 @@ mod tests {
         for name in ["tim", "times", "Time", "TIME", " time", "time "] {
             assert!(name.parse::<Column>().is_err(), "`{name}`");
         }
+    }
+
+    #[test]
+    fn the_two_ways_of_asking_for_the_default_shorthand_agree() {
+        // `Shorthand::default()` reaches the inherent function rather than the
+        // trait's, since a command is built in a `const fn` and cannot call a
+        // trait method; the `#[default]` variant is the same one, and has to
+        // stay the same one.
+        assert_eq!(Shorthand::default(), <Shorthand as Default>::default());
     }
 
     #[test]
@@ -783,6 +916,87 @@ mod tests {
     }
 
     #[test]
+    fn a_shorthand_character_names_its_command_on_its_own() {
+        // The character is a name: `` ` `` is `search`, and the rest of the
+        // line is the term rather than more of the name.
+        assert_eq!(lookup_cmd("`").unwrap().name, "search");
+        assert_eq!(lookup_cmd_for_completion("`").unwrap().name, "search");
+    }
+
+    #[test]
+    fn a_shorthand_line_is_kept_as_the_command_and_a_quoted_argument() {
+        // What the character stood for, written out: the history is a list of
+        // what the session did, and what this line did was search.
+        assert_eq!(canonical("`foo bar"), "search 'foo bar'");
+        assert_eq!(canonical("  `foo bar  "), "search 'foo bar'");
+        // The text inside the quotes is left exactly as it was: squeezing the
+        // spaces out of a term would record a line which searches for
+        // something else.
+        assert_eq!(canonical("`a  b"), "search 'a  b'");
+        // A term with a quote in it is written with the other kind, since
+        // there is no way to escape one.
+        assert_eq!(canonical("`it's here"), "search \"it's here\"");
+        // Nothing after the character is the command alone, which is how a
+        // search is dropped.
+        assert_eq!(canonical("`"), "search");
+    }
+
+    #[test]
+    fn a_shorthand_line_has_nothing_to_complete() {
+        // There is no word to spell out, and what follows the character is the
+        // user's own text rather than an argument to be guessed at.
+        assert_eq!(completion("`foo"), Completion::None);
+        assert_eq!(completion("`"), Completion::None);
+    }
+
+    #[test]
+    fn no_two_commands_share_a_shorthand_character() {
+        // The character is matched before anything else, so one shared by two
+        // commands would make the second unreachable by it -- and a character
+        // which could start a name would take lines away from that name.
+        let chars = || COMMANDS.iter().filter_map(Command::shorthand_char);
+        for (i, c) in chars().enumerate() {
+            assert!(!chars().take(i).any(|other| other == c), "duplicate `{c}`");
+            assert!(!c.is_alphanumeric(), "`{c}` could start a name");
+            assert!(!c.is_whitespace(), "`{c}` is not a character to type");
+        }
+    }
+
+    #[test]
+    fn a_command_with_no_shorthand_is_only_run_by_its_whole_name() {
+        // `clear` throws the session's state away, so a word which is only the
+        // start of it is not an ask for it: `cl` and `cle` are words a user is
+        // more likely to be in the middle of typing.
+        assert_eq!(lookup_cmd("clear").unwrap().name, "clear");
+        // `cl` starts `close` as well, which does run short, so it is not
+        // ambiguous -- it reaches the one command which answers to it.
+        assert_eq!(lookup_cmd("cl").unwrap().name, "close");
+        // And `cle` reaches nothing at all, since `close` does not start with
+        // it: a word which names no command is a word to finish, not a guess
+        // to make.
+        let Err(error) = lookup_cmd("cle") else {
+            panic!("`cle` is only the start of `clear`");
+        };
+        assert_eq!(error.message(), "no command matches `cle`");
+    }
+
+    #[test]
+    fn a_command_with_no_shorthand_is_still_completed_from_a_prefix() {
+        // Tab asks what the user might be typing rather than what the line
+        // means now, so a name which cannot be run short is still finished.
+        assert_eq!(completions("cle"), ["cle", "clear "]);
+        assert_eq!(completions("clea"), ["clea", "clear "]);
+        // `cl` could become either of them, which is the same answer tab gives
+        // for any word two commands start with.
+        let Err(UserError::InputError(e)) = lookup_cmd_for_completion("cl") else {
+            panic!("`cl` is the start of two commands");
+        };
+        let suggestions = e.suggestion_line().expect("the commands it could be");
+        assert!(suggestions.contains("clear"), "{suggestions}");
+        assert!(suggestions.contains("close"), "{suggestions}");
+    }
+
+    #[test]
     fn a_whole_alias_is_still_completed_to_the_longer_names_it_starts() {
         // Running `h` is settled -- it is `help` -- but a user pressing tab is
         // asking what they might be typing, and `history` is still one of the
@@ -810,8 +1024,11 @@ mod tests {
             panic!("the word is in the line: {error:?}");
         };
         let suggestions = e.suggestion_line().expect("the commands it could be");
-        for command in &COMMANDS {
+        for command in COMMANDS.iter().filter(|c| c.shorthand == Shorthand::Abbrev) {
             assert!(suggestions.contains(command.name), "{suggestions}");
         }
+        // Not the ones which answer only to their whole name: the word does
+        // not reach them, so they are not what it could have been.
+        assert!(!suggestions.contains("clear"), "{suggestions}");
     }
 }

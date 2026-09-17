@@ -24,6 +24,7 @@ impl Command {
 COMMAND: a command to provide detailed help for",
             signature: "help [COMMAND]",
             historic: false,
+            shorthand: crate::cmd::Shorthand::default(),
             exec: &show_help,
             complete_arg: &complete_arg,
         }

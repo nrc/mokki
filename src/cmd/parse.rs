@@ -1,6 +1,9 @@
 use crate::{
     UserError,
-    cmd::args::{self, ParsedArg},
+    cmd::{
+        args::{self, ParsedArg},
+        cmds::COMMANDS,
+    },
 };
 
 /// Read a line the user has finished typing as a command, or `None` when there
@@ -23,6 +26,13 @@ pub fn parse(input: &str) -> Result<Option<ParsedCmd>, UserError> {
 /// The same, for a line as far as it has been typed: an argument the user is
 /// still in the middle of comes back open.
 fn parse_partial(input: &str) -> Result<Option<ParsedCmd>, UserError> {
+    // Before the line is read as words, since a line which opens with a
+    // shorthand character has none: the character is the command, and the rest
+    // of the line is one argument whatever is written in it.
+    if let Some(parsed) = shorthand(input) {
+        return Ok(Some(parsed));
+    }
+
     let rest = input.trim_start();
     // What was cut off the front before the arguments were parsed: the spaces
     // the line was indented by, and the word the user typed for the command.
@@ -86,6 +96,51 @@ pub fn parse_for_completion(input: &str) -> Result<Option<ParsedCmd>, UserError>
     Ok(Some(parsed))
 }
 
+/// A line which opens with the character a command has for a shorthand: that
+/// command, with everything after the character as one quoted argument.
+///
+/// `` `foo bar `` is `search 'foo bar'`. The character stands for the name and
+/// for the quotes, so a term with spaces, quotes or parens in it can be typed
+/// without any of it being read as arguments -- which is the whole of what the
+/// shorthand is for.
+///
+/// Nothing after the character is no argument rather than an empty one: `` ` ``
+/// on its own is `search`, which is how a search is cleared.
+fn shorthand(input: &str) -> Option<ParsedCmd> {
+    let rest = input.trim_start();
+    let first = rest.chars().next()?;
+    COMMANDS
+        .iter()
+        .find(|c| c.shorthand_char() == Some(first))?;
+
+    // The whitespace is taken off both ends of what is left: what is inside
+    // the term is kept exactly -- that is what the quotes are for -- but a
+    // space typed before or after it is not part of what was meant.
+    let after = &rest[first.len_utf8()..];
+    let text = after.trim();
+    let mut args = Vec::new();
+    let mut arg_positions = Vec::new();
+    if !text.is_empty() {
+        // Where the text starts, counted in characters for the caret under it
+        // and in bytes for the line a completion would slice.
+        let text_start = input.len() - after.len() + (after.len() - after.trim_start().len());
+        args.push(ParsedArg::shorthand_atom(
+            text,
+            input[..text_start].chars().count(),
+        ));
+        // The argument starts at the character rather than at the text, as a
+        // quoted argument starts at its quote: the character is the quote.
+        arg_positions.push(input.len() - rest.len());
+    }
+
+    Some(ParsedCmd {
+        name: first.to_string(),
+        name_position: input.chars().count() - rest.chars().count(),
+        args,
+        arg_positions,
+    })
+}
+
 /// Where the character at `position` starts, in bytes.
 ///
 /// Positions are counted in characters, which is what the caret under the line
@@ -123,6 +178,59 @@ mod tests {
         for typed in ["", "   ", "\t "] {
             assert!(parse(typed).unwrap().is_none(), "{typed:?}");
         }
+    }
+
+    /// The one atom a shorthand line parses to, with where it is in the line.
+    fn shorthand_arg(input: &str) -> Option<(String, bool, usize)> {
+        let parsed = parse(input).unwrap().unwrap();
+        assert_eq!(parsed.name, "`", "{input:?}");
+        match parsed.args.first().map(|a| (&a.kind, a.closed)) {
+            Some((ParsedArgKind::Atom(a), closed)) => {
+                assert!(closed, "{input:?}");
+                Some((a.text.clone(), a.quoted, a.position as usize))
+            }
+            Some(_) => panic!("a shorthand line is one atom: {input:?}"),
+            None => None,
+        }
+    }
+
+    #[test]
+    fn a_line_which_opens_with_a_shorthand_character_is_one_quoted_argument() {
+        // Everything after the character, kept as it was typed: quotes, parens
+        // and spaces in it are text rather than arguments, which is what the
+        // shorthand is for.
+        assert_eq!(
+            shorthand_arg("`foo bar"),
+            Some(("foo bar".to_owned(), true, 1))
+        );
+        assert_eq!(
+            shorthand_arg("`a (b) 'c' d:e"),
+            Some(("a (b) 'c' d:e".to_owned(), true, 1))
+        );
+        // The spaces inside it are text as well -- only the ones around it go.
+        assert_eq!(
+            shorthand_arg("`  a  b  "),
+            Some(("a  b".to_owned(), true, 3))
+        );
+    }
+
+    #[test]
+    fn a_shorthand_character_with_nothing_after_it_is_the_command_alone() {
+        // `search` with no argument drops the search, which is what a user who
+        // has typed the character and changed their mind has asked for.
+        assert_eq!(shorthand_arg("`"), None);
+        assert_eq!(shorthand_arg("`   "), None);
+    }
+
+    #[test]
+    fn a_shorthand_line_is_positioned_in_the_whole_line() {
+        // The indent counts, as it does for a line with a command word: the
+        // caret is drawn against the line, and the argument starts at the
+        // character which stands for its quote.
+        let parsed = parse("  `foo").unwrap().unwrap();
+        assert_eq!(parsed.name_position, 2);
+        assert_eq!(parsed.arg_positions, [2]);
+        assert_eq!(shorthand_arg("  `foo"), Some(("foo".to_owned(), true, 3)));
     }
 
     /// Where each of a line's arguments starts, groups flattened.

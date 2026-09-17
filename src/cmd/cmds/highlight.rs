@@ -14,6 +14,7 @@ impl Command {
             help: "TODO",
             signature: "highlight",
             historic: true,
+            shorthand: crate::cmd::Shorthand::default(),
             exec: &highlight,
             complete_arg: &super::no_args_complete,
         }

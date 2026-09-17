@@ -31,6 +31,7 @@ Available columns:
 ",
             signature: "columns [+COL | -COL | (COL,*)]",
             historic: true,
+            shorthand: crate::cmd::Shorthand::default(),
             exec: &columns,
             complete_arg: &complete_arg,
         }

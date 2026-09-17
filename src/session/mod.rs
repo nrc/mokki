@@ -863,6 +863,25 @@ mod tests {
     }
 
     #[test]
+    fn a_name_which_cannot_be_run_short_is_still_offered_by_tab() {
+        // Two questions, two answers: `cle` runs nothing -- `clear` answers
+        // only to its whole name -- while tab still finishes it, since what
+        // the user is typing is plainly `clear`.
+        let (ran, _) = handle("cle");
+        assert_eq!(
+            ran.view_state.input_message,
+            "^^^ - no command matches `cle`"
+        );
+
+        let mut session = session();
+        assert_eq!(session.complete("cle").suggestions(), ["cle", "clear "]);
+        assert_eq!(
+            session.complete("cl").suggestions(),
+            ["cl", "clear ", "close "]
+        );
+    }
+
+    #[test]
     fn a_half_typed_group_is_completed_rather_than_reported() {
         // A line with a group still open does not parse, which is the error
         // the prompt has to complete through: it is what every group looks
@@ -974,6 +993,21 @@ mod tests {
             "{}",
             session.view_state.status.display()
         );
+    }
+
+    #[test]
+    fn a_shorthand_character_runs_its_command_on_the_rest_of_the_line() {
+        // End to end: `` `foo bar `` is `search 'foo bar'`, spaces and all,
+        // and the history says so.
+        let (session, _) = handle("`foo bar");
+        assert_eq!(session.state.search.as_deref(), Some("foo bar"));
+        assert_eq!(session.history.frames[0].user_input, "search 'foo bar'");
+        assert_eq!(session.view_state.input_message, "");
+
+        // Including the characters which would otherwise be read as arguments:
+        // the term is quoted by the character which named the command.
+        let (session, _) = handle("`(a b) 'c'");
+        assert_eq!(session.state.search.as_deref(), Some("(a b) 'c'"));
     }
 
     #[test]

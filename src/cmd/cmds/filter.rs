@@ -59,6 +59,7 @@ A quoted string is always a string, not a column or number.
 ",
             signature: "filter [PREDICATE]",
             historic: true,
+            shorthand: crate::cmd::Shorthand::default(),
             exec: &filter,
             complete_arg: &complete_arg,
         }

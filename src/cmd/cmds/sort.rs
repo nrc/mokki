@@ -30,6 +30,7 @@ Available columns:
   ",
             signature: "sort [[+|-]?COL | ([+|-]?COL,*)]",
             historic: true,
+            shorthand: crate::cmd::Shorthand::default(),
             exec: &sort,
             complete_arg: &complete_arg,
         }

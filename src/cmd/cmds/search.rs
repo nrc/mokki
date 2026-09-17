@@ -40,16 +40,19 @@ impl Command {
         Command {
             name: "search",
             aliases: &[],
-            help: "Search all data of events.
+            help: "(`) Search all data of all events.
 
 TERM: the text to search for (optionally quoted).
 
 Shows any event with the search term in any column (shown or not).
 
 With no argument, drops the search term and shows all events.
+
+Backtick (`) is a shorthand for search. The rest of the input is treated as the search term.
 ",
             signature: "search [TERM]",
             historic: true,
+            shorthand: crate::cmd::Shorthand::SingleQuotedArg('`'),
             exec: &search,
             complete_arg: &complete_arg,
         }

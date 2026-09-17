@@ -119,6 +119,21 @@ impl ParsedArgKind {
 }
 
 impl ParsedArg {
+    /// The whole of a line after a command's shorthand character, as one atom.
+    ///
+    /// Quoted, though no quotes were typed: the character stands for them, so
+    /// the text is kept exactly as it is rather than read as arguments; see
+    /// [`Shorthand::SingleQuotedArg`](crate::cmd::Shorthand::SingleQuotedArg).
+    ///
+    /// Open, as the last argument of a line still being typed is -- `parse`
+    /// closes it, as it closes the last argument of any line.
+    pub(crate) fn shorthand_atom(text: &str, position: usize) -> ParsedArg {
+        ParsedArg {
+            kind: ParsedArgKind::atom(text.to_owned(), true, narrow(position)),
+            closed: false,
+        }
+    }
+
     /// An argument which the line goes on past, as every argument but the last
     /// one of a half-typed line does.
     pub(crate) fn closed(kind: ParsedArgKind) -> ParsedArg {
