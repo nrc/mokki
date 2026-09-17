@@ -7,16 +7,19 @@ or from a command's output as it runs.
 ## Commands
 
 ```
-cargo test                       # 211 tests
+cargo test                       # 531 tests
 cargo clippy --all-targets
 cargo +nightly fmt
 cargo run -- -f a.log b.log      # read files
 cargo run -- cargo build         # run a command, read its logs
 cargo run -- -s session.json -f a.log
+cargo run -- -f test-data/mock.log   # a thousand events to play with
 ```
 
 The TUI needs a real terminal; run under a pipe it exits with `error: terminal: ...`.
-To drive it non-interactively, spawn it under a pty (Python's `pty.fork`).
+To drive it non-interactively, spawn it under a pty (Python's `pty.fork`), write the
+keys into it and read the screen back -- typing faster than it redraws interleaves the
+characters, so leave a beat between lines.
 
 ## Architecture
 
@@ -26,18 +29,30 @@ Data flows one way:
 input (files, or a command's stdout+stderr)
   -> json::Event    deserialized 1:1 from tracing's output, one per line
   -> model::Model   interned, cross-linked, ordered by time
+  -> session        State (what to show) + View state (what is on the screen)
   -> tui            the screen
 ```
+
+A typed line goes the other way: the TUI hands it to the `Session`, which parses it,
+finds its `Command`, and runs it. A command is given the `State` and the `ViewState`
+and gives them back; it never sees the `Session`, so anything it needs done to the
+session itself -- walking the history, clearing it -- it asks for by leaving a mark on
+the `ViewState` for `handle_input` to act on.
 
 | module | what it holds |
 | --- | --- |
 | `main.rs` | clap `Args`, converted into `Options`. Nothing else. |
-| `lib.rs` | `Options` and its `validate`, then `run_tui`. |
-| `json.rs` | `Event`, `Span`, `Level`: the wire format. Every field is `Option` because the JSON formatter gates each one behind a builder flag. |
-| `model.rs` | `Model`: events, spans, source files and directories, threads. |
+| `lib.rs` | `Options` and its `validate`, `parse_input`, then `run_tui`. |
+| `errors.rs` | `Error`, `UserError` and `InputError`: a failure which ends the program, a line the user has to be told about, and where in that line it was. |
+| `data/json.rs` | `Event`, `Span`, `Level`: the wire format. Every field is `Option` because the JSON formatter gates each one behind a builder flag. |
+| `data/model.rs` | `Model`: events, spans, source files and directories, threads. |
+| `data/filter.rs` | Reading a `Predicate` and a search term against an event, and ordering two events by a column. |
+| `data/display.rs` | `render`: a `Model` and a `State` into the `Table` the main panel draws. |
 | `input/` | The `Input` trait; `FileInput` (reread from disk) and `CommandInput` (`sh -c`, a reader thread per pipe). |
-| `tui/` | `Tui` state and event loop, in `mod.rs`; `Screen` layout and the panel block in `screen.rs`; line wrapping in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. |
-| `session/`, `run.rs` | Empty stubs. |
+| `cmd/` | `Command` and the `Dispatcher` which finds one, in `mod.rs`; a line into a `ParsedCmd` in `parse.rs`; its arguments in `args.rs`; `filter`'s grammar in `predicate.rs`. |
+| `cmd/cmds/` | One file per command, each an `impl Command` block and the function it runs. `COMMANDS` in `cmds/mod.rs` is the list, and the order the help prints them in. |
+| `session/` | `Session`, `State` and the `SidebarController` trait in `mod.rs`; `ViewState`, the `View` trait and the status bar in `view.rs`; the frames a command can be walked back through in `history.rs`. |
+| `tui/` | `Tui` state and event loop, in `mod.rs`; the command input in `prompt.rs`; `Screen` layout and the panel block in `screen.rs`; line fitting in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. |
 
 Worth knowing before touching `model.rs`:
 
@@ -50,15 +65,52 @@ Worth knowing before touching `model.rs`:
   `binary_search_by`), never sorted afterwards -- events can arrive out of order and
   a span's `first_time` can move earlier after it has been placed.
 
+Worth knowing before touching commands:
+
+- A typed word finds its command by prefix, on the name or on any alias, so `se` is
+  `search` and `q` is `exit` via `quit`. A word which is a whole name or alias is not
+  ambiguous however many longer names start with it: `h` runs `help` though `history`
+  and `highlight` begin with it. Completion asks the other question -- what the user
+  might be typing -- so it offers all three.
+- `Command::historic` says whether running it puts a frame in the history. The
+  commands which leave the session showing what it was showing (`help`, `history`,
+  `exit`, `show`, `clear`) are left out, and a walk through the frames stays where it
+  is when one of them runs.
+
+Worth knowing before touching the history:
+
+- A frame holds the state as it was *before* its own line ran, so the line which left
+  the session in a frame's state is the line of the frame before it
+  (`History::input_into`). The side bar and the indicator above the prompt both show
+  it that way round, so a line and the summary under it are two halves of one thing.
+- Entries are numbered back from the newest: 0 is the state the session is in now, 1
+  is the frame the last command ran from. The side bar keeps no selection of its own;
+  it reads `History::current_index` on every refresh, so the arrows in the panel and
+  shift-and-an-arrow at the prompt are one walk.
+- The history keeps the canonical line -- the command's own name, the spacing
+  squeezed (`Command::canonical`) -- while the prompt keeps what the user typed. They
+  are two different lists.
+
+Worth knowing before touching the side panel:
+
+- A `SidebarController` says what it is: whether it takes the focus as it opens,
+  whether its lines are wrapped or cut short, and what it has selected. The view
+  fits the text to the panel, since only the view knows how wide the panel is.
+- `Session::refresh_sidebar` is called after anything which changes the session, and
+  hands the controller the frames and the state at the *newest* end of them -- a walk
+  is a look back, so the entry the walk started from must not follow the screen.
+
 ## Current state
 
-Only the command line and the TUI skeleton are reachable from `main`. `json`, `model`
-and `input` are finished and tested, but nothing calls them yet, so `cargo build`
-prints about 37 dead-code and unused-import warnings. **This is expected -- do not
-"fix" them by deleting code.** They clear as the modules are connected.
+The line is read, parsed, dispatched and drawn: `filter`, `search`, `sort`, `columns`,
+`history`, `clear`, `help` and `exit` do something, and `show`, `reset`, `run`, `open`,
+`close`, `stdout`, `highlight`, `target`, `dirs` and `spans` are named but empty --
+each is a file in `cmd/cmds/` waiting to be written, and `cmds::assert_does_nothing`
+is the test they share until then.
 
-The TUI draws four empty panels and echoes typed text; Ctrl-C quits. Nothing sits
-behind it yet.
+`cargo build` prints about 8 dead-code warnings, for the parts not yet reached:
+reloading the input as it grows (`Runtime`'s own fields, `Input::refresh`) and the
+session file. **This is expected -- do not "fix" them by deleting code.**
 
 ## Conventions
 
@@ -77,9 +129,15 @@ freely. Shared helpers (`event`, `model`, `typed`, `drawn`) go at the top of the
 module. Cover the edge case, and say in a comment why that case matters. New code
 arrives with its tests.
 
-**Errors.** `Result<_, Vec<String>>`: collect every problem and report them all, never
-just the first. Messages are lowercase with no trailing period, prefixed by their
-source -- `src/main.rs:20: expected value`, `` `cargo build` (stderr): ... ``.
+**Errors.** Starting up: `Result<_, Vec<String>>`, collecting every problem and
+reporting them all, never just the first. Messages are lowercase with no trailing
+period, prefixed by their source -- `src/main.rs:20: expected value`,
+`` `cargo build` (stderr): ... ``.
+
+A mistake in a typed line is a `UserError` instead, which the session catches and
+carries on from. An `InputError` carries the span of the word it is about, so the TUI
+can draw carets under it, and the suggestions of what could have been typed there.
+Those messages are sentences: they are shown to someone in the middle of a line.
 
 **Rust.** Edition 2024; let-chains and `#[allow(..., reason = "...")]` are in use.
 `#[derive(Debug, Clone, PartialEq)]` on data types by default.
