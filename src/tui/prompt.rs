@@ -473,7 +473,7 @@ impl Prompt {
         // being drawn as well: they are the same part of the panel, and the
         // one the user is looking at is the frame they have walked to.
         let previous = history.map_or(self.previous.as_str(), |(line, _, _)| line);
-        let lines = self.lines(inner.width, message, previous);
+        let lines = self.lines(inner.width, message, previous, history.is_some());
         // The prompt is the last line, and the one the user is looking at, so
         // it is the top of the panel which is given up when there are more
         // lines than rows.
@@ -561,10 +561,14 @@ impl Prompt {
     /// Only the lines which have something in them, so the prompt starts at
     /// the top of an empty panel and moves down as the lines above it appear;
     /// the last line is always the prompt.
-    fn lines(&self, width: u16, message: &str, previous: &str) -> Vec<String> {
+    fn lines(&self, width: u16, message: &str, previous: &str, walking: bool) -> Vec<String> {
         let mut lines = Vec::new();
 
-        if !previous.is_empty() {
+        // The row is there while the history is being walked even with no line
+        // to put on it: the oldest frame is where the session started, which no
+        // line reached, and the row is where the indicator saying which frame
+        // it is goes.
+        if !previous.is_empty() || walking {
             lines.push(format!("{PROMPT}{previous}"));
         }
 

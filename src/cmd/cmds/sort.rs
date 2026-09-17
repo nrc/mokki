@@ -29,6 +29,7 @@ Available columns:
   - `target`
   ",
             signature: "sort [[+|-]?COL | ([+|-]?COL,*)]",
+            historic: true,
             exec: &sort,
             complete_arg: &complete_arg,
         }
@@ -181,7 +182,7 @@ mod tests {
 
     /// Run a command with the arguments a typed line would have carried it.
     fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
-        let view_state = ViewState::new(&InputSource::None, Data::None);
+        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         (command.exec)(
             State::default(),
             view_state,

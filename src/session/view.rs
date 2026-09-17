@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, ops::Range};
 
 use crate::{
     Error,
@@ -20,6 +20,29 @@ pub struct ViewState {
     /// tell a bar which a key has just closed from one which is missing
     /// because the press is being handled with it taken out of here.
     pub(crate) sidebar_hidden: bool,
+    /// Whether a side bar which wants the focus has been shown since the view
+    /// last asked; see [`SidebarController::takes_focus`].
+    ///
+    /// The view moves the focus onto a side bar as it opens -- it is what the
+    /// user asked for, and the keys which read it are its own -- and it has to
+    /// be told once rather than on every frame, so asking takes the flag; see
+    /// [`Session::take_sidebar_opened`](crate::session::Session::take_sidebar_opened).
+    pub(crate) sidebar_opened: bool,
+    /// A history frame a command has asked the session to walk to, by the
+    /// number the history side bar lists it under.
+    ///
+    /// `history 3` is the one command which asks. The frames are the session's
+    /// rather than the view state's, and a command is handed neither, so what
+    /// it can do is leave the number here for the session to act on; see
+    /// [`Session::handle_input`](crate::session::Session::handle_input).
+    pub(crate) history_goto: Option<usize>,
+    /// Whether a command has asked the session to throw its history away.
+    ///
+    /// `clear` is the one command which asks, for the same reason
+    /// [`history_goto`](Self::history_goto) is here: the frames are the
+    /// session's, and a command is handed neither them nor a way to reach
+    /// them.
+    pub(crate) clear_history: bool,
     shown_init_sidebar_msg: bool,
     pub terminate: bool,
 }
@@ -31,18 +54,25 @@ pub(crate) struct PersistedViewState {
 }
 
 impl ViewState {
-    pub(crate) fn new(input: &InputSource, content: display::Data) -> Self {
+    /// Takes the state as well as what was rendered from it: the status bar
+    /// says what is on the screen, and a session says that from its first
+    /// frame -- the state it starts in is as much a state as any a command
+    /// leaves behind.
+    pub(crate) fn new(input: &InputSource, content: display::Data, state: &State) -> Self {
         ViewState {
             content,
             status: Status {
                 input: input.to_string(),
-                summary: String::new(),
+                summary: state.summary(),
                 message: StatusMessage::Init,
             },
             input_message: String::new(),
             side_bar: None,
 
             sidebar_hidden: false,
+            sidebar_opened: false,
+            history_goto: None,
+            clear_history: false,
             shown_init_sidebar_msg: false,
             terminate: false,
         }
@@ -67,6 +97,9 @@ impl ViewState {
             side_bar: None,
 
             sidebar_hidden: false,
+            sidebar_opened: false,
+            history_goto: None,
+            clear_history: false,
             shown_init_sidebar_msg: view_state.shown_init_sidebar_msg,
             terminate: false,
         }
@@ -93,6 +126,7 @@ impl ViewState {
     }
 
     pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
+        self.sidebar_opened = sidebar.takes_focus();
         self.side_bar = Some(sidebar);
         self.sidebar_hidden = false;
         if !self.shown_init_sidebar_msg {
@@ -135,12 +169,7 @@ impl Status {
     }
 
     pub(crate) fn update_from_state(&mut self, state: &State) {
-        self.summary = match (&state.filter, &state.search) {
-            (None, None) => "Showing all events".to_owned(),
-            (Some(p), None) => format!("Filter: {p}"),
-            (None, Some(t)) => format!("Search: \"{t}\""),
-            (Some(p), Some(t)) => format!("Search: \"{t}\"; filter: {p}"),
-        };
+        self.summary = state.summary();
     }
 }
 
@@ -158,15 +187,38 @@ impl fmt::Display for StatusMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StatusMessage::None => Ok(()),
-            StatusMessage::Init => write!(
-                f,
-                "Type `help` for help with commands, <ctrl> + `c` to exit"
-            ),
+            StatusMessage::Init => {
+                write!(f, "Type `h` for help with commands, <ctrl> + `c` to exit")
+            }
             StatusMessage::InitSidebar => write!(f, "<esc> to hide side bar"),
             StatusMessage::Text(s) => f.write_str(s),
             StatusMessage::Error(s) => write!(f, "** Error: {s} **"),
         }
     }
+}
+
+/// What the view does with a side bar's line which is too wide for the panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SidebarOverflow {
+    /// Wrap it, with the rest of it indented under the line it carries on.
+    Wrap,
+    /// Cut it short, ending it with `...` in place of what was dropped. For a
+    /// side bar whose lines are a list, where a line wrapped onto the next
+    /// would read as an entry of its own.
+    Truncate,
+}
+
+/// The row of a side bar's text which is shown as selected.
+///
+/// The columns are a range of the line as [`SidebarController::display`] wrote
+/// it, so a side bar picks out part of a line -- the history highlights an
+/// entry's number and leaves the command beside it alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selection {
+    /// Which line, counted from the start of the text.
+    pub line: usize,
+    /// The columns of it drawn highlighted, as a half-open range.
+    pub columns: Range<usize>,
 }
 
 /// Whatever displays a [`Session`] and takes the user's input for it.
@@ -196,6 +248,20 @@ pub trait View {
     /// Does nothing by default, for the views with nowhere to show a side bar.
     fn scroll_sidebar(&self, by: SidebarScroll) {
         let _ = by;
+    }
+
+    /// Set which row of the side bar is drawn as selected, and kept in view;
+    /// `None` for a side bar which has nothing selected.
+    ///
+    /// Pushed to the view by a [`SidebarController`] as it refreshes or as a
+    /// key moves the selection, rather than asked for while drawing: the
+    /// selection is the controller's, and the view only has to know where it
+    /// is now.
+    ///
+    /// Takes `&self` for the same reason [`View::scroll_sidebar`] does, and
+    /// does nothing by default.
+    fn set_sidebar_selection(&self, selection: Option<Selection>) {
+        let _ = selection;
     }
 }
 

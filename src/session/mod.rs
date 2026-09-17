@@ -19,9 +19,9 @@ use crate::{
 mod history;
 mod view;
 
-pub use view::{Key, KeyPress, SidebarScroll, View, ViewState};
+pub use history::History;
+pub use view::{Key, KeyPress, Selection, SidebarOverflow, SidebarScroll, View, ViewState};
 
-use history::History;
 use view::StatusMessage;
 
 pub struct Runtime {
@@ -67,7 +67,7 @@ impl Session {
     pub(crate) fn new(input: InputSource, model: Model) -> Self {
         let state = State::default();
         Session {
-            view_state: ViewState::new(&input, display::render(&model, &state)),
+            view_state: ViewState::new(&input, display::render(&model, &state), &state),
             undo_view_state: None,
             state,
             history: History::new(input),
@@ -102,6 +102,9 @@ impl Session {
         if self.view_state.side_bar.is_none() && !self.view_state.sidebar_hidden {
             self.view_state.side_bar = Some(controller);
         }
+        // The press may have changed the session under it, and a side bar put
+        // up by one is filled in for the first time here.
+        self.refresh_sidebar(view);
     }
 
     /// Show a side bar, for tests in other modules.
@@ -110,8 +113,12 @@ impl Session {
     /// [`HelpSidebar`](crate::cmd::HelpSidebar) renders nothing yet -- so a
     /// test which needs to see side bar text has to supply its own.
     #[cfg(test)]
-    pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
+    pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>, view: &dyn View) {
         self.view_state.show_sidebar(sidebar);
+        // As a command which opened one would leave it: filled in from the
+        // session, with whatever it has to say about its selection already in
+        // the view's hands.
+        self.refresh_sidebar(view);
     }
 
     /// Whether a side bar is shown, for tests in other modules.
@@ -157,6 +164,7 @@ impl Session {
             self.state = f.state.clone();
             self.view_state
                 .with_persisted(&self.model, &self.state, f.view_state.clone());
+            self.refresh_sidebar(view);
             view.invalidate(&self.view_state());
         }
     }
@@ -169,6 +177,57 @@ impl Session {
             self.state = f.state.clone();
             self.view_state
                 .with_persisted(&self.model, &self.state, f.view_state.clone());
+            self.refresh_sidebar(view);
+            view.invalidate(&self.view_state());
+        }
+    }
+
+    /// Walk the history to the entry the side bar lists as `number`: 0 for
+    /// where the session is now, 1 for the frame the last command ran from.
+    ///
+    /// Gives back whether there was such an entry -- the number comes from the
+    /// user, through `history 3` or a digit pressed in the side bar, so it may
+    /// name nothing at all.
+    fn goto_frame(&mut self, number: usize) -> bool {
+        // 0 is not a frame but the state the walk started from, which is what
+        // ending the walk puts back.
+        if number == 0 {
+            self.history.reset();
+            if let Some((state, view_state)) = self.undo_view_state.take() {
+                self.state = state;
+                self.view_state
+                    .with_persisted(&self.model, &self.state, view_state);
+            }
+            return true;
+        }
+
+        // The entries are numbered back from the newest, so the oldest frame
+        // is numbered by how many there are and a number past that names
+        // nothing.
+        let Some(index) = self.history.frames.len().checked_sub(number) else {
+            return false;
+        };
+        let Some(frame) = self.history.goto(index).cloned() else {
+            return false;
+        };
+        if self.undo_view_state.is_none() {
+            self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
+        }
+        self.state = frame.state;
+        self.view_state
+            .with_persisted(&self.model, &self.state, frame.view_state);
+
+        true
+    }
+
+    /// Walk the history to an entry, for a side bar whose keys pick one.
+    ///
+    /// Nothing happens where there is no such entry: a digit pressed at a
+    /// history shorter than it is a key with nothing to do, not a mistake to
+    /// report.
+    pub fn select_history(&mut self, number: usize, view: &dyn View) {
+        if self.goto_frame(number) {
+            self.refresh_sidebar(view);
             view.invalidate(&self.view_state());
         }
     }
@@ -178,14 +237,60 @@ impl Session {
         if let Some((s, v)) = self.undo_view_state.take() {
             self.state = s;
             self.view_state.with_persisted(&self.model, &self.state, v);
+            self.refresh_sidebar(view);
             view.invalidate(&self.view_state());
         }
     }
 
+    /// Let the side bar look at the session again; see
+    /// [`SidebarController::refresh`].
+    ///
+    /// The controller is handed what it can read -- the frames, and the state
+    /// at the newest end of them -- rather than something it could run
+    /// commands through.
+    fn refresh_sidebar(&mut self, view: &dyn View) {
+        // Cleared before the side bar is asked, so that what the view has is
+        // whatever this side bar has just said: one with no selection -- the
+        // help -- would otherwise be drawn with the last one's.
+        view.set_sidebar_selection(None);
+        // The state at the newest end of the session rather than the one on
+        // the screen: a walk through the history is a look back, and the
+        // session's own state is kept in `undo_view_state` to come back to --
+        // so walking must not rewrite the entry the walk started from. Read
+        // from the fields rather than through a method of its own, so that the
+        // side bar can be borrowed out of the view state beside it.
+        let state = self
+            .undo_view_state
+            .as_ref()
+            .map_or(&self.state, |(state, _)| state);
+        if let Some(side_bar) = self.view_state.side_bar.as_mut() {
+            side_bar.refresh(&self.history, state, view);
+        }
+    }
+
+    /// Whether a side bar has been shown since this was last called, which the
+    /// view reads to move the focus onto it.
+    ///
+    /// Taking it is what keeps the focus from being dragged back to the side
+    /// bar by every key after the one which opened it: it is the opening which
+    /// moves the focus, not the side bar being there.
+    pub fn take_sidebar_opened(&mut self) -> bool {
+        take(&mut self.view_state.sidebar_opened)
+    }
+
+    /// The frames the session has been through, for a side bar which shows
+    /// them and for the keys which walk them.
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
     pub fn history_indicator(&self) -> Option<(String, usize, usize)> {
         let (n, m) = self.history.indicator()?;
-        let input = self.history.current_frame()?.user_input.clone();
-        Some((input, n, m))
+        // The line which left the session in the state it is showing, rather
+        // than the one which was run from it: what is on the screen is what
+        // that line did; see [`History::input_into`].
+        let input = self.history.input_into(self.history.current_index()?);
+        Some((input.to_owned(), n, m))
     }
 
     /// Whether the session has been asked to end, by `exit` or by ctrl-c.
@@ -216,24 +321,37 @@ impl Session {
 
         // The lookup is given the word alone, so what it says about the word
         // is put back where the word was typed.
-        let f = match self
+        let cmd = match self
             .commands
-            .lookup(&command.name)
+            .lookup_cmd(&command.name)
             .map_err(|e| e.shift(command.name_position))
         {
-            Ok(f) => f,
+            Ok(cmd) => cmd,
             Err(e) => return self.fail(e, view),
         };
 
-        self.history.push_frame(
-            self.state.clone(),
-            self.view_state.persisted(),
-            input.to_owned(),
-        );
-        self.undo_view_state = None;
+        // Where to put the session back to if the line does not run, which is
+        // also the frame it goes into the history as.
+        let before = (self.state.clone(), self.view_state.persisted());
+        // Only a command which changes what the session shows is something to
+        // walk back to. One which does not -- `help`, a side bar, `exit` --
+        // adds no frame, and leaves a walk through the frames where it is
+        // rather than ending it; see [`Command::historic`].
+        let historic = cmd.historic();
+        if historic {
+            // Under the command's own name and with the spacing tidied: the
+            // history is a list of what the session did, so two lines which
+            // did the same thing read the same way; see [`Command::canonical`].
+            self.history.push_frame(
+                before.0.clone(),
+                before.1.clone(),
+                cmd.canonical(&command, input),
+            );
+            self.undo_view_state = None;
+        }
         self.view_state.status.message = StatusMessage::None;
 
-        match f(
+        match (cmd.exec())(
             take(&mut self.state),
             take(&mut self.view_state),
             command.args,
@@ -243,27 +361,43 @@ impl Session {
                 self.view_state.status.update_from_state(&state);
                 self.view_state.content = display::render(&self.model, &state);
                 self.state = state;
+                // `clear` throws the frames away, which it cannot do itself
+                // for the same reason: they are the session's.
+                if take(&mut self.view_state.clear_history) {
+                    self.history.clear();
+                    self.undo_view_state = None;
+                }
+                // A command can ask for the history to be walked to a frame --
+                // `history 3` does -- which it cannot do itself: the frames
+                // are the session's, and the command is handed neither them
+                // nor a way to reach them.
+                if let Some(number) = take(&mut self.view_state.history_goto)
+                    && !self.goto_frame(number)
+                {
+                    self.view_state.status.message =
+                        StatusMessage::Error(format!("no frame {number} in the history"));
+                }
+                // After the state is put back, and after the command has had
+                // its say: a side bar it has just opened is filled in here
+                // rather than by the command, which cannot see the session.
+                self.refresh_sidebar(view);
                 view.invalidate(&self.view_state());
             }
             Err(e) => {
-                match self.history.frames.pop() {
-                    Some(history) => {
-                        self.state = history.state;
-                        self.view_state = ViewState::from_persisted(
-                            &self.history.input,
-                            &self.model,
-                            &self.state,
-                            history.view_state,
-                        );
-                    }
-                    None => {
-                        self.state = State::default();
-                        self.view_state = ViewState::new(
-                            &self.history.input,
-                            display::render(&self.model, &self.state),
-                        );
-                    }
+                // A line which did not run is nothing to walk back to, so the
+                // frame it was given goes again; the session is put back from
+                // the copy either way.
+                if historic {
+                    self.history.frames.pop();
                 }
+                let (state, view_state) = before;
+                self.state = state;
+                self.view_state = ViewState::from_persisted(
+                    &self.history.input,
+                    &self.model,
+                    &self.state,
+                    view_state,
+                );
                 self.fail(e, view);
             }
         }
@@ -312,7 +446,7 @@ impl Session {
 
         let command = match self
             .commands
-            .lookup_cmd(&parsed.name)
+            .lookup_cmd_for_completion(&parsed.name)
             .map_err(|e| e.shift(parsed.name_position))
         {
             Ok(c) => c,
@@ -385,6 +519,20 @@ pub struct State {
     pub search: Option<String>,
 }
 
+impl State {
+    /// One line saying what this state shows, for the status bar and for the
+    /// history side bar -- which needs it for states the session has left, so
+    /// it is worked out from the state rather than kept beside it.
+    pub fn summary(&self) -> String {
+        match (&self.filter, &self.search) {
+            (None, None) => "Showing all events".to_owned(),
+            (Some(p), None) => format!("Filter: {p}"),
+            (None, Some(t)) => format!("Search: \"{t}\""),
+            (Some(p), Some(t)) => format!("Search: \"{t}\"; filter: {p}"),
+        }
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -443,6 +591,44 @@ const DEFAULT_SORT_COLUMNS: [(Column, Order); 2] = [
 /// `Send`, as everything reachable from a [`Session`] has to be: the session is
 /// shared with the view behind an `Arc<Mutex<..>>`.
 pub trait SidebarController: Send {
+    /// Take a fresh look at the session the side bar is shown in.
+    ///
+    /// Called after anything which changes the session, so that a side bar
+    /// which shows the session itself -- the history does -- draws what is
+    /// there now rather than what was there when it opened. A side bar of
+    /// fixed text has nothing to do here.
+    ///
+    /// `state` is the state at the newest end of the session, which is what it
+    /// is showing unless the history is being walked: a walk is a look back,
+    /// and what it puts on the screen is a frame's state rather than a new one
+    /// of the session's.
+    ///
+    /// The view is here for [`View::set_sidebar_selection`]: a side bar which
+    /// has a selection works out where it is from the session, and this is
+    /// where it says so.
+    fn refresh(&mut self, _history: &History, _state: &State, _view: &dyn View) {}
+
+    /// What the view does with a line of [`display`](Self::display) too wide
+    /// for the panel.
+    fn overflow(&self) -> SidebarOverflow {
+        SidebarOverflow::Wrap
+    }
+
+    /// Whether opening this side bar moves the focus onto it.
+    ///
+    /// A side bar which is only text to read leaves the keys with the command
+    /// input, so that the next command is typed without a key in between; one
+    /// which is driven by keys says so, since the user has just asked for it
+    /// and the keys are what it is for. `false` is the quieter of the two, so
+    /// it is what a side bar which says nothing gets.
+    ///
+    /// A method rather than an associated const, which a trait has to do
+    /// without to be object safe -- the session holds its side bar as a
+    /// `Box<dyn SidebarController>`.
+    fn takes_focus(&self) -> bool {
+        false
+    }
+
     fn title(&self) -> String;
     fn display(&self) -> String;
     /// Handle a key pressed while the side bar has the focus, which is every
@@ -514,17 +700,21 @@ mod tests {
     /// title of whatever side bar is shown afterwards.
     fn press(on_press: Option<Option<&'static str>>) -> Option<String> {
         let mut session = session();
-        session.show_sidebar(Box::new(Sidebar {
-            name: "first",
-            on_press,
-        }));
+        let view = Recorder::default();
+        session.show_sidebar(
+            Box::new(Sidebar {
+                name: "first",
+                on_press,
+            }),
+            &view,
+        );
         session.press(
             KeyPress {
                 key: Key::Char('x'),
                 ctrl: false,
                 shift: false,
             },
-            &Recorder::default(),
+            &view,
         );
 
         session.view_state.side_bar.as_ref().map(|s| s.title())
@@ -625,14 +815,14 @@ mod tests {
 
     #[test]
     fn suggestions_go_under_the_message_they_belong_to() {
-        // `s` is a prefix of both `search` and `sort`, so the user has to be
-        // told which ones to choose between; the names are a list to read
+        // `hi` is a prefix of both `history` and `highlight`, so the user has
+        // to be told which ones to choose between; the names are a list to read
         // down rather than a sentence, so they get a line of their own,
         // indented under the message.
-        let (session, _) = handle("s");
+        let (session, _) = handle("hi");
         assert_eq!(
             session.view_state.input_message,
-            "^ - `s` is ambiguous\n- could be any of: search, sort"
+            "^^ - `hi` is ambiguous\n- could be any of: highlight, history"
         );
     }
 
@@ -643,12 +833,32 @@ mod tests {
         // it stands, which leads every list of candidates.
         let mut session = session();
         assert_eq!(
-            session.complete("s").suggestions(),
-            ["s", "search ", "sort "]
+            session.complete("hi").suggestions(),
+            ["hi", "highlight ", "history "]
         );
         assert_eq!(
-            session.complete("  s x").suggestions(),
-            ["  s x", "  search x", "  sort x"]
+            session.complete("  hi x").suggestions(),
+            ["  hi x", "  highlight x", "  history x"]
+        );
+    }
+
+    #[test]
+    fn a_whole_alias_runs_its_command_but_completes_to_every_name_it_starts() {
+        // `h` is an alias of `help` and the start of `history`: typing it and
+        // pressing enter runs `help`, since the word is written down as one of
+        // its names rather than being half of something.
+        let (ran, _) = handle("h");
+        assert_eq!(ran.view_state.input_message, "");
+        assert_eq!(
+            ran.view_state.side_bar.as_ref().map(|s| s.title()),
+            Some("Help".to_owned())
+        );
+        // Tab is the other question -- what the user might be typing, not what
+        // the line means now -- so both commands are offered.
+        let mut session = session();
+        assert_eq!(
+            session.complete("h").suggestions(),
+            ["h", "help ", "highlight ", "history "]
         );
     }
 
@@ -691,9 +901,115 @@ mod tests {
     }
 
     #[test]
+    fn the_status_bar_says_what_is_on_the_screen_from_the_first_frame() {
+        // Not left blank until the first command: a session which has run
+        // nothing is showing everything it has read, which is as much worth
+        // saying as any state a command leaves behind.
+        let session = session();
+        assert!(
+            session
+                .view_state
+                .status
+                .display()
+                .starts_with("Showing all events"),
+            "{}",
+            session.view_state.status.display()
+        );
+    }
+
+    #[test]
     fn a_command_which_runs_is_recorded_in_the_history() {
-        let (session, _) = handle("exit");
+        let (session, _) = handle("search one");
         assert_eq!(session.history.frames.len(), 1);
-        assert!(session.terminated());
+        assert_eq!(session.history.frames[0].user_input, "search one");
+    }
+
+    #[test]
+    fn clear_takes_the_session_back_to_where_it_started_but_keeps_what_it_read() {
+        // Everything the user has asked for goes -- the search, the frames it
+        // was asked in, the walk through them -- and what the session is *of*
+        // stays: the input it is reading and the events taken from it.
+        let model: Model = [
+            r#"{"level":"INFO","fields":{"message":"one"}}"#,
+            r#"{"level":"WARN","fields":{"message":"two"}}"#,
+        ]
+        .iter()
+        .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
+        .collect();
+
+        let mut session = Session::new(InputSource::None, model);
+        let input = session.history.input.to_string();
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+        session.handle_input("search two", &view);
+        session.history_prev(&view);
+        assert!(session.history.indicator().is_some());
+
+        session.handle_input("clear", &view);
+
+        assert_eq!(session.state.search, None);
+        assert_eq!(session.state.columns, State::default().columns);
+        assert!(session.history.frames.is_empty());
+        // And the walk with them, so nothing is left pointing at a frame which
+        // has gone.
+        assert_eq!(session.history.indicator(), None);
+        assert!(session.undo_view_state.is_none());
+        // The events are still there, which is what the panel is drawn from:
+        // clearing is about what the session was asked to show, not about what
+        // it has read.
+        let rows = match &session.view_state.content {
+            display::Data::Table(table) => table.rows.len(),
+            display::Data::None => 0,
+        };
+        assert_eq!(rows, 2);
+        assert_eq!(session.history.input.to_string(), input);
+        // The status bar says what the session is showing again, which is
+        // everything it has read.
+        assert!(
+            session
+                .view_state
+                .status
+                .display()
+                .starts_with("Showing all events"),
+            "{}",
+            session.view_state.status.display()
+        );
+    }
+
+    #[test]
+    fn a_frame_keeps_the_line_under_the_command_s_own_name() {
+        // What the session did rather than what was typed: `se` is `search`,
+        // and the spacing is tidied on the way in; see [`Command::canonical`].
+        let (session, _) = handle("  se   warn ");
+        assert_eq!(session.history.frames[0].user_input, "search warn");
+    }
+
+    #[test]
+    fn a_command_which_changes_nothing_is_left_out_of_the_history() {
+        // `exit`, `help` and the side bars leave the session showing what it
+        // was showing, so there is nothing to walk back to -- a frame for one
+        // of them would be a step which undid nothing.
+        for line in ["exit", "help", "history", "show"] {
+            let (session, _) = handle(line);
+            assert!(session.history.frames.is_empty(), "`{line}`");
+        }
+    }
+
+    #[test]
+    fn a_command_which_changes_nothing_leaves_a_walk_where_it_is() {
+        // The user is looking at an older frame; `help` while they are there
+        // must not end the walk, or the state under it would come back and
+        // the frames in front of it would be thrown away by the next command.
+        let mut session = session();
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+        session.handle_input("search two", &view);
+        session.history_prev(&view);
+        let walked = session.history.indicator();
+        assert!(walked.is_some());
+
+        session.handle_input("help", &view);
+        assert_eq!(session.history.indicator(), walked);
+        assert_eq!(session.history.frames.len(), 2);
     }
 }

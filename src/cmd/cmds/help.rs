@@ -23,6 +23,7 @@ impl Command {
 
 COMMAND: a command to provide detailed help for",
             signature: "help [COMMAND]",
+            historic: false,
             exec: &show_help,
             complete_arg: &complete_arg,
         }
@@ -115,6 +116,14 @@ impl HelpSidebar {
 }
 
 impl SidebarController for HelpSidebar {
+    /// The help is a page to read while the next command is typed, so it does
+    /// not take the keys away from the command input -- most often it is being
+    /// read to find out what to type. The scroll keys reach it after a
+    /// ctrl-tab, which is what the help text itself says.
+    fn takes_focus(&self) -> bool {
+        false
+    }
+
     fn title(&self) -> String {
         "Help".to_owned()
     }
@@ -207,7 +216,7 @@ mod tests {
     /// Run a command against the state of a session which has read nothing, as
     /// the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
-        let view_state = ViewState::new(&InputSource::None, Data::None);
+        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         (command.exec)(State::default(), view_state, Vec::new()).unwrap()
     }
 
@@ -215,7 +224,7 @@ mod tests {
     fn a_word_which_names_no_command_is_pointed_at() {
         // `help` is handed the name as an argument rather than as the command
         // word, so the position is the argument's own.
-        let view_state = ViewState::new(&InputSource::None, Data::None);
+        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         let args = crate::cmd::args::parse_args("zzz").unwrap();
         let Err(error) = show_help(State::default(), view_state, args) else {
             panic!("`zzz` names no command");
@@ -279,5 +288,14 @@ mod tests {
         // else on the way through.
         let (_, view) = exec(&Command::help());
         assert!(!view.terminate);
+    }
+
+    #[test]
+    fn the_help_side_bar_leaves_the_keys_with_the_command_input() {
+        // It is most often open to find out what to type next, so taking the
+        // keys would put an esc between reading the help and using it.
+        let (_, view) = exec(&Command::help());
+        let sidebar = view.side_bar.as_ref().expect("the side bar it opens");
+        assert!(!sidebar.takes_focus());
     }
 }

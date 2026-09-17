@@ -11,6 +11,7 @@ impl Command {
             aliases: &["quit"],
             help: "Exit Sawmill (ctrl + c).",
             signature: "exit",
+            historic: false,
             exec: &exit,
             complete_arg: &super::no_args_complete,
         }
@@ -35,7 +36,7 @@ mod tests {
     /// Run a command against the state of a session which has read nothing, as
     /// the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
-        let view_state = ViewState::new(&InputSource::None, Data::None);
+        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         (command.exec)(State::default(), view_state, Vec::new()).unwrap()
     }
 

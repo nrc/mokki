@@ -68,44 +68,127 @@ pub struct Dispatcher {}
 impl Dispatcher {
     /// Find the one command a parsed line names, by its name or an alias.
     ///
+    /// The command itself rather than only what to run: the session reads what
+    /// it says about itself as well, such as whether it belongs in the
+    /// history.
+    ///
     /// Matching on a prefix means a short word can name more than one command;
     /// which ones is what the user has to know to type more, so the error
     /// lists them rather than counting them.
     ///
+    /// A word which spells a whole name or alias is not ambiguous, however
+    /// many longer names it starts; see [`lookup_cmd`].
+    ///
     /// An error points at `cmd` counted from its own start, since that is all
     /// the word given here says about where it came from; [`ParsedCmd`] keeps
     /// the position it was typed at, to shift the error by.
-    pub fn lookup(&self, cmd: &str) -> Result<CmdFn, UserError> {
-        lookup_cmd(cmd).map(|c| c.exec)
-    }
-
     pub fn lookup_cmd<'a>(&self, cmd: &'a str) -> Result<&'a Command, UserError> {
         lookup_cmd(cmd)
     }
+
+    /// The command a half-typed word names, for finishing the line rather than
+    /// for running it; see [`lookup_cmd_for_completion`].
+    pub fn lookup_cmd_for_completion<'a>(&self, cmd: &'a str) -> Result<&'a Command, UserError> {
+        lookup_cmd_for_completion(cmd)
+    }
+}
+
+/// Every command a typed word could name, as a prefix of a name or an alias.
+fn matching_cmds(cmd: &str) -> Vec<&Command> {
+    COMMANDS.iter().filter(|c| c.matches(cmd)).collect()
 }
 
 fn lookup_cmd(cmd: &str) -> Result<&Command, UserError> {
-    let matched: Vec<_> = COMMANDS.iter().filter(|c| c.matches(cmd)).collect();
+    let matched = matching_cmds(cmd);
     match matched.as_slice() {
         [command] => Ok(command),
-        [] => Err(InputError::new(
-            0,
-            cmd.chars().count(),
-            format!("no command matches `{}`", cmd),
-        )
-        .into()),
-        _ => {
-            let names = matched.iter().map(|c| c.name.to_owned()).collect();
-            Err(InputError::with_suggestions(
-                0,
-                cmd.chars().count(),
-                format!("`{}` is ambiguous", cmd),
-                "could be any of",
-                names,
-            )
-            .into())
+        [] => Err(no_such_cmd(cmd)),
+        // A word which is a whole name or alias of one of them names that one:
+        // `h` is written down as an alias of `help`, so it says which command
+        // is meant even though `history` starts with it too. At most one
+        // command can be spelled `cmd`, since no two share a name or an alias.
+        _ => match matched.iter().find(|c| c.is_named(cmd)) {
+            Some(command) => Ok(command),
+            None => Err(ambiguous_cmd(cmd, &matched)),
+        },
+    }
+}
+
+/// The command a word names while it is still being typed.
+///
+/// Unlike [`lookup_cmd`], a word which is a whole alias does not settle it: `h`
+/// runs `help`, and it is also the start of `history`, so tab has both of them
+/// to offer -- the user may be one letter into either.
+fn lookup_cmd_for_completion(cmd: &str) -> Result<&Command, UserError> {
+    match matching_cmds(cmd).as_slice() {
+        [command] => Ok(command),
+        [] => Err(no_such_cmd(cmd)),
+        matched => Err(ambiguous_cmd(cmd, matched)),
+    }
+}
+
+fn no_such_cmd(cmd: &str) -> UserError {
+    InputError::new(
+        0,
+        cmd.chars().count(),
+        format!("no command matches `{}`", cmd),
+    )
+    .into()
+}
+
+fn ambiguous_cmd(cmd: &str, matched: &[&Command]) -> UserError {
+    let names = matched.iter().map(|c| c.name.to_owned()).collect();
+    InputError::with_suggestions(
+        0,
+        cmd.chars().count(),
+        format!("`{}` is ambiguous", cmd),
+        "could be any of",
+        names,
+    )
+    .into()
+}
+
+/// Squeeze every run of whitespace down to one space, and take the whitespace
+/// off both ends.
+///
+/// Whitespace inside a quoted string is left as it was: it is text the user
+/// meant, not the gap between one argument and the next, and a search term is
+/// not the same term with its spaces squeezed out. There is no way to escape a
+/// quote, so the character which opened a string is the one which closes it,
+/// and a string left open cannot reach here -- the line would not have parsed.
+fn squeeze(text: &str) -> String {
+    let mut result = String::new();
+    let mut quote: Option<char> = None;
+    // Whether whitespace has been passed over with something already written
+    // before it, so a space is owed in front of whatever comes next. Never set
+    // while nothing has been written, which is what drops the indent, and
+    // never spent at the end of the text, which is what drops the trailing
+    // whitespace.
+    let mut owed = false;
+
+    for c in text.chars() {
+        match quote {
+            Some(q) => {
+                result.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c.is_whitespace() => owed = !result.is_empty(),
+            None => {
+                if owed {
+                    result.push(' ');
+                    owed = false;
+                }
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+                result.push(c);
+            }
         }
     }
+
+    result
 }
 
 pub type CmdFn =
@@ -122,15 +205,65 @@ pub struct Command {
     aliases: &'static [&'static str],
     help: &'static str,
     signature: &'static str,
+    /// Whether running the command puts a frame in the session's history.
+    ///
+    /// A command which does not change what the session shows -- `help` and
+    /// the side bars, `exit` -- is nothing to walk back to, so it is left out
+    /// of the history altogether: it neither adds a frame nor moves a walk
+    /// through the frames already there.
+    historic: bool,
     exec: CmdFn,
     complete_arg: &'static dyn Fn(usize, Option<&ParsedArg>) -> Completion,
 }
 
 impl Command {
+    /// What to run for this command.
+    pub fn exec(&self) -> CmdFn {
+        self.exec
+    }
+
+    /// Whether running it puts a frame in the session's history; see
+    /// [`Command::historic`].
+    pub fn historic(&self) -> bool {
+        self.historic
+    }
+
+    /// The line as the history keeps it: this command under its own name,
+    /// whatever spelling was typed, and the arguments after it with the
+    /// whitespace between them squeezed to a single space.
+    ///
+    /// Two lines which do the same thing then read the same way in the
+    /// history, which is a list of what the session did rather than of what
+    /// was typed: `q` and `quit` are `exit`, and `sort   (time)` is
+    /// `sort (time)`. The prompt's own list of lines is untouched -- up and
+    /// down there walk what the user typed, spelling and spacing and all.
+    pub fn canonical(&self, parsed: &ParsedCmd, input: &str) -> String {
+        // Past the command word, which is replaced by the name: the rest of
+        // the line is the arguments, wherever the word was typed in it.
+        let typed = parsed.name.chars().count();
+        let args: String = input
+            .chars()
+            .skip(parsed.name_position + typed)
+            .collect::<String>();
+        let args = squeeze(&args);
+
+        if args.is_empty() {
+            self.name.to_owned()
+        } else {
+            format!("{} {args}", self.name)
+        }
+    }
+
     /// Whether a typed word names this command, as a prefix of its name or of
     /// any of its aliases.
     fn matches(&self, typed: &str) -> bool {
         self.name.starts_with(typed) || self.aliases.iter().any(|a| a.starts_with(typed))
+    }
+
+    /// Whether a typed word is the whole of this command's name or of one of
+    /// its aliases, rather than only the start of one.
+    fn is_named(&self, typed: &str) -> bool {
+        self.name == typed || self.aliases.contains(&typed)
     }
 
     /// The words a typed one could be finished as to name this command.
@@ -319,8 +452,8 @@ mod tests {
         // `q` is a prefix of no command name at all; it only reaches `exit`
         // through the alias.
         for typed in ["exit", "e", "quit", "q"] {
-            let exec = Dispatcher {}.lookup(typed).unwrap();
-            let view_state = ViewState::new(&InputSource::None, Data::None);
+            let exec = Dispatcher {}.lookup_cmd(typed).unwrap().exec();
+            let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
             let (_, view) = exec(State::default(), view_state, Vec::new()).unwrap();
             assert!(view.terminate, "`{typed}` did not reach exit");
         }
@@ -329,7 +462,7 @@ mod tests {
     /// What tab finds for a line which names one command.
     fn completion(input: &str) -> Completion {
         let parsed = parse_for_completion(input).unwrap().unwrap();
-        lookup_cmd(&parsed.name)
+        lookup_cmd_for_completion(&parsed.name)
             .unwrap_or_else(|e| panic!("`{input}` names no one command: {e}"))
             .completions(&parsed, input)
     }
@@ -338,6 +471,49 @@ mod tests {
     /// of them.
     fn completions(input: &str) -> Vec<String> {
         completion(input).suggestions().to_vec()
+    }
+
+    /// The line the history would keep for a line as typed.
+    fn canonical(input: &str) -> String {
+        let parsed = parse(input).unwrap().unwrap();
+        lookup_cmd(&parsed.name)
+            .unwrap_or_else(|e| panic!("`{input}` names no one command: {e}"))
+            .canonical(&parsed, input)
+    }
+
+    #[test]
+    fn the_history_keeps_a_line_under_the_command_s_own_name() {
+        // However it was spelled: a prefix and an alias are ways of typing a
+        // command, not other commands, and the history is a list of what the
+        // session did.
+        assert_eq!(canonical("se warn"), "search warn");
+        assert_eq!(canonical("q"), "exit");
+        assert_eq!(canonical("cols +time"), "columns +time");
+        // A name typed in full is left as it is, arguments and all.
+        assert_eq!(canonical("sort (time -level)"), "sort (time -level)");
+    }
+
+    #[test]
+    fn the_history_keeps_a_line_with_its_spacing_tidied() {
+        // The indent, the gaps between the arguments and anything trailing:
+        // one line typed two ways is one line in the history.
+        assert_eq!(canonical("  search   warn  "), "search warn");
+        assert_eq!(canonical("columns\t(time   date)"), "columns (time date)");
+        // A command with nothing after it keeps nothing after it, rather than
+        // the space which ended the word.
+        assert_eq!(canonical("exit "), "exit");
+    }
+
+    #[test]
+    fn the_spacing_inside_a_quoted_string_is_left_alone() {
+        // The spaces in a search term are text the user meant rather than the
+        // gap between one argument and the next: squeezing them would leave a
+        // line which searches for something else.
+        assert_eq!(canonical("search  'one  two'  "), "search 'one  two'");
+        assert_eq!(canonical("se \"a  b\""), "search \"a  b\"");
+        // And a quote inside the other kind of quotes is text as well, so it
+        // neither opens nor closes anything.
+        assert_eq!(canonical("search \"it's  here\""), "search \"it's  here\"");
     }
 
     #[test]
@@ -476,7 +652,9 @@ mod tests {
         // spellings of one command rather than two commands: the word is not
         // ambiguous, and the lookup has to find the command rather than ask
         // which of the two the user meant.
-        for typed in ["c", "co", "col", "cols", "columns"] {
+        // From `co` on: `c` is the start of `close` too, and a word which
+        // reaches two commands is ambiguous however it is spelled.
+        for typed in ["co", "col", "cols", "columns"] {
             let command = lookup_cmd(typed).unwrap_or_else(|e| panic!("`{typed}`: {e}"));
             assert_eq!(command.name, "columns", "`{typed}`");
         }
@@ -488,7 +666,7 @@ mod tests {
         // either one names the same command; the name is what it is written
         // under, so that is the one offered.
         assert_eq!(completions("col"), ["col", "columns "]);
-        assert_eq!(completions("c"), ["c", "columns "]);
+        assert_eq!(completions("co"), ["co", "columns "]);
         // The alias once it is no longer a prefix of the name is finished as
         // itself, as `quit` is, and the finished alias moves on to arguments
         // rather than being spelled out as the name.
@@ -566,7 +744,7 @@ mod tests {
         // Counted from the word itself, since that is all `lookup` is given;
         // it is the parsed line which knows where the word was typed, and
         // whoever holds both puts them together.
-        let Err(error) = Dispatcher {}.lookup("zzz") else {
+        let Err(error) = Dispatcher {}.lookup_cmd("zzz") else {
             panic!("`zzz` names no command");
         };
         let UserError::InputError(e) = &error else {
@@ -580,10 +758,41 @@ mod tests {
     fn a_word_which_names_no_command_is_reported_with_the_word() {
         // A command is a function, which is not `Debug`, so the error comes
         // out by pattern rather than through `unwrap_err`.
-        let Err(error) = Dispatcher {}.lookup("zzz") else {
+        let Err(error) = Dispatcher {}.lookup_cmd("zzz") else {
             panic!("`zzz` names no command");
         };
         assert_eq!(error.message(), "no command matches `zzz`");
+    }
+
+    #[test]
+    fn a_word_which_spells_a_whole_alias_is_not_ambiguous() {
+        // `h` is an alias of `help` and the start of `history`, so a prefix
+        // match alone would find two commands; the word is one of them spelled
+        // out in full, which is as clear as a name gets.
+        assert_eq!(lookup_cmd("h").unwrap().name, "help");
+        // More of the longer name still reaches the longer name. Not `hi`,
+        // which `highlight` starts as well -- the rule is about a word being
+        // spelled out, and `hi` is the whole of nothing.
+        for typed in ["his", "history"] {
+            assert_eq!(lookup_cmd(typed).unwrap().name, "history", "`{typed}`");
+        }
+        // The rule is about the whole word, not about the shorter command
+        // winning: `he` spells neither name, and here it is only `help` that
+        // it starts.
+        assert_eq!(lookup_cmd("he").unwrap().name, "help");
+    }
+
+    #[test]
+    fn a_whole_alias_is_still_completed_to_the_longer_names_it_starts() {
+        // Running `h` is settled -- it is `help` -- but a user pressing tab is
+        // asking what they might be typing, and `history` is still one of the
+        // answers. Which is why completion looks the word up its own way.
+        let Err(UserError::InputError(e)) = lookup_cmd_for_completion("h") else {
+            panic!("`h` is the start of more than one command");
+        };
+        let suggestions = e.suggestion_line().expect("the commands it could be");
+        assert!(suggestions.contains("help"), "{suggestions}");
+        assert!(suggestions.contains("history"), "{suggestions}");
     }
 
     #[test]
@@ -592,7 +801,7 @@ mod tests {
         // to be ambiguous while no two commands share a prefix. It cannot be
         // typed -- `parse` gives back nothing for a blank line -- so the
         // command is built here rather than parsed.
-        let Err(error) = Dispatcher {}.lookup("") else {
+        let Err(error) = Dispatcher {}.lookup_cmd("") else {
             panic!("the empty name matches every command");
         };
         // The names are suggestions now rather than part of the message, so

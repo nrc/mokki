@@ -20,7 +20,8 @@
 //!
 //! Exactly one of the main panel, the side panel and the command input has the
 //! focus, and the keys go to that one; see [`Focus`]. The command input starts
-//! with it, since typing a command is what the other panels are driven from.
+//! with it, since typing a command is what the other panels are driven from,
+//! and a command which opens the side panel moves the focus there.
 
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -35,14 +36,16 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Margin, Rect};
 use ratatui::style::Stylize;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
 };
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::data::display::{self, Data};
-use crate::session::{Key, KeyPress, Session, SidebarScroll, View, ViewState};
+use crate::session::{
+    Key, KeyPress, Selection, Session, SidebarOverflow, SidebarScroll, View, ViewState,
+};
 
 mod prompt;
 mod screen;
@@ -50,7 +53,7 @@ mod wrap;
 
 use prompt::{Action, Prompt};
 use screen::{Screen, panel_block, panel_title};
-use wrap::wrap;
+use wrap::{truncate, wrap};
 
 /// The columns left blank between one table column and the next.
 const COLUMN_GAP: u16 = 2;
@@ -178,6 +181,14 @@ pub struct Tui {
     /// methods take `&self`: the controller is reached with the session
     /// locked, so it cannot be handed a `&mut Tui`.
     scroll_side: Cell<usize>,
+    /// The row of the side panel's text drawn as selected, which the panel is
+    /// scrolled to keep in the middle of; `None` while the side bar shown has
+    /// nothing selected.
+    ///
+    /// Pushed here by the session through [`View::set_sidebar_selection`], and
+    /// in a `RefCell` for the same reason [`Tui::scroll_side`] is in a `Cell`:
+    /// it arrives through `&self`, with the session locked.
+    sidebar_selection: RefCell<Option<Selection>>,
     /// How many lines the side panel's text came to once wrapped, and how many
     /// rows the last frame had room for.
     ///
@@ -213,9 +224,10 @@ struct Shown {
     /// The status bar's text. Always there, unlike the side bar's: the bar is
     /// drawn whether or not it has anything to say.
     status: String,
-    /// The side bar's title and its text, or `None` when there is no side bar.
-    /// The side panel is shown exactly when the session has one.
-    side_bar: Option<(String, String)>,
+    /// What the side bar's controller has to say for itself, or `None` when
+    /// there is no side bar. The side panel is shown exactly when the session
+    /// has one.
+    side_bar: Option<SideBar>,
     /// What the session has to say about the line last run, drawn in the input
     /// panel under it. Empty when there is nothing to say.
     input_message: String,
@@ -236,13 +248,26 @@ impl Shown {
             content: state.content.clone(),
             status_title: state.status.title(),
             status: state.status.display(),
-            side_bar: state
-                .side_bar
-                .as_deref()
-                .map(|side_bar| (side_bar.title(), side_bar.display())),
+            side_bar: state.side_bar.as_deref().map(|side_bar| SideBar {
+                title: side_bar.title(),
+                text: side_bar.display(),
+                overflow: side_bar.overflow(),
+            }),
             input_message: state.input_message.clone(),
         }
     }
+}
+
+/// A side bar as the view sees it: what it has to draw, and what the
+/// controller has said about fitting it into the panel.
+#[derive(Debug, Clone, PartialEq)]
+struct SideBar {
+    /// The panel's border label.
+    title: String,
+    /// The panel's text.
+    text: String,
+    /// What to do with a line too wide for the panel.
+    overflow: SidebarOverflow,
 }
 
 /// Which panel the user's keys go to.
@@ -304,6 +329,7 @@ impl Tui {
             focus: Focus::Input,
             scroll: 0,
             scroll_side: Cell::new(0),
+            sidebar_selection: RefCell::new(None),
             side_extent: Cell::new((0, 0)),
             body_height: Cell::new(0),
             shown: RefCell::new(shown),
@@ -407,24 +433,44 @@ impl Tui {
         self.draw_main(frame, screen.main_panel, &shown.content);
         // The side panel is labelled, since what is in it changes: the label is
         // the controller's own title, so a side bar names itself.
-        if let Some((area, (title, text))) = screen.side_panel.zip(shown.side_bar.as_ref()) {
-            // Wrapped here rather than by the controller, which never learns
-            // how wide the panel it fills is, and rather than by `Paragraph`,
-            // whose own wrapping has no hanging indent to offer. The block
-            // has already taken its border and padding out of `inner`, so
-            // that width is the columns the text really gets.
-            let block = panel_block().title(panel_title(title, self.focus == Focus::Side));
+        if let Some((area, side_bar)) = screen.side_panel.zip(shown.side_bar.as_ref()) {
+            // Fitted to the panel here rather than by the controller, which
+            // never learns how wide the panel it fills is, and rather than by
+            // `Paragraph`, whose own wrapping has no hanging indent to offer.
+            // The block has already taken its border and padding out of
+            // `inner`, so that width is the columns the text really gets.
+            let block =
+                panel_block().title(panel_title(&side_bar.title, self.focus == Focus::Side));
             let inner = block.inner(area);
-            let text = wrap(text, inner.width);
+            let text = match side_bar.overflow {
+                SidebarOverflow::Wrap => wrap(&side_bar.text, inner.width),
+                SidebarOverflow::Truncate => truncate(&side_bar.text, inner.width),
+            };
             let lines = text.lines().count();
             self.side_extent.set((lines, inner.height));
 
             // Clamped again here, and not only where the keys move it: the
             // side bar can be replaced by a shorter one while the scroll stays
             // where it was, which would otherwise leave the panel empty.
-            let offset = self.scroll_side.get().min(lines.saturating_sub(1));
+            let selection = self.sidebar_selection.borrow();
+            let offset = match selection.as_ref() {
+                // The selected row is kept in the middle of the panel, and the
+                // panel kept full: at either end of the text it stops rather
+                // than scrolling on into empty rows, which is why the middle
+                // is only where it sits while there is text both sides of it.
+                Some(selection) => selection
+                    .line
+                    .saturating_sub(usize::from(inner.height) / 2)
+                    .min(lines.saturating_sub(usize::from(inner.height))),
+                None => self.scroll_side.get().min(lines.saturating_sub(1)),
+            };
             let offset = u16::try_from(offset).unwrap_or(u16::MAX);
-            frame.render_widget(Paragraph::new(text).block(block).scroll((offset, 0)), area);
+            frame.render_widget(
+                Paragraph::new(highlighted(&text, selection.as_ref()))
+                    .block(block)
+                    .scroll((offset, 0)),
+                area,
+            );
         }
 
         self.prompt.draw(
@@ -594,11 +640,15 @@ impl Tui {
         // keys handled here change the session without running one -- ctrl-c
         // ends it, esc closes the side bar -- so the state is taken again
         // after every event, through the same one place which reads it.
-        let session = self.session();
+        let mut session = self.session();
         self.invalidate(session.view_state());
         // And where the history has been walked to, which is the session's as
         // well but is not part of what it hands the view to draw.
         let history = session.history_indicator();
+        // Asked once per event, since it is the opening which moves the focus:
+        // asking takes the flag, so a side bar left open does not take the
+        // focus back from every key after it.
+        let opened_sidebar = session.take_sidebar_opened();
         drop(session);
         self.history = history;
 
@@ -612,6 +662,11 @@ impl Tui {
             // The next side bar is a fresh piece of text, and starts at the top
             // of it rather than wherever the last one was left.
             self.scroll_side.set(0);
+        } else if opened_sidebar {
+            // A side bar which has just opened is what the user asked for, so
+            // the keys go to it -- the arrows read it rather than the table
+            // under it, and esc hands them back to the command input.
+            self.focus = Focus::Side;
         }
     }
 
@@ -701,6 +756,38 @@ impl Tui {
     }
 }
 
+/// The side panel's text as lines, with the selected row's columns picked out.
+///
+/// The columns are counted in characters of the line as the side bar wrote it,
+/// which is what a line cut short by [`truncate`] keeps the start of -- a side
+/// bar which has a selection marks the front of its lines, where nothing is
+/// ever cut from.
+fn highlighted(text: &str, selection: Option<&Selection>) -> Vec<Line<'static>> {
+    let Some(selection) = selection else {
+        return text.lines().map(|l| Line::raw(l.to_owned())).collect();
+    };
+
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i != selection.line {
+                return Line::raw(line.to_owned());
+            }
+            // Split by characters rather than bytes, as every other width here
+            // is counted; a row shorter than the selection is marked as far as
+            // it goes.
+            let chars: Vec<char> = line.chars().collect();
+            let start = selection.columns.start.min(chars.len());
+            let end = selection.columns.end.min(chars.len());
+            Line::from(vec![
+                Span::raw(chars[..start].iter().collect::<String>()),
+                Span::raw(chars[start..end].iter().collect::<String>()).reversed(),
+                Span::raw(chars[end..].iter().collect::<String>()),
+            ])
+        })
+        .collect()
+}
+
 impl View for Tui {
     /// Take a copy of everything the TUI draws from.
     ///
@@ -713,6 +800,10 @@ impl View for Tui {
 
     fn scroll_sidebar(&self, by: SidebarScroll) {
         self.scroll_side(by);
+    }
+
+    fn set_sidebar_selection(&self, selection: Option<Selection>) {
+        *self.sidebar_selection.borrow_mut() = selection;
     }
 
     /// Run the TUI until the user quits.
@@ -789,7 +880,7 @@ mod tests {
 
     use super::*;
     use crate::data::model::Model;
-    use crate::session::SidebarController;
+    use crate::session::{History, SidebarController, State};
     use crate::{input::InputSource, session::Completion};
 
     /// The scrollbar's thumb, as ratatui draws it: what the tests look for to
@@ -851,6 +942,10 @@ mod tests {
     struct FakeSidebar {
         title: &'static str,
         text: &'static str,
+        /// Whether it is a list rather than a page: cut short at the panel's
+        /// edge, with a selected row which the panel keeps in the middle, as
+        /// the history side bar is. `Some` gives the line the selection is on.
+        listing: Option<usize>,
         keys: Arc<Mutex<Vec<KeyPress>>>,
     }
 
@@ -859,12 +954,37 @@ mod tests {
             FakeSidebar {
                 title,
                 text,
+                listing: None,
                 keys: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// The same side bar, fitted into the panel the way a list is, with
+        /// the selection on `line`.
+        fn listing(title: &'static str, text: &'static str, line: usize) -> FakeSidebar {
+            FakeSidebar {
+                listing: Some(line),
+                ..FakeSidebar::new(title, text)
             }
         }
     }
 
     impl SidebarController for FakeSidebar {
+        fn overflow(&self) -> SidebarOverflow {
+            if self.listing.is_some() {
+                SidebarOverflow::Truncate
+            } else {
+                SidebarOverflow::Wrap
+            }
+        }
+
+        fn refresh(&mut self, _history: &History, _state: &State, view: &dyn View) {
+            view.set_sidebar_selection(self.listing.map(|line| Selection {
+                line,
+                columns: 0..4,
+            }));
+        }
+
         fn title(&self) -> String {
             self.title.to_owned()
         }
@@ -1009,6 +1129,11 @@ mod tests {
     /// Show a side bar on the session, and tell the view about it, as running a
     /// command would.
     /// Gives back the list the side bar keeps every press it is given in.
+    ///
+    /// The focus is left where it is: [`FakeSidebar`] does not ask for it, as
+    /// a side bar of text to read does not. A test which is about the focus
+    /// moving drives a real command instead; see
+    /// [`a_side_bar_which_asks_for_the_focus_is_given_it_as_it_opens`].
     fn show_side_bar(
         tui: &Tui,
         session: &Arc<Mutex<Session>>,
@@ -1018,10 +1143,23 @@ mod tests {
         let side_bar = FakeSidebar::new(title, text);
         let keys = Arc::clone(&side_bar.keys);
         let mut session = session.lock().unwrap();
-        session.show_sidebar(Box::new(side_bar));
+        session.show_sidebar(Box::new(side_bar), tui);
         tui.invalidate(session.view_state());
 
         keys
+    }
+
+    /// Show a side bar whose text is a list, as the history's is, with its
+    /// selection on `line`.
+    fn show_list_side_bar(
+        tui: &Tui,
+        session: &Arc<Mutex<Session>>,
+        text: &'static str,
+        line: usize,
+    ) {
+        let mut session = session.lock().unwrap();
+        session.show_sidebar(Box::new(FakeSidebar::listing("list", text, line)), tui);
+        tui.invalidate(session.view_state());
     }
 
     /// Draw a frame and then feed a key press, in the order the event loop
@@ -1183,20 +1321,20 @@ mod tests {
 
     #[test]
     fn tab_shows_the_first_of_several_completions_in_the_prompt() {
-        // `s` names both `search` and `sort`. The candidate on show is what
-        // says which one the indicator in the corner is counting, so the
+        // `hi` names both `history` and `highlight`. The candidate on show is
+        // what says which one the indicator in the corner is counting, so the
         // prompt has to change as the cycle starts -- a count over the line
         // the user typed says nothing at all.
         let mut tui = tui();
-        type_str(&mut tui, "s");
+        type_str(&mut tui, "hi");
         tui.handle_event(press(KeyCode::Tab));
 
         assert_eq!(
             (tui.prompt.input.as_str(), tui.prompt.cursor),
-            ("search ", 7)
+            ("highlight ", 10)
         );
         let drawn = drawn(&tui, 40, 16);
-        assert!(drawn.contains("> search"), "{drawn}");
+        assert!(drawn.contains("> highlight"), "{drawn}");
         // Second of three: the line as it stands is the first.
         assert!(drawn.contains("1/3"), "{drawn}");
     }
@@ -1275,10 +1413,7 @@ mod tests {
     #[test]
     fn esc_closes_the_side_bar() {
         let (mut tui, session) = bound();
-        session
-            .lock()
-            .unwrap()
-            .show_sidebar(Box::new(FakeSidebar::new("help", "the help text")));
+        show_side_bar(&tui, &session, "help", "the help text");
         type_str(&mut tui, "help");
 
         tui.handle_event(press(KeyCode::Esc));
@@ -1294,10 +1429,7 @@ mod tests {
         // Cycling has its own use for esc -- putting back the text a candidate
         // replaced -- and that use comes first, so the side bar stays open.
         let (mut tui, session) = bound();
-        session
-            .lock()
-            .unwrap()
-            .show_sidebar(Box::new(FakeSidebar::new("help", "the help text")));
+        show_side_bar(&tui, &session, "help", "the help text");
         type_str(&mut tui, "e");
         tui.prompt
             .complete_with(suggestions(&["e", "exit", "export"]));
@@ -1446,6 +1578,47 @@ mod tests {
     }
 
     #[test]
+    fn a_side_bar_which_asks_for_the_focus_is_given_it_as_it_opens() {
+        // `history` is a list to walk, so the keys go to it without a ctrl-tab
+        // first -- it is what the user just asked for.
+        let mut tui = tui();
+        type_str(&mut tui, "history");
+        tui.handle_event(press(KeyCode::Enter));
+
+        assert_eq!(tui.focus, Focus::Side);
+    }
+
+    #[test]
+    fn a_side_bar_which_does_not_ask_for_the_focus_leaves_it_alone() {
+        // `help` is a page read while the next command is typed, and typing it
+        // must not need an esc first.
+        let mut tui = tui();
+        type_str(&mut tui, "help");
+        tui.handle_event(press(KeyCode::Enter));
+
+        assert!(tui.shown.borrow().side_bar.is_some());
+        assert_eq!(tui.focus, Focus::Input);
+    }
+
+    #[test]
+    fn a_side_bar_left_open_does_not_take_the_focus_back() {
+        // It is the opening which moves the focus, not the side bar being
+        // there: once the user has moved the focus off it, the keys after that
+        // have to stay where they were put while the side bar is still up.
+        let mut tui = tui();
+        type_str(&mut tui, "history");
+        tui.handle_event(press(KeyCode::Enter));
+        // Ctrl-tab rather than esc, which would close the side bar as well.
+        tui.handle_event(ctrl_tab(true));
+        assert_eq!(tui.focus, Focus::Input);
+
+        type_str(&mut tui, "x");
+        assert_eq!(tui.focus, Focus::Input);
+        assert_eq!(tui.prompt.input, "x");
+        assert!(tui.shown.borrow().side_bar.is_some());
+    }
+
+    #[test]
     fn the_side_panel_takes_the_focus_only_while_it_is_shown() {
         // A hidden panel is one the user cannot see the focus on, so the ring
         // is the two panels which are always there.
@@ -1498,15 +1671,15 @@ mod tests {
         // instead would leave the prompt on the first of them whatever they
         // pressed.
         let mut tui = tui();
-        type_str(&mut tui, "s");
+        type_str(&mut tui, "hi");
         tui.handle_event(press(KeyCode::Tab));
-        assert_eq!(tui.prompt.input, "search ");
+        assert_eq!(tui.prompt.input, "highlight ");
 
         tui.handle_event(press(KeyCode::Tab));
-        assert_eq!(tui.prompt.input, "sort ");
+        assert_eq!(tui.prompt.input, "history ");
         // Round through the line as it stands, as the arrows go.
         tui.handle_event(press(KeyCode::Tab));
-        assert_eq!(tui.prompt.input, "s");
+        assert_eq!(tui.prompt.input, "hi");
         assert!(tui.prompt.cycle.is_some());
     }
 
@@ -1516,13 +1689,13 @@ mod tests {
         // past. Shift is not one of the modifiers which are left alone, so it
         // arrives here as a key of its own.
         let mut tui = tui();
-        type_str(&mut tui, "s");
+        type_str(&mut tui, "hi");
         tui.handle_event(press(KeyCode::Tab));
 
         tui.handle_event(press(KeyCode::BackTab));
-        assert_eq!(tui.prompt.input, "s");
+        assert_eq!(tui.prompt.input, "hi");
         tui.handle_event(press(KeyCode::BackTab));
-        assert_eq!(tui.prompt.input, "sort ");
+        assert_eq!(tui.prompt.input, "history ");
     }
 
     #[test]
@@ -1677,7 +1850,7 @@ mod tests {
         let (mut tui, session) = bound();
         {
             let mut session = session.lock().unwrap();
-            session.show_sidebar(Box::new(DeafSidebar));
+            session.show_sidebar(Box::new(DeafSidebar), &tui);
             tui.invalidate(session.view_state());
         }
         tui.focus = Focus::Side;
@@ -1736,6 +1909,139 @@ mod tests {
 
         tui.handle_event(press(KeyCode::Down));
         assert_eq!(side_panel(&tui, 40, 18)[..2], ["one", "two"]);
+    }
+
+    #[test]
+    fn the_selected_entry_of_the_history_is_drawn_marked() {
+        // End to end: the number is marked with its padding, so the mark is a
+        // block down the column the numbers make rather than a ragged one
+        // around each of them, and the arrows move it.
+        let mut tui = tui();
+        type_str(&mut tui, "search one");
+        tui.handle_event(press(KeyCode::Enter));
+        type_str(&mut tui, "history");
+        tui.handle_event(press(KeyCode::Enter));
+
+        // The side bar has the focus as it opens, so the arrows are its own.
+        assert_eq!(tui.focus, Focus::Side);
+        assert_eq!(selected(&tui, 100, 20), "   0");
+
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(selected(&tui, 100, 20), "   1");
+        // The input panel is showing the same walk: entry 1 is where the
+        // session started, one frame back of one.
+        let input = input_panel(&tui, 100, 20);
+        assert!(input.iter().any(|line| line.contains("1/1")), "{input:?}");
+
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(selected(&tui, 100, 20), "   0");
+    }
+
+    #[test]
+    fn the_prompt_keeps_the_line_as_it_was_typed_whatever_the_history_keeps() {
+        // Two lists of lines, and only one of them is tidied: the session's
+        // frames say what it did, while the prompt's are the lines the user
+        // typed, which up and down walk back through as a terminal's do.
+        let mut tui = tui();
+        run_lines(&mut tui, &["se   warn", "so time"]);
+
+        assert_eq!(tui.prompt.history, ["se   warn", "so time"]);
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(tui.prompt.input, "so time");
+
+        // The frames the session kept are the tidied ones, which is what a
+        // walk through them shows above the prompt.
+        tui.handle_event(press(KeyCode::Esc));
+        tui.handle_event(shift_arrow(true));
+        assert_eq!(
+            tui.history.as_ref().map(|(l, ..)| l.as_str()),
+            Some("search warn")
+        );
+    }
+
+    #[test]
+    fn a_side_bar_with_nothing_selected_takes_the_last_one_s_mark_away() {
+        // The selection is pushed to the view and kept there, so a side bar
+        // which says nothing about one -- the help -- would otherwise be drawn
+        // with the mark the history left behind.
+        let mut tui = tui();
+        type_str(&mut tui, "history");
+        tui.handle_event(press(KeyCode::Enter));
+        assert_eq!(selected(&tui, 100, 20), "   0");
+
+        // Back to the command input, since the history side bar has the keys.
+        tui.handle_event(ctrl_tab(true));
+        type_str(&mut tui, "help");
+        tui.handle_event(press(KeyCode::Enter));
+        assert_eq!(selected(&tui, 100, 20), "");
+    }
+
+    #[test]
+    fn shift_and_an_arrow_reaches_the_history_side_bar_as_the_arrow_does() {
+        // Shift and the arrows walk the history from the command input; with
+        // the side bar in front of the user they have to keep working there.
+        let mut tui = tui();
+        type_str(&mut tui, "search one");
+        tui.handle_event(press(KeyCode::Enter));
+        type_str(&mut tui, "history");
+        tui.handle_event(press(KeyCode::Enter));
+
+        tui.handle_event(shift_arrow(true));
+        assert_eq!(selected(&tui, 100, 20), "   1");
+        tui.handle_event(shift_arrow(false));
+        assert_eq!(selected(&tui, 100, 20), "   0");
+    }
+
+    #[test]
+    fn a_selected_row_is_kept_in_the_middle_of_the_panel() {
+        // Four lines fit, so the selected one is drawn third: the middle of an
+        // even number of rows is the row after the halfway line.
+        let (tui, session) = bound();
+        let text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight";
+        show_list_side_bar(&tui, &session, text, 4);
+
+        assert_eq!(side_panel(&tui, 40, 18), ["three", "four", "five", "six"]);
+    }
+
+    #[test]
+    fn a_selection_near_either_end_stops_rather_than_leaving_the_panel_empty() {
+        // The middle is only where the selection sits while there is text both
+        // sides of it; at the ends the panel stays full, since empty rows say
+        // less than the lines they would replace.
+        let (tui, session) = bound();
+        let text = "one\ntwo\nthree\nfour\nfive\nsix";
+        show_list_side_bar(&tui, &session, text, 0);
+        assert_eq!(side_panel(&tui, 40, 18), ["one", "two", "three", "four"]);
+
+        show_list_side_bar(&tui, &session, text, 5);
+        assert_eq!(side_panel(&tui, 40, 18), ["three", "four", "five", "six"]);
+    }
+
+    #[test]
+    fn a_text_shorter_than_the_panel_is_not_scrolled_for_its_selection() {
+        let (tui, session) = bound();
+        show_list_side_bar(&tui, &session, "one\ntwo", 1);
+
+        assert_eq!(side_panel(&tui, 40, 18)[..2], ["one", "two"]);
+    }
+
+    #[test]
+    fn a_list_too_wide_for_the_panel_is_cut_short_rather_than_wrapped() {
+        // Wrapped, the rest of a long line would read as an entry of its own;
+        // the mark is what says the line goes on past the panel.
+        let (tui, session) = bound();
+        let line = "   1 > filter level == info and more";
+        show_list_side_bar(&tui, &session, line, 0);
+
+        // A screen 100 wide leaves the side panel's text 29 columns, so the
+        // line keeps 25 of its characters and says so with the mark.
+        assert_eq!(side_panel(&tui, 100, 18)[0], "   1 > filter level == in...");
+        // A page of the same text wraps instead, and keeps every word of it:
+        // how to fit a line is the side bar's own say rather than the panel's.
+        show_side_bar(&tui, &session, "page", line);
+        let wrapped = side_panel(&tui, 100, 18);
+        assert_eq!(wrapped[0], "   1 > filter level == info");
+        assert_eq!(wrapped[1], "  and more");
     }
 
     #[test]
@@ -1812,7 +2118,11 @@ mod tests {
         show_side_bar(&tui, &session, "help", "the help text");
         assert_eq!(
             tui.shown.borrow().side_bar,
-            Some(("help".to_owned(), "the help text".to_owned()))
+            Some(SideBar {
+                title: "help".to_owned(),
+                text: "the help text".to_owned(),
+                overflow: SidebarOverflow::Wrap,
+            })
         );
 
         session.lock().unwrap().close();
@@ -1827,7 +2137,7 @@ mod tests {
         let tui = tui();
         let drawn = drawn(&tui, 80, 16);
         assert!(drawn.contains("<- No input"), "{drawn}");
-        assert!(drawn.contains("Type `help` for help"), "{drawn}");
+        assert!(drawn.contains("Type `h` for help"), "{drawn}");
     }
 
     #[test]
@@ -2400,12 +2710,26 @@ mod tests {
         let mut tui = tui();
         tui.prompt.set_input("a long command line".to_owned());
 
-        let side_bar = (
+        let side_bar = SideBar {
             // Longer than the panel is wide, so the title is squeezed too.
-            "a long side bar title".to_owned(),
-            "side bar text".to_owned(),
-        );
-        for side_bar in [None, Some(side_bar)] {
+            title: "a long side bar title".to_owned(),
+            text: "side bar text".to_owned(),
+            overflow: SidebarOverflow::Wrap,
+        };
+        // Both ways of fitting the text, and the panel pinned to the end of a
+        // text there is no room for at all.
+        let listing = SideBar {
+            overflow: SidebarOverflow::Truncate,
+            ..side_bar.clone()
+        };
+        // A selection past the end of the text, which a panel squeezed to
+        // nothing still has to draw without reaching for a line which is not
+        // there.
+        tui.set_sidebar_selection(Some(Selection {
+            line: 40,
+            columns: 0..4,
+        }));
+        for side_bar in [None, Some(side_bar), Some(listing)] {
             tui.shown.borrow_mut().side_bar = side_bar;
             for width in [1, 2, 10, 40] {
                 for height in [1, 3, 8, 16] {
@@ -2426,17 +2750,19 @@ mod tests {
         tui.handle_event(shift_arrow(true));
         assert_eq!(
             tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
-            Some(("search foo", 2, 2))
+            Some(("sort time", 2, 2))
         );
+        // Back at the oldest frame, which is where the session started: no
+        // line reached it, so there is none to show beside it.
         tui.handle_event(shift_arrow(true));
         assert_eq!(
             tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
-            Some(("sort time", 1, 2))
+            Some(("", 1, 2))
         );
         tui.handle_event(shift_arrow(false));
         assert_eq!(
             tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
-            Some(("search foo", 2, 2))
+            Some(("sort time", 2, 2))
         );
     }
 
@@ -2453,11 +2779,17 @@ mod tests {
         );
 
         tui.handle_event(shift_arrow(true));
-        tui.handle_event(shift_arrow(true));
         // The indicator is against the right edge of the frame's own row.
         assert_eq!(
             input_panel(&tui, 40, 16)[0],
-            "> sort time                      1/2"
+            "> sort time                      2/2"
+        );
+        // The oldest frame has no line which reached it, and the row is still
+        // drawn: it is where the indicator says which frame is on the screen.
+        tui.handle_event(shift_arrow(true));
+        assert_eq!(
+            input_panel(&tui, 40, 16)[0],
+            ">                                1/2"
         );
     }
 
@@ -2630,7 +2962,6 @@ mod tests {
         let mut tui = tui();
         run_lines(&mut tui, &["sort time", "search foo", "sort level"]);
         tui.handle_event(shift_arrow(true));
-        tui.handle_event(shift_arrow(true));
         assert_eq!(
             tui.history.as_ref().map(|(l, ..)| l.as_str()),
             Some("search foo")
@@ -2642,7 +2973,7 @@ mod tests {
         assert_eq!(tui.prompt.input, "sort time");
         // The frame is still the one on the screen: walking the lines is not
         // walking the frames.
-        assert_eq!(tui.history.as_ref().map(|(_, n, m)| (*n, *m)), Some((2, 3)));
+        assert_eq!(tui.history.as_ref().map(|(_, n, m)| (*n, *m)), Some((3, 3)));
     }
 
     #[test]
@@ -2656,7 +2987,7 @@ mod tests {
         type_str(&mut tui, "so");
         tui.handle_event(shift_arrow(true));
         tui.handle_event(press(KeyCode::Up));
-        assert_eq!(tui.prompt.input, "search foo");
+        assert_eq!(tui.prompt.input, "sort time");
 
         tui.handle_event(press(KeyCode::Esc));
         assert_eq!(tui.prompt.input, "so");

@@ -115,6 +115,44 @@ fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
     }
 }
 
+/// What is put on the end of a line which was cut short, in place of the
+/// characters it lost.
+const ELLIPSIS: &str = "...";
+
+/// How much of a line which was cut short is dropped to make room for the
+/// [`ELLIPSIS`]: one more character than the mark itself, so that the line
+/// ends a column clear of the border.
+const CUT: usize = 4;
+
+/// Cut every line of `text` which is wider than `width` down to fit, ending it
+/// with `...` where the rest of it was.
+///
+/// For a panel whose lines are a list rather than a page: a line wrapped onto
+/// the next would read as an entry of its own. Counted in characters, as
+/// [`wrap`] counts them.
+pub(super) fn truncate(text: &str, width: u16) -> String {
+    // Nothing fits in no columns at all, and a line cut to nothing would be
+    // three dots which do not fit either.
+    if width == 0 {
+        return text.to_owned();
+    }
+
+    let width = usize::from(width);
+    text.split('\n')
+        .map(|line| {
+            if line.chars().count() <= width {
+                return line.to_owned();
+            }
+            // A panel too narrow for the mark itself keeps no characters of
+            // the line: what is there to read is that something was cut.
+            let mut cut: String = line.chars().take(width.saturating_sub(CUT)).collect();
+            cut.push_str(ELLIPSIS);
+            cut
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The words of a line, each with the whitespace which came before it.
 ///
 /// Trailing whitespace is left out: it has no word to travel with, and it
@@ -245,5 +283,43 @@ mod tests {
         // else has no words to rebuild from -- it still has to leave a line
         // behind, or everything under it moves up.
         assert_eq!(wrap("a\n      \nb", 3), "a\n\nb");
+    }
+
+    #[test]
+    fn a_line_which_fits_is_not_cut_short() {
+        // Including one exactly as wide as the panel: there is nothing to
+        // drop, so there is nothing to say was dropped.
+        assert_eq!(truncate("one\ntwo", 10), "one\ntwo");
+        assert_eq!(truncate("abcde", 5), "abcde");
+    }
+
+    #[test]
+    fn a_line_which_is_too_wide_ends_in_a_mark_where_the_rest_was() {
+        // Four characters short of the panel, so the mark leaves the last
+        // column clear rather than running up against the border.
+        assert_eq!(truncate("abcdefghij", 8), "abcd...");
+        // One character over is still over.
+        assert_eq!(truncate("abcdef", 5), "a...");
+    }
+
+    #[test]
+    fn every_line_is_cut_on_its_own() {
+        // A list is read a line at a time, so a long one must not take the
+        // lines around it with it.
+        assert_eq!(
+            truncate("short\nabcdefghijkl\nshort", 8),
+            "short\nabcd...\nshort"
+        );
+    }
+
+    #[test]
+    fn a_panel_too_narrow_for_the_mark_keeps_none_of_the_line() {
+        // The mark is all there is room for, and it is what the user has to
+        // see: the line does not end where it looks like it ends.
+        assert_eq!(truncate("abcdef", 3), "...");
+        assert_eq!(truncate("abcdef", 1), "...");
+        // Except at no width at all, where the panel is drawing nothing and
+        // the text is passed on untouched, as `wrap` passes it on.
+        assert_eq!(truncate("abcdef", 0), "abcdef");
     }
 }

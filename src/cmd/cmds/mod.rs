@@ -6,23 +6,88 @@ use crate::{
     session::Completion,
 };
 
+mod clear;
+mod close;
 mod columns;
+mod dirs;
 mod exit;
 mod filter;
 mod help;
+mod highlight;
+mod history;
+mod open;
+mod reset;
+mod run;
 mod search;
+mod show;
 mod sort;
+mod spans;
+mod stdout;
+mod target;
 
-pub const COMMANDS: [Command; 6] = [
+#[rustfmt::skip]
+pub const COMMANDS: [Command; 18] = [
     Command::help(),
     Command::exit(),
+
     Command::filter(),
     Command::search(),
     Command::sort(),
     Command::columns(),
+    Command::highlight(),
+    Command::spans(),
+    Command::target(),
+    Command::dirs(),
+
+    Command::history(),
+    Command::show(),
+    Command::reset(),
+    Command::clear(),
+
+    Command::open(),
+    Command::close(),
+    Command::run(),
+    Command::stdout(),
 ];
 
-pub const CMD_HELP_BREAKS: [bool; 6] = [false, true, false, false, true, false];
+/// Where the help message puts a blank line: after the command each `true` sits
+/// under, to break the list into the groups the commands fall into.
+#[rustfmt::skip]
+pub const CMD_HELP_BREAKS: [bool; 18] = [
+    false, true,
+    false, false, false, false, false, false, false, true,
+    false, false, false, true,
+    false, false, false, false,
+];
+
+/// Run a command which is not written yet, and check that it really does
+/// nothing: a name which is taken but blows up when it is typed would be worse
+/// than no name at all.
+///
+/// Here rather than in each of their files, since every one of them is checked
+/// the same way -- and it goes when the last of them is written.
+#[cfg(test)]
+fn assert_does_nothing(command: &Command) {
+    use crate::{
+        data::display::Data,
+        input::InputSource,
+        session::{State, ViewState},
+    };
+
+    let name = command.name;
+    let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
+    let (state, view) = (command.exec)(State::default(), view_state, Vec::new()).unwrap();
+
+    // `State` is not `PartialEq` -- a whole session's worth of state is not a
+    // value -- so what is checked is each part of it.
+    let default = State::default();
+    assert_eq!(state.columns, default.columns, "{name}");
+    assert_eq!(state.sort, default.sort, "{name}");
+    assert_eq!(state.filter, default.filter, "{name}");
+    assert_eq!(state.search, default.search, "{name}");
+    assert!(view.side_bar.is_none(), "{name}");
+    assert!(!view.terminate, "{name}");
+}
 
 fn no_args_complete(_index: usize, _arg: Option<&ParsedArg>) -> Completion {
     Completion::None
