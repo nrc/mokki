@@ -8,7 +8,10 @@ use crate::{
         cmds::COMMANDS,
         lookup_cmd,
     },
-    session::{Completion, Session, SidebarController, State, View, ViewState},
+    session::{
+        Completion, Key, KeyPress, Session, SidebarController, SidebarScroll, State, View,
+        ViewState,
+    },
 };
 
 impl Command {
@@ -120,11 +123,26 @@ impl SidebarController for HelpSidebar {
         self.text.clone()
     }
 
-    fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
+    /// The help text is a page to read, so the keys which move it are the ones
+    /// which move any page. How far each of them really moves it is the view's
+    /// to say: only the view knows how much of the text is on the screen.
+    fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
+        let by = match key.key {
+            Key::Up => SidebarScroll::Up,
+            Key::Down => SidebarScroll::Down,
+            Key::PageUp => SidebarScroll::PageUp,
+            Key::PageDown => SidebarScroll::PageDown,
+            // Everything else is nothing to do with reading help: the keys
+            // which run commands are the command input's, and the user is one
+            // esc away from them.
+            _ => return,
+        };
+        view.scroll_sidebar(by);
+    }
 }
 
 fn help_msg() -> String {
-    let mut result = "Use `ctrl + tab` to cycle focus between panels.\n\nUse `tab` for autocomplete.\n\nUse `ctrl` + `up`/`down` to browse history.\n\nCommands:\n\n".to_owned();
+    let mut result = "Use `ctrl + tab` to cycle focus between panels.\n\nUse `tab` for autocomplete.\n\nUse `shift` + `up`/`down` to browse history.\n\nCommands:\n\n".to_owned();
     for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
         result.push('`');
         result.push_str(c.name);
@@ -146,8 +164,45 @@ fn help_msg() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
-    use crate::{data::display::Data, input::InputSource};
+    use crate::{Error, data::display::Data, data::model::Model, input::InputSource};
+
+    /// A view which records what the side bar asks it to scroll, so that a
+    /// controller can be pressed without a terminal.
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<SidebarScroll>>);
+
+    impl View for Recorder {
+        fn invalidate(&self, _state: &ViewState) {}
+
+        fn run(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn scroll_sidebar(&self, by: SidebarScroll) {
+            self.0.borrow_mut().push(by);
+        }
+    }
+
+    /// Press a key on a help side bar, and give back what it asked the view
+    /// for.
+    fn press(key: Key) -> Vec<SidebarScroll> {
+        let mut session = Session::new(InputSource::None, Model::new());
+        let view = Recorder::default();
+        HelpSidebar::new().on_press(
+            KeyPress {
+                key,
+                ctrl: false,
+                shift: false,
+            },
+            &mut session,
+            &view,
+        );
+
+        view.0.into_inner()
+    }
 
     /// Run a command against the state of a session which has read nothing, as
     /// the dispatcher will.
@@ -198,6 +253,23 @@ mod tests {
         // Only the first argument is completed: `help` takes one command,
         // and nothing to offer is `None` rather than an empty list.
         assert_eq!(complete_arg(1, None), Completion::None);
+    }
+
+    #[test]
+    fn the_keys_which_move_a_page_move_the_help_text() {
+        assert_eq!(press(Key::Up), [SidebarScroll::Up]);
+        assert_eq!(press(Key::Down), [SidebarScroll::Down]);
+        assert_eq!(press(Key::PageUp), [SidebarScroll::PageUp]);
+        assert_eq!(press(Key::PageDown), [SidebarScroll::PageDown]);
+    }
+
+    #[test]
+    fn any_other_key_does_nothing_to_the_help_text() {
+        // Typing is the command input's, not the help's: a letter pressed here
+        // is neither scrolled by nor swallowed into the side bar.
+        assert_eq!(press(Key::Char('j')), []);
+        assert_eq!(press(Key::Enter), []);
+        assert_eq!(press(Key::Home), []);
     }
 
     #[test]

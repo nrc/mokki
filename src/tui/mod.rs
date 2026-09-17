@@ -42,7 +42,7 @@ use ratatui::widgets::{
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::data::display::{self, Data};
-use crate::session::{Session, View, ViewState};
+use crate::session::{Key, KeyPress, Session, SidebarScroll, View, ViewState};
 
 mod prompt;
 mod screen;
@@ -120,6 +120,37 @@ fn text_width(text: &str) -> u16 {
     u16::try_from(text.chars().count()).unwrap_or(u16::MAX)
 }
 
+/// A key press in the terminal's terms, as the session's.
+///
+/// `None` for a key the session has no name for -- a function key, say: a side
+/// bar can only act on the keys it can be told about, so one it could not be
+/// told about is not sent at all.
+fn key_press(key: KeyEvent) -> Option<KeyPress> {
+    let code = match key.code {
+        KeyCode::Char(c) => Key::Char(c),
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        _ => return None,
+    };
+
+    Some(KeyPress {
+        key: code,
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+        shift: key.modifiers.contains(KeyModifiers::SHIFT),
+    })
+}
+
 /// The state of the TUI: the crate's one [`View`].
 pub struct Tui {
     /// The session being displayed, which every command typed here runs against.
@@ -140,9 +171,13 @@ pub struct Tui {
     /// the panel is, and a frame is drawn before every key is read, so what it
     /// leaves here is what the next key press works from.
     body_height: Cell<u16>,
-    /// The first line of the side panel's text which is drawn: what the up and
-    /// down keys move while that panel has the focus.
-    scroll_side: usize,
+    /// The first line of the side panel's text which is drawn: what the side
+    /// bar's controller asks to be moved while that panel has the focus.
+    ///
+    /// In a `Cell` because the asking comes back through [`View`], whose
+    /// methods take `&self`: the controller is reached with the session
+    /// locked, so it cannot be handed a `&mut Tui`.
+    scroll_side: Cell<usize>,
     /// How many lines the side panel's text came to once wrapped, and how many
     /// rows the last frame had room for.
     ///
@@ -268,7 +303,7 @@ impl Tui {
             // the one a user who has not asked for anything else wants.
             focus: Focus::Input,
             scroll: 0,
-            scroll_side: 0,
+            scroll_side: Cell::new(0),
             side_extent: Cell::new((0, 0)),
             body_height: Cell::new(0),
             shown: RefCell::new(shown),
@@ -387,7 +422,7 @@ impl Tui {
             // Clamped again here, and not only where the keys move it: the
             // side bar can be replaced by a shorter one while the scroll stays
             // where it was, which would otherwise leave the panel empty.
-            let offset = self.scroll_side.min(lines.saturating_sub(1));
+            let offset = self.scroll_side.get().min(lines.saturating_sub(1));
             let offset = u16::try_from(offset).unwrap_or(u16::MAX);
             frame.render_widget(Paragraph::new(text).block(block).scroll((offset, 0)), area);
         }
@@ -511,24 +546,39 @@ impl Tui {
             .min(rows.saturating_sub(visible));
     }
 
-    /// Move the side panel up or down, as far as its text allows.
+    /// Move the side panel by one step of whatever the side bar's controller
+    /// has asked for, as far as its text allows.
     ///
-    /// Only by a line at a time: the panel holds what a side bar has to say
-    /// rather than a list to page through.
-    fn scroll_side(&mut self, down: bool) {
+    /// The controller says which way and how far in its own terms; how far
+    /// that is in lines, and whether there are any to move through, is known
+    /// only here -- the text is wrapped and the panel measured while drawing.
+    fn scroll_side(&self, by: SidebarScroll) {
+        let (lines, height) = self.side_extent.get();
+        // A page is what the last frame had room for; a panel too short for
+        // even one line still moves by one, or the key would do nothing at all.
+        let page = usize::from(height).max(1);
+        let (down, step) = match by {
+            SidebarScroll::Up => (false, 1),
+            SidebarScroll::Down => (true, 1),
+            SidebarScroll::PageUp => (false, page),
+            SidebarScroll::PageDown => (true, page),
+        };
+
         if !down {
-            self.scroll_side = self.scroll_side.saturating_sub(1);
+            self.scroll_side
+                .set(self.scroll_side.get().saturating_sub(step));
             return;
         }
 
         // Down stops with the last line at the foot of the panel, as the main
         // panel's does: scrolling on into lines which are not there would only
         // empty the panel.
-        let (lines, height) = self.side_extent.get();
-        self.scroll_side = self
-            .scroll_side
-            .saturating_add(1)
-            .min(lines.saturating_sub(usize::from(height)));
+        self.scroll_side.set(
+            self.scroll_side
+                .get()
+                .saturating_add(step)
+                .min(lines.saturating_sub(usize::from(height))),
+        );
     }
 
     fn handle_event(&mut self, event: Event) {
@@ -561,7 +611,7 @@ impl Tui {
             }
             // The next side bar is a fresh piece of text, and starts at the top
             // of it rather than wherever the last one was left.
-            self.scroll_side = 0;
+            self.scroll_side.set(0);
         }
     }
 
@@ -583,19 +633,34 @@ impl Tui {
             match key.code {
                 KeyCode::Tab => return self.shift_focus(true),
                 KeyCode::BackTab => return self.shift_focus(false),
-                // Ctrl and the arrows walk the session's history, which the
-                // arrows alone used to do: those are the lines already run
-                // now, which is what a terminal's arrows do and what the user
-                // reaches for far more often. Only from the command input,
-                // which is the panel a walk is driven and drawn from.
-                KeyCode::Up if self.focus == Focus::Input => {
-                    return self.session().history_prev(self);
-                }
-                KeyCode::Down if self.focus == Focus::Input => {
-                    return self.session().history_next(self);
-                }
                 _ => {}
             }
+        }
+
+        // Shift and the arrows walk the session's history, which the arrows
+        // alone used to do: those are the lines already run now, which is what
+        // a terminal's arrows do and what the user reaches for far more often.
+        // Only from the command input, which is the panel a walk is driven and
+        // drawn from -- and only shift on its own, so that a chord with ctrl or
+        // alt in it as well is still free for a command bound later.
+        if key.modifiers == KeyModifiers::SHIFT && self.focus == Focus::Input {
+            match key.code {
+                KeyCode::Up => return self.session().history_prev(self),
+                KeyCode::Down => return self.session().history_next(self),
+                _ => {}
+            }
+        }
+
+        // Everything else goes to the side bar's controller while its panel has
+        // the focus -- modifiers and all, since what a side bar does with a key
+        // is its own business. Esc is the exception: it closes the bar, which
+        // is what the status bar tells the user it does, so the controller
+        // never sees it and cannot keep the user in there.
+        if self.focus == Focus::Side && key.code != KeyCode::Esc {
+            if let Some(press) = key_press(key) {
+                self.session().press(press, self);
+            }
+            return;
         }
 
         // Modified keys are left alone, to keep them free for commands bound
@@ -629,13 +694,9 @@ impl Tui {
                 KeyCode::PageDown => self.scroll_main(Scroll::PageDown),
                 _ => {}
             },
-            // The arrows are all the side panel takes: `SidebarController` has
-            // an `on_press` for the rest, but nothing calls it yet.
-            Focus::Side => match key.code {
-                KeyCode::Up => self.scroll_side(false),
-                KeyCode::Down => self.scroll_side(true),
-                _ => {}
-            },
+            // The side panel's keys are its controller's, and are handled
+            // above: nothing is left to do with one here.
+            Focus::Side => {}
         }
     }
 }
@@ -648,6 +709,10 @@ impl View for Tui {
     /// it here would deadlock.
     fn invalidate(&self, state: &ViewState) {
         *self.shown.borrow_mut() = Shown::new(state);
+    }
+
+    fn scroll_sidebar(&self, by: SidebarScroll) {
+        self.scroll_side(by);
     }
 
     /// Run the TUI until the user quits.
@@ -743,9 +808,9 @@ mod tests {
 
     /// The keys which walk the session's history: the arrows alone are the
     /// prompt's own now.
-    fn ctrl_arrow(up: bool) -> Event {
+    fn shift_arrow(up: bool) -> Event {
         let code = if up { KeyCode::Up } else { KeyCode::Down };
-        Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL))
+        Event::Key(KeyEvent::new(code, KeyModifiers::SHIFT))
     }
 
     /// The key which moves the focus one panel clockwise, or back.
@@ -778,9 +843,25 @@ mod tests {
 
     /// A side bar with a fixed title and contents, so that a test can see one
     /// drawn.
+    ///
+    /// It scrolls on the same keys the real ones do -- the panel's scrolling
+    /// is the view's, but it only happens because a controller asks for it --
+    /// and keeps every press it is given, so that a test can see which keys
+    /// reached it.
     struct FakeSidebar {
         title: &'static str,
         text: &'static str,
+        keys: Arc<Mutex<Vec<KeyPress>>>,
+    }
+
+    impl FakeSidebar {
+        fn new(title: &'static str, text: &'static str) -> FakeSidebar {
+            FakeSidebar {
+                title,
+                text,
+                keys: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
 
     impl SidebarController for FakeSidebar {
@@ -792,7 +873,33 @@ mod tests {
             self.text.to_owned()
         }
 
-        fn on_press(&mut self, _c: char, _session: &mut Session, _view: &dyn View) {}
+        fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
+            self.keys.lock().unwrap().push(key);
+            let by = match key.key {
+                Key::Up => SidebarScroll::Up,
+                Key::Down => SidebarScroll::Down,
+                Key::PageUp => SidebarScroll::PageUp,
+                Key::PageDown => SidebarScroll::PageDown,
+                _ => return,
+            };
+            view.scroll_sidebar(by);
+        }
+    }
+
+    /// A side bar which does nothing with the keys it is given, to show that
+    /// the panel moves only because a controller asks it to.
+    struct DeafSidebar;
+
+    impl SidebarController for DeafSidebar {
+        fn title(&self) -> String {
+            "deaf".to_owned()
+        }
+
+        fn display(&self) -> String {
+            "one\ntwo\nthree\nfour\nfive\nsix".to_owned()
+        }
+
+        fn on_press(&mut self, _key: KeyPress, _session: &mut Session, _view: &dyn View) {}
     }
 
     /// A table to draw, from headers and rows written out as strings.
@@ -901,15 +1008,20 @@ mod tests {
 
     /// Show a side bar on the session, and tell the view about it, as running a
     /// command would.
+    /// Gives back the list the side bar keeps every press it is given in.
     fn show_side_bar(
         tui: &Tui,
         session: &Arc<Mutex<Session>>,
         title: &'static str,
         text: &'static str,
-    ) {
+    ) -> Arc<Mutex<Vec<KeyPress>>> {
+        let side_bar = FakeSidebar::new(title, text);
+        let keys = Arc::clone(&side_bar.keys);
         let mut session = session.lock().unwrap();
-        session.show_sidebar(Box::new(FakeSidebar { title, text }));
+        session.show_sidebar(Box::new(side_bar));
         tui.invalidate(session.view_state());
+
+        keys
     }
 
     /// Draw a frame and then feed a key press, in the order the event loop
@@ -1163,10 +1275,10 @@ mod tests {
     #[test]
     fn esc_closes_the_side_bar() {
         let (mut tui, session) = bound();
-        session.lock().unwrap().show_sidebar(Box::new(FakeSidebar {
-            title: "help",
-            text: "the help text",
-        }));
+        session
+            .lock()
+            .unwrap()
+            .show_sidebar(Box::new(FakeSidebar::new("help", "the help text")));
         type_str(&mut tui, "help");
 
         tui.handle_event(press(KeyCode::Esc));
@@ -1182,10 +1294,10 @@ mod tests {
         // Cycling has its own use for esc -- putting back the text a candidate
         // replaced -- and that use comes first, so the side bar stays open.
         let (mut tui, session) = bound();
-        session.lock().unwrap().show_sidebar(Box::new(FakeSidebar {
-            title: "help",
-            text: "the help text",
-        }));
+        session
+            .lock()
+            .unwrap()
+            .show_sidebar(Box::new(FakeSidebar::new("help", "the help text")));
         type_str(&mut tui, "e");
         tui.prompt
             .complete_with(suggestions(&["e", "exit", "export"]));
@@ -1491,6 +1603,105 @@ mod tests {
         tui.handle_event(press(KeyCode::Down));
         assert_eq!(side_panel(&tui, 40, 18), ["two", "three", "four", "five"]);
         tui.handle_event(press(KeyCode::Up));
+        assert_eq!(side_panel(&tui, 40, 18)[0], "one");
+    }
+
+    #[test]
+    fn every_key_but_the_ones_the_tui_keeps_reaches_the_side_bar() {
+        // The side bar is handed the keys so that it can do its own things
+        // with them, not just scroll; the two it never sees are the two the
+        // user could not get out of the panel without.
+        let (mut tui, session) = bound();
+        let keys = show_side_bar(&tui, &session, "help", "one\ntwo");
+        tui.focus = Focus::Side;
+
+        tui.handle_event(press(KeyCode::Char('x')));
+        tui.handle_event(press(KeyCode::Enter));
+        // Modified keys reach it too: what a side bar makes of a chord is its
+        // own business, unlike in the command input, where they are kept free.
+        tui.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(
+            *keys.lock().unwrap(),
+            [
+                KeyPress {
+                    key: Key::Char('x'),
+                    ctrl: false,
+                    shift: false,
+                },
+                KeyPress {
+                    key: Key::Enter,
+                    ctrl: false,
+                    shift: false,
+                },
+                KeyPress {
+                    key: Key::Char('f'),
+                    ctrl: true,
+                    shift: false,
+                },
+            ]
+        );
+
+        // Shift and the arrows walk the session's history from the command
+        // input, but the side bar's keys are the side bar's: it is told which
+        // arrow, and that shift was on it, and makes of that what it likes.
+        tui.handle_event(shift_arrow(true));
+        assert_eq!(
+            keys.lock().unwrap().last(),
+            Some(&KeyPress {
+                key: Key::Up,
+                ctrl: false,
+                shift: true,
+            })
+        );
+
+        // Esc closes the bar rather than reaching it, and ctrl-tab moves the
+        // focus on, so neither is added to the list.
+        tui.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Tab,
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(tui.focus, Focus::Input);
+        tui.focus = Focus::Side;
+        tui.handle_event(press(KeyCode::Esc));
+        assert!(!session.lock().unwrap().has_sidebar());
+        assert_eq!(keys.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn the_side_panel_moves_only_because_its_side_bar_asks_it_to() {
+        // Scrolling is the panel's to do but the side bar's to ask for: one
+        // which wants the arrows for something else keeps them.
+        let (mut tui, session) = bound();
+        {
+            let mut session = session.lock().unwrap();
+            session.show_sidebar(Box::new(DeafSidebar));
+            tui.invalidate(session.view_state());
+        }
+        tui.focus = Focus::Side;
+        assert_eq!(side_panel(&tui, 40, 18), ["one", "two", "three", "four"]);
+
+        for _ in 0..3 {
+            tui.handle_event(press(KeyCode::Down));
+        }
+        assert_eq!(side_panel(&tui, 40, 18)[0], "one");
+    }
+
+    #[test]
+    fn the_side_panel_pages_by_what_it_has_room_for() {
+        // Four lines fit, so a page down starts at the line after the four on
+        // show -- nothing is stepped over, and nothing is read twice.
+        let (mut tui, session) = bound();
+        let text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten";
+        show_side_bar(&tui, &session, "help", text);
+        tui.focus = Focus::Side;
+        side_panel(&tui, 40, 18);
+
+        tui.handle_event(press(KeyCode::PageDown));
+        assert_eq!(side_panel(&tui, 40, 18), ["five", "six", "seven", "eight"]);
+        tui.handle_event(press(KeyCode::PageUp));
         assert_eq!(side_panel(&tui, 40, 18)[0], "one");
     }
 
@@ -2205,24 +2416,24 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_up_and_down_walk_the_history_while_the_command_input_has_the_focus() {
-        // Ctrl-up is a step back into the frames already run, so the first press
+    fn shift_up_and_down_walk_the_history_while_the_command_input_has_the_focus() {
+        // Shift-up is a step back into the frames already run, so the first press
         // lands on the last of them rather than the one before it: nothing has
         // been walked to yet for it to step back from.
         let mut tui = tui();
         run_lines(&mut tui, &["sort time", "search foo"]);
 
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
         assert_eq!(
             tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
             Some(("search foo", 2, 2))
         );
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
         assert_eq!(
             tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
             Some(("sort time", 1, 2))
         );
-        tui.handle_event(ctrl_arrow(false));
+        tui.handle_event(shift_arrow(false));
         assert_eq!(
             tui.history.as_ref().map(|(l, n, m)| (l.as_str(), *n, *m)),
             Some(("search foo", 2, 2))
@@ -2241,8 +2452,8 @@ mod tests {
             "> search foo                        "
         );
 
-        tui.handle_event(ctrl_arrow(true));
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
+        tui.handle_event(shift_arrow(true));
         // The indicator is against the right edge of the frame's own row.
         assert_eq!(
             input_panel(&tui, 40, 16)[0],
@@ -2258,7 +2469,7 @@ mod tests {
         run_lines(&mut tui, &["sort time"]);
         type_str(&mut tui, "sea");
 
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
         assert_eq!(tui.prompt.input, "sea");
         assert_eq!(tui.prompt.cursor, 3);
         assert_eq!(input_panel(&tui, 40, 16)[1].trim_end(), "> sea");
@@ -2274,34 +2485,50 @@ mod tests {
         let mut tui = tui();
         run_lines(&mut tui, &["sort time"]);
 
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
         assert!(tui.history.is_some());
-        tui.handle_event(ctrl_arrow(false));
+        tui.handle_event(shift_arrow(false));
         assert_eq!(tui.history, None);
         // And the line last run is back above the prompt.
         assert_eq!(input_panel(&tui, 40, 16)[0].trim_end(), "> sort time");
     }
 
     #[test]
-    fn ctrl_up_at_the_first_frame_stays_on_it() {
+    fn ctrl_and_the_arrows_are_free_again() {
+        // The history moved to shift, so ctrl and an arrow is a chord with
+        // nothing bound to it: it walks neither the frames nor the lines.
+        let (mut tui, _session) = bound();
+        run_lines(&mut tui, &["sort time", "sort level"]);
+
+        for up in [true, false] {
+            let code = if up { KeyCode::Up } else { KeyCode::Down };
+            tui.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL)));
+        }
+
+        assert_eq!(tui.history, None);
+        assert_eq!(tui.prompt.input, "");
+    }
+
+    #[test]
+    fn shift_up_at_the_first_frame_stays_on_it() {
         // Keeping no debt at the top: pressing up there must not have to be
         // undone by as many presses of down before anything moves.
         let mut tui = tui();
         run_lines(&mut tui, &["sort time", "search foo"]);
 
         for _ in 0..5 {
-            tui.handle_event(ctrl_arrow(true));
+            tui.handle_event(shift_arrow(true));
         }
         assert_eq!(tui.history.as_ref().map(|(_, n, m)| (*n, *m)), Some((1, 2)));
-        tui.handle_event(ctrl_arrow(false));
+        tui.handle_event(shift_arrow(false));
         assert_eq!(tui.history.as_ref().map(|(_, n, m)| (*n, *m)), Some((2, 2)));
     }
 
     #[test]
-    fn ctrl_up_with_nothing_run_yet_does_nothing() {
+    fn shift_up_with_nothing_run_yet_does_nothing() {
         let mut tui = tui();
-        tui.handle_event(ctrl_arrow(true));
-        tui.handle_event(ctrl_arrow(false));
+        tui.handle_event(shift_arrow(true));
+        tui.handle_event(shift_arrow(false));
         assert_eq!(tui.history, None);
     }
 
@@ -2314,7 +2541,7 @@ mod tests {
         run_lines(&mut tui, &["sort time"]);
         show_side_bar(&tui, &session, "help", "text");
 
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
         tui.handle_event(press(KeyCode::Esc));
         assert_eq!(tui.history, None);
         assert!(session.lock().unwrap().has_sidebar());
@@ -2330,8 +2557,8 @@ mod tests {
         // of where they had walked to.
         let mut tui = tui();
         run_lines(&mut tui, &["sort time", "search foo"]);
-        tui.handle_event(ctrl_arrow(true));
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
+        tui.handle_event(shift_arrow(true));
 
         run_lines(&mut tui, &["sort level"]);
         assert_eq!(tui.history, None);
@@ -2402,8 +2629,8 @@ mod tests {
         // the end of the list.
         let mut tui = tui();
         run_lines(&mut tui, &["sort time", "search foo", "sort level"]);
-        tui.handle_event(ctrl_arrow(true));
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
+        tui.handle_event(shift_arrow(true));
         assert_eq!(
             tui.history.as_ref().map(|(l, ..)| l.as_str()),
             Some("search foo")
@@ -2427,7 +2654,7 @@ mod tests {
         run_lines(&mut tui, &["sort time", "search foo"]);
         show_side_bar(&tui, &session, "help", "text");
         type_str(&mut tui, "so");
-        tui.handle_event(ctrl_arrow(true));
+        tui.handle_event(shift_arrow(true));
         tui.handle_event(press(KeyCode::Up));
         assert_eq!(tui.prompt.input, "search foo");
 

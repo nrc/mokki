@@ -19,9 +19,9 @@ use crate::{
 mod history;
 mod view;
 
-pub use view::{View, ViewState};
+pub use view::{Key, KeyPress, SidebarScroll, View, ViewState};
 
-use history::{Frame, History};
+use history::History;
 use view::StatusMessage;
 
 pub struct Runtime {
@@ -82,6 +82,26 @@ impl Session {
 
     pub fn close(&mut self) {
         self.view_state.hide_sidebar();
+    }
+
+    /// Hand a key to the side bar's controller, if there is one.
+    ///
+    /// The controller is taken out of the view state for the call and put back
+    /// after it: it is handed the whole session, which it is otherwise part of.
+    /// Put back only if nothing else has been shown in the meantime -- the
+    /// press can run a command, and a controller which has been replaced is
+    /// one the user has moved on from.
+    pub fn press(&mut self, key: KeyPress, view: &dyn View) {
+        let Some(mut controller) = self.view_state.side_bar.take() else {
+            return;
+        };
+        self.view_state.sidebar_hidden = false;
+        controller.on_press(key, self, view);
+        // Back it goes, unless the press has shown another side bar or closed
+        // this one: either way the user has moved on from it.
+        if self.view_state.side_bar.is_none() && !self.view_state.sidebar_hidden {
+            self.view_state.side_bar = Some(controller);
+        }
     }
 
     /// Show a side bar, for tests in other modules.
@@ -425,7 +445,9 @@ const DEFAULT_SORT_COLUMNS: [(Column, Order); 2] = [
 pub trait SidebarController: Send {
     fn title(&self) -> String;
     fn display(&self) -> String;
-    fn on_press(&mut self, c: char, session: &mut Session, view: &dyn View);
+    /// Handle a key pressed while the side bar has the focus, which is every
+    /// key but the ones the view keeps for itself; see [`Session::press`].
+    fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View);
 }
 
 #[cfg(test)]
@@ -456,6 +478,90 @@ mod tests {
 
     fn session() -> Session {
         Session::new(InputSource::None, Model::new())
+    }
+
+    /// A side bar which does whatever a test has told it to do with the key it
+    /// is given, so that what happens to it afterwards can be seen.
+    struct Sidebar {
+        name: &'static str,
+        /// What to do when pressed: show the side bar it names, close this
+        /// one, or nothing.
+        on_press: Option<Option<&'static str>>,
+    }
+
+    impl SidebarController for Sidebar {
+        fn title(&self) -> String {
+            self.name.to_owned()
+        }
+
+        fn display(&self) -> String {
+            self.name.to_owned()
+        }
+
+        fn on_press(&mut self, _key: KeyPress, session: &mut Session, _view: &dyn View) {
+            match self.on_press {
+                Some(Some(name)) => session.view_state.show_sidebar(Box::new(Sidebar {
+                    name,
+                    on_press: None,
+                })),
+                Some(None) => session.close(),
+                None => {}
+            }
+        }
+    }
+
+    /// Press a key on a side bar which does `on_press`, and give back the
+    /// title of whatever side bar is shown afterwards.
+    fn press(on_press: Option<Option<&'static str>>) -> Option<String> {
+        let mut session = session();
+        session.show_sidebar(Box::new(Sidebar {
+            name: "first",
+            on_press,
+        }));
+        session.press(
+            KeyPress {
+                key: Key::Char('x'),
+                ctrl: false,
+                shift: false,
+            },
+            &Recorder::default(),
+        );
+
+        session.view_state.side_bar.as_ref().map(|s| s.title())
+    }
+
+    #[test]
+    fn a_side_bar_is_still_there_after_a_key_it_did_nothing_with() {
+        // It is taken out of the view state to be handed the session it is
+        // part of, so putting it back is the whole of what the usual press
+        // does.
+        assert_eq!(press(None).as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn a_side_bar_which_shows_another_is_replaced_by_it() {
+        assert_eq!(press(Some(Some("second"))).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_side_bar_which_closes_itself_stays_closed() {
+        // The one being pressed is missing from the view state either way, so
+        // closing has to be told apart from being taken out for the press.
+        assert_eq!(press(Some(None)), None);
+    }
+
+    #[test]
+    fn a_key_pressed_with_no_side_bar_shown_does_nothing() {
+        let mut session = session();
+        session.press(
+            KeyPress {
+                key: Key::Char('x'),
+                ctrl: false,
+                shift: false,
+            },
+            &Recorder::default(),
+        );
+        assert!(!session.has_sidebar());
     }
 
     /// Run a line against a fresh session, and give back both sides.
