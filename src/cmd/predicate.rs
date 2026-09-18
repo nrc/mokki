@@ -1,4 +1,7 @@
-use std::fmt;
+use std::{
+    fmt,
+    hash::{Hash, Hasher},
+};
 
 use crate::{
     UserError,
@@ -10,7 +13,7 @@ use crate::{
 
 /// A test an event either passes or fails, written as an atom, or as an
 /// operator applied to predicates: `!level`, `level >= 3 & message >> x`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Predicate {
     /// Something to compare rather than a comparison: what an event is tested
     /// against, and what a test is made of.
@@ -31,6 +34,20 @@ pub enum Atom {
     Column(Column),
     Number(f64),
     String(String),
+}
+
+/// Hashed by hand for the number, which is a float and so has no `Hash` of
+/// its own; its bits stand in for it, which agrees with `PartialEq` for every
+/// value but `NaN`.
+impl Hash for Atom {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Atom::Column(c) => c.hash(state),
+            Atom::Number(n) => n.to_bits().hash(state),
+            Atom::String(s) => s.hash(state),
+        }
+    }
 }
 
 impl Atom {

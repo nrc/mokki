@@ -87,10 +87,13 @@ impl History {
         self.current = None;
     }
 
+    /// The frame one step newer, or `None` at the newest one -- where the step
+    /// is out of the walk and into the state it started from, which is the
+    /// session's to put back and not a frame at all. The walk is left where it
+    /// is either way, so that nothing ends it by asking.
     pub fn next(&mut self) -> Option<&Frame> {
         let cur = self.current? + 1;
         if cur >= self.frames.len() {
-            self.current = None;
             return None;
         }
         self.current = Some(cur);

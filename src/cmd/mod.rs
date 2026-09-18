@@ -11,7 +11,7 @@ mod cmds;
 pub(crate) mod parse;
 pub(crate) mod predicate;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Column {
     Date,
     Time,

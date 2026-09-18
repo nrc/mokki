@@ -185,7 +185,7 @@ mod tests {
     use crate::{
         cmd::{args::parse_args, predicate::Predicate},
         data::{
-            display::{Data, render},
+            display::{Cache, Data},
             json,
         },
         session::Order,
@@ -215,11 +215,12 @@ mod tests {
             filter: Some(Predicate::parse(&args).expect("the filter is a predicate")),
             search: None,
         };
-        let Data::Table(table) = render(model, &state) else {
+        let Data::Table(table) = Cache::new().render(model, &state) else {
             panic!("not a table: `{filter}`");
         };
         table
             .rows
+            .clone()
             .into_iter()
             .map(|mut row| row.remove(0))
             .collect()
@@ -342,7 +343,7 @@ mod tests {
             filter: Some(Predicate::parse(&args).unwrap()),
             search: None,
         };
-        let Data::Table(table) = render(&model, &state) else {
+        let Data::Table(table) = Cache::new().render(&model, &state) else {
             panic!("not a table");
         };
 
@@ -370,11 +371,12 @@ mod tests {
             filter: None,
             search: Some(term.to_owned()),
         };
-        let Data::Table(table) = render(model, &state) else {
+        let Data::Table(table) = Cache::new().render(model, &state) else {
             panic!("not a table: `{term}`");
         };
         table
             .rows
+            .clone()
             .into_iter()
             .map(|mut row| row.remove(0))
             .collect()
@@ -437,7 +439,7 @@ mod tests {
             filter: Some(Predicate::parse(&args).unwrap()),
             search: Some("demo".to_owned()),
         };
-        let Data::Table(table) = render(&model, &state) else {
+        let Data::Table(table) = Cache::new().render(&model, &state) else {
             panic!("not a table");
         };
 

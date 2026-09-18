@@ -10,7 +10,10 @@ use crate::{
         parse::{parse, parse_for_completion},
         predicate::Predicate,
     },
-    data::{display, model::Model},
+    data::{
+        display::{self, Cache},
+        model::Model,
+    },
     input::{Input, InputSource},
     session::view::PersistedViewState,
     tui::Tui,
@@ -61,18 +64,23 @@ pub struct Session {
     // todo need to be able to update the model as input progresses
     model: Model,
     commands: Dispatcher,
+    /// The renderings already made from the model and a state, so that walking
+    /// the history back and forth does not redraw each one from scratch.
+    render_cache: Cache,
 }
 
 impl Session {
     pub(crate) fn new(input: InputSource, model: Model) -> Self {
         let state = State::default();
+        let mut render_cache = Cache::new();
         Session {
-            view_state: ViewState::new(&input, display::render(&model, &state), &state),
+            view_state: ViewState::new(&input, render_cache.render(&model, &state), &state),
             undo_view_state: None,
             state,
             history: History::new(input),
             model,
             commands: Dispatcher {},
+            render_cache,
         }
     }
 
@@ -157,13 +165,30 @@ impl Session {
     }
 
     pub fn history_next(&mut self, view: &dyn View) {
+        // A step forward from the newest frame is a step out of the walk
+        // altogether: the entry in front of it is 0, the state the session was
+        // in when the walk began, which is not a frame and so is not something
+        // `History::next` can give back. Only the session has it, kept aside
+        // in `undo_view_state`, so this is where the step lands.
+        let Some(current) = self.history.current_index() else {
+            return;
+        };
+        if current + 1 >= self.history.frames.len() {
+            self.history_reset(view);
+            return;
+        }
+
         if let Some(f) = self.history.next() {
             if self.undo_view_state.is_none() {
                 self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
             }
             self.state = f.state.clone();
-            self.view_state
-                .with_persisted(&self.model, &self.state, f.view_state.clone());
+            self.view_state.with_persisted(
+                &mut self.render_cache,
+                &self.model,
+                &self.state,
+                f.view_state.clone(),
+            );
             self.refresh_sidebar(view);
             view.invalidate(&self.view_state());
         }
@@ -175,8 +200,12 @@ impl Session {
                 self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
             }
             self.state = f.state.clone();
-            self.view_state
-                .with_persisted(&self.model, &self.state, f.view_state.clone());
+            self.view_state.with_persisted(
+                &mut self.render_cache,
+                &self.model,
+                &self.state,
+                f.view_state.clone(),
+            );
             self.refresh_sidebar(view);
             view.invalidate(&self.view_state());
         }
@@ -195,8 +224,12 @@ impl Session {
             self.history.reset();
             if let Some((state, view_state)) = self.undo_view_state.take() {
                 self.state = state;
-                self.view_state
-                    .with_persisted(&self.model, &self.state, view_state);
+                self.view_state.with_persisted(
+                    &mut self.render_cache,
+                    &self.model,
+                    &self.state,
+                    view_state,
+                );
             }
             return true;
         }
@@ -214,8 +247,12 @@ impl Session {
             self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
         }
         self.state = frame.state;
-        self.view_state
-            .with_persisted(&self.model, &self.state, frame.view_state);
+        self.view_state.with_persisted(
+            &mut self.render_cache,
+            &self.model,
+            &self.state,
+            frame.view_state,
+        );
 
         true
     }
@@ -236,7 +273,8 @@ impl Session {
         self.history.reset();
         if let Some((s, v)) = self.undo_view_state.take() {
             self.state = s;
-            self.view_state.with_persisted(&self.model, &self.state, v);
+            self.view_state
+                .with_persisted(&mut self.render_cache, &self.model, &self.state, v);
             self.refresh_sidebar(view);
             view.invalidate(&self.view_state());
         }
@@ -359,7 +397,7 @@ impl Session {
             Ok((state, view_state)) => {
                 self.view_state = view_state;
                 self.view_state.status.update_from_state(&state);
-                self.view_state.content = display::render(&self.model, &state);
+                self.view_state.content = self.render_cache.render(&self.model, &state);
                 self.state = state;
                 // `clear` throws the frames away, which it cannot do itself
                 // for the same reason: they are the session's.
@@ -393,6 +431,7 @@ impl Session {
                 let (state, view_state) = before;
                 self.state = state;
                 self.view_state = ViewState::from_persisted(
+                    &mut self.render_cache,
                     &self.history.input,
                     &self.model,
                     &self.state,
@@ -511,7 +550,7 @@ impl Completion {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct State {
     pub columns: Vec<Column>,
     pub sort: Vec<(Column, Order)>,
@@ -545,7 +584,7 @@ impl Default for State {
 }
 
 /// The direction a sort column is read in.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Order {
     #[default]
     Ascending,
@@ -1045,5 +1084,37 @@ mod tests {
         session.handle_input("help", &view);
         assert_eq!(session.history.indicator(), walked);
         assert_eq!(session.history.frames.len(), 2);
+    }
+
+    #[test]
+    fn walking_forward_from_the_newest_frame_lands_back_where_the_walk_began() {
+        // The bug this is here for: the step off the newest frame gave back no
+        // frame -- because entry 0 is not one -- and the session took that for
+        // nothing to do, leaving the user stuck one line back from where they
+        // started, with no way to the state they were in.
+        let mut session = session();
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+        session.handle_input("search two", &view);
+
+        session.history_prev(&view);
+        session.history_prev(&view);
+        assert_eq!(session.state.search, None, "the oldest frame");
+
+        session.history_next(&view);
+        assert_eq!(session.state.search.as_deref(), Some("one"));
+
+        session.history_next(&view);
+        assert_eq!(session.state.search.as_deref(), Some("two"));
+        // Out of the walk, not merely at its newest frame: the indicator is
+        // gone and the state put aside for it has been taken back.
+        assert_eq!(session.history.indicator(), None);
+        assert!(session.undo_view_state.is_none());
+
+        // And a step further is a key with nothing to do, rather than one
+        // which drops back into the frames.
+        session.history_next(&view);
+        assert_eq!(session.state.search.as_deref(), Some("two"));
+        assert_eq!(session.history.indicator(), None);
     }
 }

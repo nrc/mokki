@@ -1,4 +1,8 @@
-use std::{collections::HashMap, num::NonZeroUsize};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    num::NonZeroUsize,
+};
 
 use jiff::Timestamp;
 use serde_json::{Map, Value as JsonValue};
@@ -19,6 +23,62 @@ pub struct Model {
     span_ids: HashMap<SpanKey, SpanId>,
     file_ids: HashMap<String, FileId>,
     thread_ids: HashMap<String, usize>,
+
+    /// The hash of everything above, worked out once by [`Model::finish`]
+    /// rather than on every [`Hash`] of the model -- which is asked for
+    /// whenever a rendering has to be checked against the data it was made
+    /// from, and would otherwise walk every event each time.
+    hash: u64,
+}
+
+/// The stored hash and nothing else: the model is hashed by what
+/// [`Model::finish`] last saw, so a model which has been pushed to since is
+/// hashed as it was before those events arrived.
+impl Hash for Model {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
+impl Model {
+    /// Work out the hash of the model as it now stands, to be called once the
+    /// model has been filled -- and again after anything is added to it, since
+    /// nothing else keeps the stored hash up to date.
+    pub fn finish(&mut self) {
+        let mut hasher = DefaultHasher::new();
+        self.hash_contents(&mut hasher);
+        self.hash = hasher.finish();
+    }
+
+    /// Everything the model holds, for [`Model::finish`].
+    ///
+    /// The interning tables are left out: they are built from the lists above
+    /// them, so a model whose lists hash the same has the same tables, and
+    /// hashing a `HashMap` would have to order it first anyway.
+    fn hash_contents<H: Hasher>(&self, state: &mut H) {
+        let Model {
+            events,
+            spans,
+            files,
+            directories,
+            root_directory,
+            by_thread,
+            root_spans,
+            span_ids: _,
+            file_ids: _,
+            thread_ids: _,
+            // The stored hash itself is not part of what is hashed.
+            hash: _,
+        } = self;
+
+        events.hash(state);
+        spans.hash(state);
+        files.hash(state);
+        directories.hash(state);
+        root_directory.hash(state);
+        by_thread.hash(state);
+        root_spans.hash(state);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,7 +90,7 @@ pub struct FileId(NonZeroUsize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DirectoryId(NonZeroUsize);
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub struct Event {
     pub(super) span: Option<SpanId>,
     pub time: Option<Timestamp>,
@@ -53,7 +113,7 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub struct File {
     /// The path as the formatter emitted it, not just the last component.
     name: String,
@@ -69,7 +129,7 @@ pub struct File {
 /// path's first component is a directory named `/`.
 ///
 /// Both lists are ordered by name.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub struct Directory {
     name: String,
     parent: Option<DirectoryId>,
@@ -77,7 +137,7 @@ pub struct Directory {
     files: Vec<FileId>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub struct Span {
     pub name: String,
     pub fields: Result<Vec<(String, Value)>, String>,
@@ -88,7 +148,7 @@ pub struct Span {
     events: Vec<EventId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Thread {
     id: Option<u64>,
     name: Option<String>,
@@ -111,6 +171,24 @@ pub enum Value {
     Float(f64),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
+}
+
+/// Hashed by hand for the float, which has no `Hash` of its own: two floats
+/// which are equal here have the same bits, since `PartialEq` on `Value`
+/// compares them bitwise-equal values too -- except `NaN`, which is equal to
+/// nothing, so hashing it as its bits is sound if unhelpful.
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Value::Null => {}
+            Value::String(s) => s.hash(state),
+            Value::Int(i) => i.hash(state),
+            Value::Float(f) => f.to_bits().hash(state),
+            Value::Array(vs) => vs.hash(state),
+            Value::Object(fields) => fields.hash(state),
+        }
+    }
 }
 
 impl Value {
@@ -171,6 +249,7 @@ impl Model {
             span_ids: HashMap::new(),
             file_ids: HashMap::new(),
             thread_ids: HashMap::new(),
+            hash: 0,
         }
     }
 
@@ -466,6 +545,7 @@ impl FromIterator<json::Event> for Model {
     fn from_iter<I: IntoIterator<Item = json::Event>>(events: I) -> Model {
         let mut model = Model::new();
         model.extend(events);
+        model.finish();
         model
     }
 }
@@ -474,6 +554,7 @@ impl<'a> FromIterator<&'a json::Event> for Model {
     fn from_iter<I: IntoIterator<Item = &'a json::Event>>(events: I) -> Model {
         let mut model = Model::new();
         model.extend(events);
+        model.finish();
         model
     }
 }
@@ -1573,5 +1654,27 @@ mod tests {
             std::mem::size_of::<Option<EventId>>(),
             std::mem::size_of::<EventId>()
         );
+    }
+
+    /// The hash a model reports is the one `finish` left, not one worked out
+    /// on the spot: a model pushed to since hashes as it did before, which is
+    /// why anything which adds events has to call `finish` again.
+    #[test]
+    fn a_model_is_hashed_as_finish_last_saw_it() {
+        fn hashed(model: &Model) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            model.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let mut model = Model::new();
+        model.finish();
+        let empty = hashed(&model);
+
+        model.push(&event(MINIMAL));
+        assert_eq!(hashed(&model), empty, "the stored hash has not been redone");
+
+        model.finish();
+        assert_ne!(hashed(&model), empty);
     }
 }

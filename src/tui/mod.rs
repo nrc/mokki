@@ -873,6 +873,8 @@ impl View for Tui {
 #[cfg(test)]
 mod tests {
 
+    use std::rc::Rc;
+
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Position;
@@ -1024,23 +1026,23 @@ mod tests {
 
     /// A table to draw, from headers and rows written out as strings.
     fn table(headers: &[&str], rows: &[&[&str]]) -> Data {
-        Data::Table(display::Table {
+        Data::Table(Rc::new(display::Table {
             headers: headers.iter().map(|h| (*h).to_owned()).collect(),
             rows: rows
                 .iter()
                 .map(|row| row.iter().map(|c| (*c).to_owned()).collect())
                 .collect(),
-        })
+        }))
     }
 
     /// A table of `count` rows, numbered so that a test can tell which of them
     /// the panel is showing.
     fn numbered(count: usize) -> Data {
         let rows: Vec<Vec<String>> = (0..count).map(|i| vec![format!("row{i}")]).collect();
-        Data::Table(display::Table {
+        Data::Table(Rc::new(display::Table {
             headers: vec!["head".to_owned()],
             rows,
-        })
+        }))
     }
 
     /// Put a table in the main panel, and tell the view, as a command would.

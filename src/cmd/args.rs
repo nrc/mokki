@@ -197,7 +197,7 @@ impl fmt::Display for ParsedArgKind {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Symbol {
     EqEq,
     NotEq,

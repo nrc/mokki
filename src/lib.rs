@@ -72,6 +72,7 @@ fn parse_input(input: &mut dyn Input) -> Model {
     for event in input.events() {
         model.push(&event);
     }
+    model.finish();
 
     model
 }

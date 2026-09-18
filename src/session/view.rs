@@ -2,7 +2,10 @@ use std::{fmt, ops::Range};
 
 use crate::{
     Error,
-    data::{display, model::Model},
+    data::{
+        display::{self, Cache},
+        model::Model,
+    },
     input::InputSource,
     session::{SidebarController, State},
 };
@@ -79,6 +82,7 @@ impl ViewState {
     }
 
     pub(crate) fn from_persisted(
+        cache: &mut Cache,
         input: &InputSource,
         model: &Model,
         state: &State,
@@ -91,7 +95,7 @@ impl ViewState {
         };
         status.update_from_state(state);
         ViewState {
-            content: display::render(model, state),
+            content: cache.render(model, state),
             status,
             input_message: String::new(),
             side_bar: None,
@@ -107,13 +111,14 @@ impl ViewState {
 
     pub(crate) fn with_persisted(
         &mut self,
+        cache: &mut Cache,
         model: &Model,
         state: &State,
         view_state: PersistedViewState,
     ) {
         self.status.message = view_state.message;
         self.status.update_from_state(state);
-        self.content = display::render(model, state);
+        self.content = cache.render(model, state);
         self.input_message = String::new();
         self.shown_init_sidebar_msg = view_state.shown_init_sidebar_msg;
     }
