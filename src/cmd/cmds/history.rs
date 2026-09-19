@@ -88,25 +88,16 @@ impl HistorySidebar {
     }
 }
 
-/// The entry the selection is on: 0 for the state the session is in now, 1 for
-/// the frame the last command ran from.
-///
-/// Read out of the history rather than kept beside it: the walk moves under the
-/// side bar as well -- shift and the arrows walk it from the command input --
-/// and the selection is where the walk has got to, not a second opinion about
-/// it. Not walking at all is entry 0, the newest end of the history.
-fn selected(history: &History) -> usize {
-    history
-        .current_index()
-        .map_or(0, |index| history.frames.len() - index)
-}
-
 /// The line the selection sits on.
 ///
 /// Every entry is two lines, in the order `render` writes them: the oldest
-/// frame at the top, and now at the foot.
+/// frame at the top, and now at the foot. Which entry is selected is the
+/// history's own to say -- the walk moves under the side bar as well, since
+/// shift and the arrows walk it from the command input, and the selection is
+/// where the walk has got to rather than a second opinion about it.
 fn selected_line(history: &History) -> usize {
-    2 * (history.frames.len() - selected(history).min(history.frames.len()))
+    let entries = history.entry_count();
+    2 * (entries - history.selected_entry().min(entries))
 }
 
 impl SidebarController for HistorySidebar {
@@ -151,8 +142,8 @@ impl SidebarController for HistorySidebar {
     fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View) {
         // Read from the session, which is where the selection lives: the side
         // bar is drawing the walk rather than keeping one of its own.
-        let frames = session.history().frames.len();
-        let selected = selected(session.history());
+        let frames = session.history().entry_count();
+        let selected = session.history().selected_entry();
         let to = match key.key {
             // Up the panel is back in time, since the oldest entry is at the
             // top; both ends stop rather than wrap round.
@@ -195,13 +186,13 @@ impl SidebarController for HistorySidebar {
 /// frame -- it is the session's own -- so it is handed in.
 fn render(history: &History, state: &State) -> String {
     let mut result = String::new();
-    let frames = &history.frames;
+    let frames = history.frames();
     for (i, frame) in frames.iter().enumerate() {
         entry(
             &mut result,
             frames.len() - i,
             history.input_into(i),
-            &frame.state.summary(),
+            &frame.snapshot.state.summary(),
         );
     }
     entry(
@@ -255,7 +246,7 @@ mod tests {
     /// A session with `lines` run and the history side bar open, with the view
     /// which has been watching it.
     fn opened(lines: &[&str]) -> (Session, Blind) {
-        let mut session = Session::new(InputSource::None, Model::new());
+        let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Blind::default();
         for line in lines {
             session.handle_input(line, &view);
@@ -567,7 +558,7 @@ mod tests {
     fn the_command_takes_a_frame_to_go_to() {
         // The side bar opens on that entry, and the session is walked to it:
         // `history 2` is the same as opening the side bar and pressing 2.
-        let mut session = Session::new(InputSource::None, Model::new());
+        let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Blind::default();
         session.handle_input("search one", &view);
         session.handle_input("search two", &view);
@@ -581,7 +572,7 @@ mod tests {
     fn a_frame_which_is_not_there_is_reported_rather_than_guessed_at() {
         // The side bar still opens: the number was wrong, and the list of
         // frames is what says what the right ones are.
-        let mut session = Session::new(InputSource::None, Model::new());
+        let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Blind::default();
         session.handle_input("search one", &view);
         session.handle_input("history 7", &view);
@@ -614,7 +605,7 @@ mod tests {
         // The side bar outlives the command which opened it, so a list taken
         // once would be wrong by the next command: it is written again from
         // the session every time the session changes.
-        let mut session = Session::new(InputSource::None, Model::new());
+        let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Blind::default();
         session.handle_input("history", &view);
         let before = session.view_state().side_bar.as_ref().unwrap().display();

@@ -11,9 +11,11 @@ pub enum Error {
     #[display("{0}")]
     #[from]
     Io(std::io::Error),
-    #[display("{1}: {0}")]
+    #[display("could not open file {1}: {0}")]
     #[from]
     FileOpen(std::io::Error, String),
+    #[display("could not write to file {1}: {0}")]
+    FileWrite(std::io::Error, String),
     #[display("multiple errors")]
     #[from]
     Multiple(Vec<Error>),

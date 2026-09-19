@@ -1,5 +1,7 @@
 use std::{fmt, ops::Range};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     Error,
     data::{
@@ -50,7 +52,8 @@ pub struct ViewState {
     pub terminate: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct PersistedViewState {
     pub(crate) shown_init_sidebar_msg: bool,
     pub(crate) message: StatusMessage,
@@ -64,23 +67,19 @@ impl ViewState {
     pub(crate) fn new(input: &InputSource, content: display::Data, state: &State) -> Self {
         ViewState {
             content,
-            status: Status {
-                input: input.to_string(),
-                summary: state.summary(),
-                message: StatusMessage::Init,
-            },
-            input_message: String::new(),
-            side_bar: None,
-
-            sidebar_hidden: false,
-            sidebar_opened: false,
-            history_goto: None,
-            clear_history: false,
-            shown_init_sidebar_msg: false,
-            terminate: false,
+            status: Status::new(input, state, StatusMessage::Init),
+            ..Default::default()
         }
     }
 
+    /// A view state built around what was saved of one, for a session read
+    /// back from its file and for one putting itself back after a line which
+    /// did not run.
+    ///
+    /// Everything which is not saved starts again: what is not in the file is
+    /// what the session has no memory of, and a side bar is the caller's to
+    /// put back if it has one -- see
+    /// [`Session::handle_input`](crate::session::Session::handle_input).
     pub(crate) fn from_persisted(
         cache: &mut Cache,
         input: &InputSource,
@@ -88,27 +87,17 @@ impl ViewState {
         state: &State,
         view_state: PersistedViewState,
     ) -> Self {
-        let mut status = Status {
-            input: input.to_string(),
-            summary: String::new(),
-            message: view_state.message,
-        };
-        status.update_from_state(state);
         ViewState {
             content: cache.render(model, state),
-            status,
-            input_message: String::new(),
-            side_bar: None,
-
-            sidebar_hidden: false,
-            sidebar_opened: false,
-            history_goto: None,
-            clear_history: false,
+            status: Status::new(input, state, view_state.message),
             shown_init_sidebar_msg: view_state.shown_init_sidebar_msg,
-            terminate: false,
+            ..Default::default()
         }
     }
 
+    /// Put a saved view state back into this one, keeping everything which is
+    /// not saved: the side bar above all, which a walk through the history
+    /// moves the screen under rather than closing.
     pub(crate) fn with_persisted(
         &mut self,
         cache: &mut Cache,
@@ -155,6 +144,16 @@ pub struct Status {
 }
 
 impl Status {
+    /// The bar as it reads for a state: what the session is showing, under the
+    /// input it is showing it from.
+    fn new(input: &InputSource, state: &State, message: StatusMessage) -> Status {
+        Status {
+            input: input.to_string(),
+            summary: state.summary(),
+            message,
+        }
+    }
+
     pub fn title(&self) -> String {
         "Sawmill".to_owned()
     }
@@ -178,7 +177,7 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub(crate) enum StatusMessage {
     #[default]
     None,

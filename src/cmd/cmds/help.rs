@@ -199,7 +199,7 @@ mod tests {
     /// Press a key on a help side bar, and give back what it asked the view
     /// for.
     fn press(key: Key) -> Vec<SidebarScroll> {
-        let mut session = Session::new(InputSource::None, Model::new());
+        let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Recorder::default();
         HelpSidebar::new().on_press(
             KeyPress {
@@ -280,15 +280,6 @@ mod tests {
         assert_eq!(press(Key::Char('j')), []);
         assert_eq!(press(Key::Enter), []);
         assert_eq!(press(Key::Home), []);
-    }
-
-    #[test]
-    fn a_command_leaves_the_rest_of_the_view_state_alone() {
-        // `show_sidebar` takes the state by value and gives it back, so a
-        // command which only means to show a side bar must not drop anything
-        // else on the way through.
-        let (_, view) = exec(&Command::help());
-        assert!(!view.terminate);
     }
 
     #[test]

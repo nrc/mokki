@@ -1,9 +1,6 @@
 use std::path::PathBuf;
 
-use crate::{
-    data::model::Model,
-    input::{Input, InputSource},
-};
+use crate::input::InputSource;
 
 mod cmd;
 mod data;
@@ -13,10 +10,9 @@ mod session;
 mod tui;
 
 pub use errors::Error;
-// Both are used throughout the crate but neither is part of its interface:
-// `InputError` is what a `UserError` carries, and the helper is how the paths
-// which gather problems finish.
-pub(crate) use errors::{InputError, UserError, unless_errors};
+use errors::{InputError, UserError, unless_errors};
+
+const DEFAULT_SESSION_FILE: &str = "sawmill-session.json";
 
 pub fn run_tui(opts: Options) -> Result<(), Error> {
     // Nothing which can fail on startup may run once the TUI has the terminal,
@@ -32,6 +28,8 @@ pub struct Options {
     pub input_files: Vec<PathBuf>,
     pub cmd_line: Option<String>,
     pub session_file: Option<PathBuf>,
+    pub persist: bool,
+    pub watch: bool,
 }
 
 impl Options {
@@ -59,63 +57,32 @@ impl Options {
             InputSource::Files(self.input_files.clone())
         }
     }
-}
 
-/// Read everything the input has for us into a fresh [`Model`].
-///
-/// Neither input blocks: files have been read whole by the time they get here,
-/// while a command which has only just started often has nothing to give yet.
-/// Either way this is only the model as it stands at startup -- events which
-/// arrive later come in through [`Input::refresh`].
-fn parse_input(input: &mut dyn Input) -> Model {
-    let mut model = Model::new();
-    for event in input.events() {
-        model.push(&event);
+    /// The returned bool indicates if the user supplied the session file.
+    fn in_session_file(&self) -> (PathBuf, bool) {
+        (
+            self.session_file
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SESSION_FILE.into()),
+            self.session_file.is_some(),
+        )
     }
-    model.finish();
 
-    model
+    fn out_session_file(&self) -> Option<PathBuf> {
+        if !self.persist {
+            return None;
+        }
+        Some(
+            self.session_file
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SESSION_FILE.into()),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fmt;
-
     use super::*;
-    use crate::data::json;
-
-    /// An input over a fixed list of events, so that the tests here do not have
-    /// to go through a file or a command to get one.
-    struct Fake(Vec<json::Event>);
-
-    impl fmt::Display for Fake {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("fake")
-        }
-    }
-
-    impl Input for Fake {
-        fn refresh(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-
-        fn next_event(&mut self) -> Option<json::Event> {
-            if self.0.is_empty() {
-                None
-            } else {
-                Some(self.0.remove(0))
-            }
-        }
-    }
-
-    fn fake(lines: &[&str]) -> Fake {
-        Fake(
-            lines
-                .iter()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect(),
-        )
-    }
 
     fn files(paths: &[&str]) -> Vec<PathBuf> {
         paths.iter().map(PathBuf::from).collect()
@@ -126,6 +93,8 @@ mod tests {
             input_files: files(input_files),
             cmd_line: cmd_line.map(str::to_owned),
             session_file: None,
+            persist: false,
+            watch: false,
         }
     }
 
@@ -176,28 +145,6 @@ mod tests {
         let opts = options(&[], None);
         opts.validate().unwrap();
         assert!(session::Runtime::init(opts).is_ok());
-    }
-
-    #[test]
-    fn every_event_in_the_input_reaches_the_model() {
-        let mut input = fake(&[
-            r#"{"level":"INFO","fields":{"message":"one"}}"#,
-            r#"{"level":"WARN","fields":{"message":"two"}}"#,
-        ]);
-        let model = parse_input(&mut input);
-
-        assert_eq!(model.event_count(), 2);
-        // Drained, not copied: the events are the model's now, and refreshing
-        // the input must not hand the same ones over again.
-        assert!(input.next_event().is_none());
-    }
-
-    #[test]
-    fn an_input_with_nothing_yet_gives_an_empty_model() {
-        // The ordinary case for a command, which has barely started running by
-        // the time we read it.
-        let model = parse_input(&mut fake(&[]));
-        assert_eq!(model.event_count(), 0);
     }
 
     #[test]

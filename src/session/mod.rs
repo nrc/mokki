@@ -1,7 +1,10 @@
 use std::{
     mem::take,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Options, UserError,
@@ -10,16 +13,22 @@ use crate::{
         parse::{parse, parse_for_completion},
         predicate::Predicate,
     },
-    data::{
-        display::{self, Cache},
-        model::Model,
-    },
+    data::{display::Cache, model::Model},
     input::{Input, InputSource},
-    session::view::PersistedViewState,
+    session::{
+        history::Snapshot,
+        persist::{SessionFile, SessionFileRef},
+    },
     tui::Tui,
 };
 
+/// Only [`Session::set_content`] needs the module itself, and only a test
+/// calls that.
+#[cfg(test)]
+use crate::data::display;
+
 mod history;
+mod persist;
 mod view;
 
 pub use history::History;
@@ -36,13 +45,54 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    // todo reload from session file
-
     pub fn init(opts: Options) -> Result<Runtime, Error> {
-        let source = opts.input();
+        // A session file which cannot be read is only worth complaining about
+        // if this one was asked for: the default name is a guess at what might
+        // be lying in the working directory, and a guess which comes to
+        // nothing is how a session usually starts.
+        let (path, named) = opts.in_session_file();
+        let (saved, error) = match persist::read(&path) {
+            Ok(saved) => (Some(saved), None),
+            // A file which is not there yet is not a failure to read one:
+            // `-s` on a session which has never been saved is naming where to
+            // save it, which is the usual way to start one.
+            Err(_) if !path.exists() => (None, None),
+            Err(e) => (None, named.then_some(e)),
+        };
+
+        // Whatever the user named wins over what the session was saved from:
+        // a line naming an input is a line asking to look at that input, and
+        // the saved one is only what to fall back on.
+        let source = match (opts.input(), &saved) {
+            (InputSource::None, Some(saved)) => saved.history.input.clone(),
+            (source, _) => source,
+        };
+
         let mut input = source.clone().open()?;
-        let model = crate::parse_input(&mut input);
-        let session = Arc::new(Mutex::new(Session::new(source, model)));
+        let model = parse_input(&mut input);
+        // A file the user named and which could not be read is left alone
+        // rather than written over: whatever is in it is theirs, and the first
+        // command would otherwise throw it away without even a backup.
+        let out_file = if error.is_some() {
+            None
+        } else {
+            opts.out_session_file()
+        };
+        let mut session = match saved {
+            Some(saved) => Session::from_file(source, model, out_file, saved),
+            None => Session::new(source, model, out_file),
+        };
+        if let Some(error) = error {
+            // Nowhere else for it to go: the TUI is about to take the
+            // terminal, so anything printed here would be wiped by the
+            // alternate screen. It says what follows from the failure as well
+            // as the failure, since the session carrying on unsaved is the
+            // part the user has to know about.
+            session.view_state.status.message = StatusMessage::Error(format!(
+                "The session file could not be read, so this session will not be saved: {error}"
+            ));
+        }
+        let session = Arc::new(Mutex::new(session));
 
         Ok(Runtime {
             view: Box::new(Tui::new(Arc::clone(&session))),
@@ -56,10 +106,33 @@ impl Runtime {
     }
 }
 
+/// Read everything the input has for us into a fresh [`Model`].
+///
+/// Neither input blocks: files have been read whole by the time they get here,
+/// while a command which has only just started often has nothing to give yet.
+/// Either way this is only the model as it stands at startup -- events which
+/// arrive later come in through [`Input::refresh`].
+fn parse_input(input: &mut dyn Input) -> Model {
+    let mut model = Model::new();
+    for event in input.events() {
+        model.push(&event);
+    }
+    model.finish();
+
+    model
+}
+
 pub struct Session {
     state: State,
     view_state: ViewState,
-    undo_view_state: Option<(State, PersistedViewState)>,
+    /// Where the session is when it is not looking back: entry 0, kept aside
+    /// while the history is walked, and `None` when there is no walk going on.
+    ///
+    /// Entry 0 is not a frame -- no line has been run from it -- so there is
+    /// nowhere in the history to keep it. It is what stepping forward out of
+    /// a walk puts back, and what the session file is written from; see
+    /// [`Session::save`].
+    entry_zero: Option<Snapshot>,
     history: History,
     // todo need to be able to update the model as input progresses
     model: Model,
@@ -67,20 +140,84 @@ pub struct Session {
     /// The renderings already made from the model and a state, so that walking
     /// the history back and forth does not redraw each one from scratch.
     render_cache: Cache,
+    /// Where the session is saved after every change, or `None` for a session
+    /// which is not saved at all -- one started without `-s`, or with
+    /// `--no-persist`; see [`Options::out_session_file`].
+    out_file: Option<PathBuf>,
 }
 
 impl Session {
-    pub(crate) fn new(input: InputSource, model: Model) -> Self {
+    pub(crate) fn new(input: InputSource, model: Model, out_file: Option<PathBuf>) -> Self {
         let state = State::default();
         let mut render_cache = Cache::new();
         Session {
             view_state: ViewState::new(&input, render_cache.render(&model, &state), &state),
-            undo_view_state: None,
+            entry_zero: None,
             state,
             history: History::new(input),
             model,
             commands: Dispatcher {},
             render_cache,
+            out_file,
+        }
+    }
+
+    /// A session put back as it was saved.
+    ///
+    /// The input does not come back with it: what the session reads is
+    /// whatever has already been opened for it, which is the saved input only
+    /// when the user named none -- see [`Runtime::init`]. The frames keep
+    /// theirs pointed at what is really being read, since that is what the
+    /// status bar names and what the file is saved as next time.
+    ///
+    /// A walk through the frames comes back with them. The saved snapshot is
+    /// entry 0 whatever the history was showing, so a session saved mid-walk
+    /// is put back by showing the frame the walk had reached and keeping
+    /// entry 0 in [`entry_zero`](Self::entry_zero) -- which is both where
+    /// stepping forward out of the walk lands and what the file is saved as
+    /// next time, exactly as if the walk had been made here.
+    pub(crate) fn from_file(
+        input: InputSource,
+        model: Model,
+        out_file: Option<PathBuf>,
+        saved: SessionFile,
+    ) -> Session {
+        let SessionFile {
+            snapshot,
+            mut history,
+        } = saved;
+        history.input = input.clone();
+
+        // The frame the walk had reached, if it was in the middle of one. A
+        // `current` pointing at no frame is a file which has been edited into
+        // nonsense; it is read as no walk rather than turned down, since there
+        // is a session in it either way.
+        let showing = history.current_frame().cloned();
+        if showing.is_none() {
+            history.reset();
+        }
+
+        let (entry_zero, showing) = match showing {
+            Some(frame) => (Some(snapshot), frame.snapshot),
+            None => (None, snapshot),
+        };
+
+        let mut render_cache = Cache::new();
+        Session {
+            view_state: ViewState::from_persisted(
+                &mut render_cache,
+                &input,
+                &model,
+                &showing.state,
+                showing.view,
+            ),
+            entry_zero,
+            state: showing.state,
+            history,
+            model,
+            commands: Dispatcher {},
+            render_cache,
+            out_file,
         }
     }
 
@@ -164,97 +301,105 @@ impl Session {
         self.view_state.input_message = message.to_owned();
     }
 
+    /// Where the session is now, to keep or to put back.
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            state: self.state.clone(),
+            view: self.view_state.persisted(),
+        }
+    }
+
+    /// Put a snapshot on the screen: the state, and everything drawn from it.
+    fn show(&mut self, snapshot: Snapshot) {
+        self.state = snapshot.state;
+        self.view_state.with_persisted(
+            &mut self.render_cache,
+            &self.model,
+            &self.state,
+            snapshot.view,
+        );
+    }
+
+    /// Show a frame the walk has reached, keeping where the session was as
+    /// entry 0 if this is the step which started the walk.
+    fn walk_to(&mut self, snapshot: Snapshot) {
+        if self.entry_zero.is_none() {
+            // Taken rather than copied: the state is about to be written over
+            // by the frame being walked to.
+            self.entry_zero = Some(Snapshot {
+                state: take(&mut self.state),
+                view: self.view_state.persisted(),
+            });
+        }
+        self.show(snapshot);
+    }
+
+    /// Tell everything which follows the session that it has moved: the file
+    /// it is saved in, the side bar, and the view.
+    fn changed(&mut self, view: &dyn View) {
+        self.save(false);
+        self.refresh_sidebar(view);
+        view.invalidate(self.view_state());
+    }
+
     pub fn history_next(&mut self, view: &dyn View) {
         // A step forward from the newest frame is a step out of the walk
         // altogether: the entry in front of it is 0, the state the session was
         // in when the walk began, which is not a frame and so is not something
         // `History::next` can give back. Only the session has it, kept aside
-        // in `undo_view_state`, so this is where the step lands.
+        // in `entry_zero`, so this is where the step lands.
         let Some(current) = self.history.current_index() else {
             return;
         };
-        if current + 1 >= self.history.frames.len() {
+        if current + 1 >= self.history.entry_count() {
             self.history_reset(view);
             return;
         }
 
         if let Some(f) = self.history.next() {
-            if self.undo_view_state.is_none() {
-                self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
-            }
-            self.state = f.state.clone();
-            self.view_state.with_persisted(
-                &mut self.render_cache,
-                &self.model,
-                &self.state,
-                f.view_state.clone(),
-            );
-            self.refresh_sidebar(view);
-            view.invalidate(&self.view_state());
+            let snapshot = f.snapshot.clone();
+            self.walk_to(snapshot);
+            // The walk is part of the history, so where it has got to is
+            // another thing the file has to be told about.
+            self.changed(view);
         }
     }
 
     pub fn history_prev(&mut self, view: &dyn View) {
         if let Some(f) = self.history.prev() {
-            if self.undo_view_state.is_none() {
-                self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
-            }
-            self.state = f.state.clone();
-            self.view_state.with_persisted(
-                &mut self.render_cache,
-                &self.model,
-                &self.state,
-                f.view_state.clone(),
-            );
-            self.refresh_sidebar(view);
-            view.invalidate(&self.view_state());
+            let snapshot = f.snapshot.clone();
+            self.walk_to(snapshot);
+            self.changed(view);
         }
     }
 
     /// Walk the history to the entry the side bar lists as `number`: 0 for
     /// where the session is now, 1 for the frame the last command ran from.
     ///
-    /// Gives back whether there was such an entry -- the number comes from the
-    /// user, through `history 3` or a digit pressed in the side bar, so it may
-    /// name nothing at all.
-    fn goto_frame(&mut self, number: usize) -> bool {
+    /// The number comes from the user, through `history 3` or a digit pressed
+    /// in the side bar, so it may name nothing at all -- which is the error,
+    /// worded for whoever typed it, since that is who one of the two callers
+    /// shows it to.
+    fn goto_entry(&mut self, number: usize) -> Result<(), UserError> {
         // 0 is not a frame but the state the walk started from, which is what
         // ending the walk puts back.
         if number == 0 {
             self.history.reset();
-            if let Some((state, view_state)) = self.undo_view_state.take() {
-                self.state = state;
-                self.view_state.with_persisted(
-                    &mut self.render_cache,
-                    &self.model,
-                    &self.state,
-                    view_state,
-                );
+            if let Some(snapshot) = self.entry_zero.take() {
+                self.show(snapshot);
             }
-            return true;
+            return Ok(());
         }
 
-        // The entries are numbered back from the newest, so the oldest frame
-        // is numbered by how many there are and a number past that names
-        // nothing.
-        let Some(index) = self.history.frames.len().checked_sub(number) else {
-            return false;
-        };
-        let Some(frame) = self.history.goto(index).cloned() else {
-            return false;
-        };
-        if self.undo_view_state.is_none() {
-            self.undo_view_state = Some((take(&mut self.state), self.view_state.persisted()));
-        }
-        self.state = frame.state;
-        self.view_state.with_persisted(
-            &mut self.render_cache,
-            &self.model,
-            &self.state,
-            frame.view_state,
-        );
+        let snapshot = self
+            .history
+            .goto_entry(number)
+            .ok_or_else(|| UserError::Other(format!("no frame {number} in the history")))?
+            .snapshot
+            .clone();
+        self.walk_to(snapshot);
 
-        true
+        Ok(())
     }
 
     /// Walk the history to an entry, for a side bar whose keys pick one.
@@ -263,20 +408,16 @@ impl Session {
     /// history shorter than it is a key with nothing to do, not a mistake to
     /// report.
     pub fn select_history(&mut self, number: usize, view: &dyn View) {
-        if self.goto_frame(number) {
-            self.refresh_sidebar(view);
-            view.invalidate(&self.view_state());
+        if self.goto_entry(number).is_ok() {
+            self.changed(view);
         }
     }
 
     pub fn history_reset(&mut self, view: &dyn View) {
         self.history.reset();
-        if let Some((s, v)) = self.undo_view_state.take() {
-            self.state = s;
-            self.view_state
-                .with_persisted(&mut self.render_cache, &self.model, &self.state, v);
-            self.refresh_sidebar(view);
-            view.invalidate(&self.view_state());
+        if let Some(snapshot) = self.entry_zero.take() {
+            self.show(snapshot);
+            self.changed(view);
         }
     }
 
@@ -293,14 +434,14 @@ impl Session {
         view.set_sidebar_selection(None);
         // The state at the newest end of the session rather than the one on
         // the screen: a walk through the history is a look back, and the
-        // session's own state is kept in `undo_view_state` to come back to --
-        // so walking must not rewrite the entry the walk started from. Read
-        // from the fields rather than through a method of its own, so that the
-        // side bar can be borrowed out of the view state beside it.
+        // session's own state is kept in `entry_zero` to come back to -- so
+        // walking must not rewrite the entry the walk started from. Read from
+        // the fields rather than through a method of its own, so that the side
+        // bar can be borrowed out of the view state beside it.
         let state = self
-            .undo_view_state
+            .entry_zero
             .as_ref()
-            .map_or(&self.state, |(state, _)| state);
+            .map_or(&self.state, |zero| &zero.state);
         if let Some(side_bar) = self.view_state.side_bar.as_mut() {
             side_bar.refresh(&self.history, state, view);
         }
@@ -340,6 +481,79 @@ impl Session {
         self.view_state.terminate
     }
 
+    /// Write the session to its file, if it has one.
+    ///
+    /// Called after anything which changes the history or the state, since the
+    /// file is meant to be what the session is now rather than what it was
+    /// when it was last asked to save. A failure is reported in the status bar
+    /// and otherwise carried on from: the session is still there to be worked
+    /// on, and there is nothing else to do about a file which cannot be
+    /// written.
+    ///
+    /// `back_up` moves the existing file aside first, for `clear` -- which
+    /// throws away everything the file holds, and would otherwise write the
+    /// work out of existence.
+    fn save(&mut self, back_up: bool) {
+        // Cloned so that the status bar can be written to below, which the
+        // borrow of the path would otherwise be in the way of.
+        let Some(path) = self.out_file.clone() else {
+            return;
+        };
+
+        // Taken before the file is written, since a backup which fails stops
+        // the write and has something of its own to say in the status bar --
+        // which the borrows the write is made from would be in the way of.
+        let backed_up = if back_up {
+            match persist::back_up(&path) {
+                Ok(backed_up) => backed_up,
+                // The backup is the whole point of taking one here, so a
+                // failed one stops the write: better to leave the old session
+                // in place than to clear it away with nothing kept.
+                Err(e) => {
+                    self.view_state.status.message = StatusMessage::Error(format!(
+                        "The session file could not be backed up, so this session has not been saved: {e}"
+                    ));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        // Entry 0 rather than what is on the screen: a walk through the
+        // history is a look back, and the state the walk is showing is a
+        // frame, already written as one. The state the walk started from is
+        // the session's own, and kept aside in `entry_zero` while it goes on.
+        let showing = self.view_state.persisted();
+        let (state, view_state) = match &self.entry_zero {
+            Some(zero) => (&zero.state, &zero.view),
+            None => (&self.state, &showing),
+        };
+        // Borrowed rather than built: the file is written after every change,
+        // and copying the history to write it would be the most of the work.
+        let written = persist::write(
+            &path,
+            &SessionFileRef {
+                state,
+                view_state,
+                history: &self.history,
+            },
+        );
+
+        if let Err(e) = written {
+            self.view_state.status.message =
+                StatusMessage::Error(format!("This session could not be saved: {e}"));
+            return;
+        }
+
+        // Said only when a file was really moved: there is nothing to tell
+        // the user about a session which had not been saved yet.
+        if let Some(backed_up) = backed_up {
+            self.view_state.status.message =
+                StatusMessage::Text(format!("Session backed up to {}", backed_up.display()));
+        }
+    }
+
     pub fn handle_input(&mut self, input: &str, view: &dyn View) {
         self.view_state.input_message = String::new();
 
@@ -350,7 +564,7 @@ impl Session {
             Ok(None) => {
                 self.history_reset(view);
                 self.view_state.status.message = StatusMessage::None;
-                view.invalidate(&self.view_state());
+                view.invalidate(self.view_state());
                 return;
             }
             Ok(Some(command)) => command,
@@ -370,23 +584,25 @@ impl Session {
 
         // Where to put the session back to if the line does not run, which is
         // also the frame it goes into the history as.
-        let before = (self.state.clone(), self.view_state.persisted());
+        let before = self.snapshot();
         // Only a command which changes what the session shows is something to
         // walk back to. One which does not -- `help`, a side bar, `exit` --
         // adds no frame, and leaves a walk through the frames where it is
         // rather than ending it; see [`Command::historic`].
-        let historic = cmd.historic();
-        if historic {
-            // Under the command's own name and with the spacing tidied: the
-            // history is a list of what the session did, so two lines which
-            // did the same thing read the same way; see [`Command::canonical`].
-            self.history.push_frame(
-                before.0.clone(),
-                before.1.clone(),
-                cmd.canonical(&command, input),
-            );
-            self.undo_view_state = None;
-        }
+        //
+        // Worked out here rather than where the frame is pushed, because
+        // running the line takes the parsed arguments the canonical form is
+        // written from. Under the command's own name and with the spacing
+        // tidied: the history is a list of what the session did, so two lines
+        // which did the same thing read the same way; see
+        // [`Command::canonical`].
+        let canonical = cmd.historic().then(|| cmd.canonical(&command, input));
+        // Taken out of what the command is handed, and put back after it. The
+        // side bar is the session's rather than the line's: a command which
+        // says nothing about it leaves the one which is open alone, and a
+        // command which fails takes the whole view state down with it. This is
+        // what [`Session::press`] does with it, for the same reason.
+        let side_bar = self.view_state.side_bar.take();
         self.view_state.status.message = StatusMessage::None;
 
         match (cmd.exec())(
@@ -396,47 +612,65 @@ impl Session {
         ) {
             Ok((state, view_state)) => {
                 self.view_state = view_state;
+                // Unless the command has put up a side bar of its own or
+                // closed this one, which is either way the user moving on
+                // from it.
+                if self.view_state.side_bar.is_none() && !self.view_state.sidebar_hidden {
+                    self.view_state.side_bar = side_bar;
+                }
                 self.view_state.status.update_from_state(&state);
                 self.view_state.content = self.render_cache.render(&self.model, &state);
                 self.state = state;
+                // The frame goes in now that the line has run, rather than
+                // before it: pushing one throws away the frames in front of a
+                // walk, and taking it away again would not bring them back.
+                if let Some(line) = canonical {
+                    self.history.push_frame(before, line);
+                    self.entry_zero = None;
+                }
                 // `clear` throws the frames away, which it cannot do itself
                 // for the same reason: they are the session's.
-                if take(&mut self.view_state.clear_history) {
+                let cleared = take(&mut self.view_state.clear_history);
+                if cleared {
                     self.history.clear();
-                    self.undo_view_state = None;
+                    self.entry_zero = None;
                 }
                 // A command can ask for the history to be walked to a frame --
                 // `history 3` does -- which it cannot do itself: the frames
                 // are the session's, and the command is handed neither them
                 // nor a way to reach them.
                 if let Some(number) = take(&mut self.view_state.history_goto)
-                    && !self.goto_frame(number)
+                    && let Err(e) = self.goto_entry(number)
                 {
-                    self.view_state.status.message =
-                        StatusMessage::Error(format!("no frame {number} in the history"));
+                    // Reported here rather than through `fail`: the command
+                    // itself ran, and what it did is on the screen, so the
+                    // line is not put back and the history is not reset.
+                    self.view_state.status.message = StatusMessage::Error(e.message().to_owned());
                 }
+                // Before the side bar is refreshed and the view invalidated,
+                // so that anything the save has to say is on the screen with
+                // what the command did rather than a draw later.
+                self.save(cleared);
                 // After the state is put back, and after the command has had
                 // its say: a side bar it has just opened is filled in here
                 // rather than by the command, which cannot see the session.
                 self.refresh_sidebar(view);
-                view.invalidate(&self.view_state());
+                view.invalidate(self.view_state());
             }
             Err(e) => {
-                // A line which did not run is nothing to walk back to, so the
-                // frame it was given goes again; the session is put back from
-                // the copy either way.
-                if historic {
-                    self.history.frames.pop();
-                }
-                let (state, view_state) = before;
-                self.state = state;
+                // A line which did not run leaves no frame and changes
+                // nothing: the session is put back from the copy taken before
+                // it, side bar and all -- the view state it was handed went
+                // down with it.
+                self.state = before.state;
                 self.view_state = ViewState::from_persisted(
                     &mut self.render_cache,
                     &self.history.input,
                     &self.model,
                     &self.state,
-                    view_state,
+                    before.view,
                 );
+                self.view_state.side_bar = side_bar;
                 self.fail(e, view);
             }
         }
@@ -467,7 +701,7 @@ impl Session {
             UserError::Other(s) => self.view_state.status.message = StatusMessage::Error(s),
         }
 
-        view.invalidate(&self.view_state());
+        view.invalidate(self.view_state());
     }
 
     pub fn complete(&mut self, input: &str) -> Completion {
@@ -550,7 +784,10 @@ impl Completion {
     }
 }
 
-#[derive(Debug, Clone, Hash)]
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
+// A session file written by an older build can be missing a field which has
+// since been added; the state it does not mention is the default one.
+#[serde(default)]
 pub struct State {
     pub columns: Vec<Column>,
     pub sort: Vec<(Column, Order)>,
@@ -677,10 +914,77 @@ pub trait SidebarController: Send {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::{cell::RefCell, fmt, path::Path};
 
     use super::*;
-    use crate::data::model::Model;
+    use crate::{
+        data::{json, model::Model},
+        session::view::PersistedViewState,
+    };
+
+    /// A snapshot of a state with nothing to say about the screen it was on,
+    /// which is what the tests here push frames of.
+    fn snapshot(state: State) -> Snapshot {
+        Snapshot {
+            state,
+            view: PersistedViewState::default(),
+        }
+    }
+
+    /// An input over a fixed list of events, so that the tests here do not have
+    /// to go through a file or a command to get one.
+    struct Fake(Vec<json::Event>);
+
+    impl fmt::Display for Fake {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("fake")
+        }
+    }
+
+    impl Input for Fake {
+        fn refresh(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn next_event(&mut self) -> Option<json::Event> {
+            if self.0.is_empty() {
+                None
+            } else {
+                Some(self.0.remove(0))
+            }
+        }
+    }
+
+    fn fake(lines: &[&str]) -> Fake {
+        Fake(
+            lines
+                .iter()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn every_event_in_the_input_reaches_the_model() {
+        let mut input = fake(&[
+            r#"{"level":"INFO","fields":{"message":"one"}}"#,
+            r#"{"level":"WARN","fields":{"message":"two"}}"#,
+        ]);
+        let model = parse_input(&mut input);
+
+        assert_eq!(model.event_count(), 2);
+        // Drained, not copied: the events are the model's now, and refreshing
+        // the input must not hand the same ones over again.
+        assert!(input.next_event().is_none());
+    }
+
+    #[test]
+    fn an_input_with_nothing_yet_gives_an_empty_model() {
+        // The ordinary case for a command, which has barely started running by
+        // the time we read it.
+        let model = parse_input(&mut fake(&[]));
+        assert_eq!(model.event_count(), 0);
+    }
 
     /// A view which records what it is shown, so a session can be driven
     /// without a terminal.
@@ -702,7 +1006,21 @@ mod tests {
     }
 
     fn session() -> Session {
-        Session::new(InputSource::None, Model::new())
+        Session::new(InputSource::None, Model::new(), None)
+    }
+
+    /// A session which saves, and the directory it saves into -- which has to
+    /// outlive it, since it takes its files with it when it is dropped.
+    fn saving_session(dir: &persist::TempDir) -> (Session, PathBuf) {
+        let path = dir.path("session.json");
+        let session = Session::new(InputSource::None, Model::new(), Some(path.clone()));
+        (session, path)
+    }
+
+    /// What is in the session file, as the session would read it back.
+    fn saved(path: &Path) -> SessionFile {
+        let json = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str(&json).unwrap()
     }
 
     /// A side bar which does whatever a test has told it to do with the key it
@@ -815,7 +1133,7 @@ mod tests {
                 StatusMessage::None,
                 "{input:?}"
             );
-            assert!(session.history.frames.is_empty(), "{input:?}");
+            assert!(session.history.frames().is_empty(), "{input:?}");
             // The view is told, since nothing else will tell it what changed.
             assert_eq!(*view.0.borrow(), [StatusMessage::None], "{input:?}");
         }
@@ -849,7 +1167,7 @@ mod tests {
         assert_eq!(view.0.borrow().len(), 1);
         assert!(!session.terminated());
         // Nothing ran, so there is nothing to undo.
-        assert!(session.history.frames.is_empty());
+        assert!(session.history.frames().is_empty());
     }
 
     #[test]
@@ -978,8 +1296,8 @@ mod tests {
     #[test]
     fn a_command_which_runs_is_recorded_in_the_history() {
         let (session, _) = handle("search one");
-        assert_eq!(session.history.frames.len(), 1);
-        assert_eq!(session.history.frames[0].user_input, "search one");
+        assert_eq!(session.history.frames().len(), 1);
+        assert_eq!(session.history.frames()[0].user_input, "search one");
     }
 
     #[test]
@@ -995,7 +1313,7 @@ mod tests {
         .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
         .collect();
 
-        let mut session = Session::new(InputSource::None, model);
+        let mut session = Session::new(InputSource::None, model, None);
         let input = session.history.input.to_string();
         let view = Recorder::default();
         session.handle_input("search one", &view);
@@ -1007,11 +1325,11 @@ mod tests {
 
         assert_eq!(session.state.search, None);
         assert_eq!(session.state.columns, State::default().columns);
-        assert!(session.history.frames.is_empty());
+        assert!(session.history.frames().is_empty());
         // And the walk with them, so nothing is left pointing at a frame which
         // has gone.
         assert_eq!(session.history.indicator(), None);
-        assert!(session.undo_view_state.is_none());
+        assert!(session.entry_zero.is_none());
         // The events are still there, which is what the panel is drawn from:
         // clearing is about what the session was asked to show, not about what
         // it has read.
@@ -1040,7 +1358,7 @@ mod tests {
         // and the history says so.
         let (session, _) = handle("`foo bar");
         assert_eq!(session.state.search.as_deref(), Some("foo bar"));
-        assert_eq!(session.history.frames[0].user_input, "search 'foo bar'");
+        assert_eq!(session.history.frames()[0].user_input, "search 'foo bar'");
         assert_eq!(session.view_state.input_message, "");
 
         // Including the characters which would otherwise be read as arguments:
@@ -1054,7 +1372,7 @@ mod tests {
         // What the session did rather than what was typed: `se` is `search`,
         // and the spacing is tidied on the way in; see [`Command::canonical`].
         let (session, _) = handle("  se   warn ");
-        assert_eq!(session.history.frames[0].user_input, "search warn");
+        assert_eq!(session.history.frames()[0].user_input, "search warn");
     }
 
     #[test]
@@ -1064,7 +1382,7 @@ mod tests {
         // of them would be a step which undid nothing.
         for line in ["exit", "help", "history", "show"] {
             let (session, _) = handle(line);
-            assert!(session.history.frames.is_empty(), "`{line}`");
+            assert!(session.history.frames().is_empty(), "`{line}`");
         }
     }
 
@@ -1083,7 +1401,7 @@ mod tests {
 
         session.handle_input("help", &view);
         assert_eq!(session.history.indicator(), walked);
-        assert_eq!(session.history.frames.len(), 2);
+        assert_eq!(session.history.frames().len(), 2);
     }
 
     #[test]
@@ -1109,12 +1427,564 @@ mod tests {
         // Out of the walk, not merely at its newest frame: the indicator is
         // gone and the state put aside for it has been taken back.
         assert_eq!(session.history.indicator(), None);
-        assert!(session.undo_view_state.is_none());
+        assert!(session.entry_zero.is_none());
 
         // And a step further is a key with nothing to do, rather than one
         // which drops back into the frames.
         session.history_next(&view);
         assert_eq!(session.state.search.as_deref(), Some("two"));
         assert_eq!(session.history.indicator(), None);
+    }
+
+    #[test]
+    fn a_line_which_does_not_run_leaves_the_history_as_it_was() {
+        // The bug this is here for: the frame was pushed before the line ran
+        // and taken away again when it failed -- but pushing one throws away
+        // the frames in front of a walk, and popping it does not bring them
+        // back. A mistyped line while looking back through the history took
+        // the newest end of the session with it: a frame and the state the
+        // walk had started from, neither of which the line had any business
+        // touching.
+        let mut session = session();
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+        session.handle_input("search two", &view);
+        session.history_prev(&view);
+
+        // `sort` with no such column: a line which parses, runs, and fails.
+        session.handle_input("sort nonesuch", &view);
+
+        // The walk is over, as it is after any line which does not run, and
+        // what it ends on is the state it began from -- which is still there.
+        assert_eq!(session.history.indicator(), None);
+        assert!(session.entry_zero.is_none());
+        assert_eq!(session.state.search.as_deref(), Some("two"));
+        // And both frames are still behind it, to be walked again.
+        assert_eq!(session.history.frames().len(), 2);
+        session.history_prev(&view);
+        assert_eq!(session.state.search.as_deref(), Some("one"));
+        session.history_prev(&view);
+        assert_eq!(session.state.search, None);
+    }
+
+    #[test]
+    fn a_side_bar_outlives_a_line_which_did_not_run() {
+        // The view state is handed to the command, so a command which fails
+        // takes it down with it -- side bar and all, though the side bar is
+        // the session's and has nothing to do with the line. A line turned
+        // down before it reaches a command has always left it alone, so the
+        // two have to agree.
+        let mut session = session();
+        let view = Recorder::default();
+        session.show_sidebar(
+            Box::new(Sidebar {
+                name: "first",
+                on_press: None,
+            }),
+            &view,
+        );
+
+        // Turned down by the parser, and then by the command itself.
+        session.handle_input("filter ((", &view);
+        assert_eq!(
+            session.view_state.side_bar.as_ref().map(|s| s.title()),
+            Some("first".to_owned())
+        );
+        session.handle_input("sort nonesuch", &view);
+        assert_eq!(
+            session.view_state.side_bar.as_ref().map(|s| s.title()),
+            Some("first".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_line_which_runs_leaves_the_side_bar_alone() {
+        // Taken out of the view state the command is handed and put back
+        // after it, so a command with nothing to say about the side bar must
+        // not be the one which closes it -- while one which puts up a side bar
+        // of its own is still the one which is shown.
+        let mut session = session();
+        let view = Recorder::default();
+        session.show_sidebar(
+            Box::new(Sidebar {
+                name: "first",
+                on_press: None,
+            }),
+            &view,
+        );
+
+        session.handle_input("search one", &view);
+        assert_eq!(
+            session.view_state.side_bar.as_ref().map(|s| s.title()),
+            Some("first".to_owned())
+        );
+
+        session.handle_input("history", &view);
+        assert_eq!(
+            session.view_state.side_bar.as_ref().map(|s| s.title()),
+            Some("History".to_owned())
+        );
+    }
+
+    /// The file is written as the session changes rather than on the way out,
+    /// so a session which never exits cleanly still has its work in it.
+    #[test]
+    fn a_command_writes_the_state_and_the_history() {
+        let dir = persist::TempDir::new();
+        let (mut session, path) = saving_session(&dir);
+        let view = Recorder::default();
+
+        assert!(!path.exists(), "nothing is written before anything happens");
+
+        session.handle_input("search one", &view);
+        let file = saved(&path);
+        assert_eq!(file.snapshot.state.search.as_deref(), Some("one"));
+        // The frame the line ran from, which is the state the session started
+        // in -- not the one the line left behind.
+        assert_eq!(file.history.frames().len(), 1);
+        assert_eq!(file.history.frames()[0].snapshot.state.search, None);
+        assert_eq!(file.history.frames()[0].user_input, "search one");
+
+        session.handle_input("search two", &view);
+        let file = saved(&path);
+        assert_eq!(file.snapshot.state.search.as_deref(), Some("two"));
+        assert_eq!(file.history.frames().len(), 2);
+    }
+
+    /// A walk through the history is a look back, not a move: what is on the
+    /// screen while it goes on is a frame, and already in the file as one. The
+    /// state written beside the frames is the one the walk started from, so
+    /// that a session read back is where it was left and not where it was
+    /// looking.
+    #[test]
+    fn a_walk_through_the_history_writes_entry_zero() {
+        let dir = persist::TempDir::new();
+        let (mut session, path) = saving_session(&dir);
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+        session.handle_input("search two", &view);
+
+        session.history_prev(&view);
+        let file = saved(&path);
+        assert_eq!(file.snapshot.state.search.as_deref(), Some("two"));
+        // The walk is part of the history, so where it has got to is written
+        // even though the state is not.
+        assert_eq!(file.history.current_index(), Some(1));
+
+        // And putting the walk back leaves the same state with no walk.
+        session.history_reset(&view);
+        let file = saved(&path);
+        assert_eq!(file.snapshot.state.search.as_deref(), Some("two"));
+        assert_eq!(file.history.current_index(), None);
+    }
+
+    /// A line which does not run is not a change, so there is nothing to
+    /// write: the frame it was given has already been taken back.
+    #[test]
+    fn a_failed_command_leaves_the_file_as_it_was() {
+        let dir = persist::TempDir::new();
+        let (mut session, path) = saving_session(&dir);
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+
+        // Two terms where one was expected: the line names a command, so it
+        // is pushed as a frame and then taken back when it does not run.
+        session.handle_input("search two three", &view);
+        let file = saved(&path);
+        assert_eq!(file.snapshot.state.search.as_deref(), Some("one"));
+        assert_eq!(file.history.frames().len(), 1);
+    }
+
+    #[test]
+    fn a_session_with_no_file_writes_nothing() {
+        // Nothing to assert on but that it does not panic reaching for a file
+        // it has not got -- which is what a session without `-s`, and a
+        // session run with `--no-persist`, both are.
+        let mut session = session();
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+        session.handle_input("clear", &view);
+        assert_eq!(session.history.frames().len(), 0);
+    }
+
+    /// A file which cannot be written is not the end of the session, so the
+    /// session carries on and the status bar says what happened -- in the
+    /// words of someone in the middle of working, which is what the reader is
+    /// doing, rather than the words a startup failure is printed in.
+    #[test]
+    fn a_session_which_cannot_be_saved_says_so_and_carries_on() {
+        let dir = persist::TempDir::new();
+        // A directory where the session file should be: nothing else fails a
+        // write as reliably on every platform the tests run on.
+        let path = dir.path("session.json");
+        std::fs::create_dir(&path).unwrap();
+        let mut session = Session::new(InputSource::None, Model::new(), Some(path.clone()));
+
+        session.handle_input("search one", &Recorder::default());
+
+        let StatusMessage::Error(message) = &session.view_state.status.message else {
+            panic!(
+                "nothing said about it: {:?}",
+                session.view_state.status.message
+            );
+        };
+        assert!(
+            message.starts_with("This session could not be saved"),
+            "the message says what it is about before saying what went wrong: {message}"
+        );
+        assert!(
+            message.contains(&path.display().to_string()),
+            "the message names the file: {message}"
+        );
+        // And the command it was saving after still ran.
+        assert_eq!(session.state.search.as_deref(), Some("one"));
+    }
+
+    /// `clear` throws away everything the file holds, so the file goes
+    /// somewhere first -- and the user is told where, since a backup nobody
+    /// knows about is no better than none.
+    #[test]
+    fn clear_backs_the_file_up_and_says_where() {
+        let dir = persist::TempDir::new();
+        let (mut session, path) = saving_session(&dir);
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+
+        session.handle_input("clear", &view);
+
+        let backup = dir.path("session.json.bak");
+        assert!(backup.exists(), "the old session is kept");
+        assert_eq!(saved(&backup).snapshot.state.search.as_deref(), Some("one"));
+
+        // And the new file is the cleared session.
+        let file = saved(&path);
+        assert_eq!(file.snapshot.state.search, None);
+        assert!(file.history.frames().is_empty());
+
+        let StatusMessage::Text(message) = &session.view_state.status.message else {
+            panic!(
+                "no message about the backup: {:?}",
+                session.view_state.status.message
+            );
+        };
+        assert!(
+            message.contains(&backup.display().to_string()),
+            "the message names the backup: {message}"
+        );
+    }
+
+    /// The second backup must not be written over the first: the first is the
+    /// one holding the work, since each `clear` starts again from nothing.
+    #[test]
+    fn a_second_clear_is_backed_up_beside_the_first() {
+        let dir = persist::TempDir::new();
+        let (mut session, path) = saving_session(&dir);
+        let view = Recorder::default();
+        session.handle_input("search one", &view);
+        session.handle_input("clear", &view);
+        session.handle_input("search two", &view);
+        session.handle_input("clear", &view);
+
+        assert_eq!(
+            saved(&dir.path("session.json.bak"))
+                .snapshot
+                .state
+                .search
+                .as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            saved(&dir.path("session.json.bak.1"))
+                .snapshot
+                .state
+                .search
+                .as_deref(),
+            Some("two")
+        );
+        assert_eq!(saved(&path).snapshot.state.search, None);
+    }
+
+    /// Clearing a session which has never been saved keeps nothing, so it says
+    /// nothing: a message naming a file which was not written would be a lie.
+    #[test]
+    fn clearing_an_unsaved_session_says_nothing_about_a_backup() {
+        let dir = persist::TempDir::new();
+        let (mut session, path) = saving_session(&dir);
+        let view = Recorder::default();
+
+        session.handle_input("clear", &view);
+
+        assert!(!dir.path("session.json.bak").exists());
+        assert!(path.exists(), "the cleared session is still written");
+        assert_eq!(session.view_state.status.message, StatusMessage::None);
+    }
+
+    /// The options a `Runtime` starts from. Nothing is saved back: a test
+    /// which has written a session file is looking at what comes out of it,
+    /// not at it being written over.
+    fn opts(session_file: Option<PathBuf>, input_files: Vec<PathBuf>) -> Options {
+        Options {
+            input_files,
+            cmd_line: None,
+            session_file,
+            persist: false,
+            watch: false,
+        }
+    }
+
+    /// The session a `Runtime` has just been built with.
+    fn started(opts: Options) -> Session {
+        let runtime = Runtime::init(opts).unwrap();
+        let session = Arc::clone(&runtime.session);
+        drop(runtime);
+        Mutex::into_inner(Arc::into_inner(session).unwrap()).unwrap()
+    }
+
+    /// Put a session file where a test can start from it.
+    fn save(path: &Path, state: State, input: InputSource, lines: &[&str]) {
+        let mut history = History::new(input);
+        for line in lines {
+            history.push_frame(snapshot(State::default()), (*line).to_owned());
+        }
+        persist::write(
+            path,
+            &SessionFileRef {
+                state: &state,
+                view_state: &PersistedViewState::default(),
+                history: &history,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_saved_session_is_started_from_where_it_was_left() {
+        let dir = persist::TempDir::new();
+        let path = dir.path("session.json");
+        let state = State {
+            search: Some("one".to_owned()),
+            ..State::default()
+        };
+        save(&path, state, InputSource::None, &["search one"]);
+
+        let session = started(opts(Some(path), Vec::new()));
+        assert_eq!(session.state.search.as_deref(), Some("one"));
+        assert_eq!(session.history.frames().len(), 1);
+        // And what is drawn is the restored state rather than the one the
+        // session was built with a moment ago.
+        assert!(
+            session
+                .view_state
+                .status
+                .display()
+                .contains(&session.state.summary()),
+            "the status bar says what was restored: {}",
+            session.view_state.status.display()
+        );
+    }
+
+    /// The file is the user's to know about: one they named and which is not
+    /// there is a mistake worth telling them about, and the status bar is the
+    /// only place left to tell them -- the TUI is about to take the terminal.
+    #[test]
+    fn a_named_session_file_which_cannot_be_read_is_reported() {
+        let dir = persist::TempDir::new();
+        let path = dir.path("session.json");
+        std::fs::write(&path, "not a session").unwrap();
+
+        let session = started(opts(Some(path.clone()), Vec::new()));
+        let StatusMessage::Error(message) = &session.view_state.status.message else {
+            panic!(
+                "nothing said about it: {:?}",
+                session.view_state.status.message
+            );
+        };
+        assert!(
+            message.contains(&path.display().to_string()),
+            "the message names the file: {message}"
+        );
+        // And the session is the one it would have been without the file.
+        assert_eq!(session.state, State::default());
+        assert!(session.history.frames().is_empty());
+    }
+
+    /// The default name is a guess at what might be lying in the working
+    /// directory. A guess which comes to nothing is how most sessions start,
+    /// so it is not something to say anything about.
+    #[test]
+    fn a_missing_session_file_nobody_named_is_not_reported() {
+        let dir = persist::TempDir::new();
+        // Named, but through the default rather than by the user: the options
+        // hold no session file at all.
+        let session = started(opts(None, Vec::new()));
+        assert_eq!(session.state, State::default());
+        assert!(matches!(
+            session.view_state.status.message,
+            StatusMessage::Init
+        ));
+        drop(dir);
+    }
+
+    /// A line naming an input is a line asking to look at that input, so the
+    /// saved one is only what to fall back on.
+    #[test]
+    fn the_input_the_user_named_wins_over_the_saved_one() {
+        let dir = persist::TempDir::new();
+        let path = dir.path("session.json");
+        let log = dir.path("b.log");
+        std::fs::write(&log, "").unwrap();
+        // Saved from a file which is not even there: nothing tries to open it.
+        save(
+            &path,
+            State::default(),
+            InputSource::Files(vec![dir.path("a.log")]),
+            &[],
+        );
+
+        let session = started(opts(Some(path), vec![log.clone()]));
+        assert_eq!(session.history.input, InputSource::Files(vec![log]));
+    }
+
+    #[test]
+    fn the_saved_input_is_used_when_the_user_names_none() {
+        let dir = persist::TempDir::new();
+        let path = dir.path("session.json");
+        let log = dir.path("a.log");
+        std::fs::write(&log, "").unwrap();
+        save(
+            &path,
+            State::default(),
+            InputSource::Files(vec![log.clone()]),
+            &[],
+        );
+
+        let session = started(opts(Some(path), Vec::new()));
+        assert_eq!(session.history.input, InputSource::Files(vec![log]));
+    }
+
+    /// A session saved in the middle of a walk is put back in the middle of
+    /// it: showing the frame the walk had reached, with entry 0 kept aside to
+    /// step forward to. The saved state is entry 0 whatever was on the screen,
+    /// so the frame has to be read back out of the history.
+    #[test]
+    fn a_session_saved_mid_walk_comes_back_mid_walk() {
+        let dir = persist::TempDir::new();
+        let path = dir.path("session.json");
+        let mut history = History::new(InputSource::None);
+        // The state `search one` ran from, which is where the walk is looking.
+        history.push_frame(snapshot(State::default()), "search one".to_owned());
+        history.prev();
+        assert_eq!(history.current_index(), Some(0));
+        let state = State {
+            search: Some("one".to_owned()),
+            ..State::default()
+        };
+        persist::write(
+            &path,
+            &SessionFileRef {
+                state: &state,
+                view_state: &PersistedViewState::default(),
+                history: &history,
+            },
+        )
+        .unwrap();
+
+        let mut session = started(opts(Some(path), Vec::new()));
+        // On the screen: the frame, not the state saved beside the frames.
+        assert_eq!(session.state.search, None);
+        assert_eq!(session.history.current_index(), Some(0));
+        assert_eq!(session.history_indicator(), Some(("".to_owned(), 1, 1)));
+
+        // And stepping out of the walk lands on entry 0, which is where the
+        // session was when it was saved.
+        session.history_next(&Recorder::default());
+        assert_eq!(session.state, state);
+        assert_eq!(session.history.current_index(), None);
+        assert!(session.entry_zero.is_none());
+    }
+
+    /// A `current` pointing at no frame is a file somebody has edited into
+    /// nonsense. There is still a session in it, so it is read as one which is
+    /// not being walked rather than turned down.
+    #[test]
+    fn a_walk_pointing_at_no_frame_is_read_as_no_walk() {
+        let dir = persist::TempDir::new();
+        let path = dir.path("session.json");
+        let json = std::fs::read_to_string({
+            save(&path, State::default(), InputSource::None, &["search one"]);
+            &path
+        })
+        .unwrap()
+        .replace(r#""current":null"#, r#""current":7"#);
+        std::fs::write(&path, json).unwrap();
+
+        let session = started(opts(Some(path), Vec::new()));
+        assert_eq!(session.history.current_index(), None);
+        assert!(session.entry_zero.is_none());
+        assert_eq!(session.history.frames().len(), 1);
+    }
+
+    /// The file is the user's, and one which could not be read is one nobody
+    /// knows the contents of. Writing over it would throw that away -- without
+    /// even the backup `clear` takes, since nothing here counts as clearing.
+    #[test]
+    fn a_session_file_which_could_not_be_read_is_not_written_over() {
+        let dir = persist::TempDir::new();
+        let path = dir.path("session.json");
+        std::fs::write(&path, "not a session").unwrap();
+
+        let mut session = started(Options {
+            persist: true,
+            ..opts(Some(path.clone()), Vec::new())
+        });
+        assert!(session.out_file.is_none());
+
+        // The user is told as much, rather than only that the file could not
+        // be read -- read before a line is typed, since running one is what
+        // takes the message away.
+        let StatusMessage::Error(message) = &session.view_state.status.message else {
+            panic!("nothing said about it");
+        };
+        assert!(
+            message.contains("will not be saved"),
+            "the message says the session is not being saved: {message}"
+        );
+
+        session.handle_input("search one", &Recorder::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a session");
+    }
+
+    /// Naming a file which is not there yet is how a session is started:
+    /// there is nothing to read, nothing to complain about, and nothing in
+    /// the way of saving to it.
+    #[test]
+    fn a_named_session_file_which_is_not_there_yet_is_saved_to() {
+        let dir = persist::TempDir::new();
+        let path = dir.path("session.json");
+
+        let mut session = started(Options {
+            persist: true,
+            ..opts(Some(path.clone()), Vec::new())
+        });
+        assert_eq!(session.out_file, Some(path.clone()));
+        assert!(matches!(
+            session.view_state.status.message,
+            StatusMessage::Init
+        ));
+
+        session.handle_input("search one", &Recorder::default());
+        assert_eq!(saved(&path).snapshot.state.search.as_deref(), Some("one"));
+    }
+
+    /// A file nobody named is a guess, and a guess which came to nothing is
+    /// not a reason to leave the session unsaved: there is nothing there to
+    /// write over.
+    #[test]
+    fn a_session_file_nobody_named_is_still_written_to() {
+        let session = started(Options {
+            persist: true,
+            ..opts(None, Vec::new())
+        });
+        assert!(session.out_file.is_some());
     }
 }

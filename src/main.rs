@@ -15,6 +15,14 @@ struct Args {
     #[arg(short = 's', value_name = "filename")]
     session_file: Option<PathBuf>,
 
+    /// Do not save the session as it is worked on.
+    #[arg(long)]
+    no_persist: bool,
+
+    /// Do not reread the input as it grows.
+    #[arg(long)]
+    no_watch: bool,
+
     /// Input filenames if -f is given, otherwise a command line string.
     #[arg(value_name = "text")]
     text: Vec<String>,
@@ -25,6 +33,8 @@ impl From<Args> for Options {
         let Args {
             files,
             session_file,
+            no_persist,
+            no_watch,
             text,
         } = args;
 
@@ -40,6 +50,8 @@ impl From<Args> for Options {
             input_files,
             cmd_line,
             session_file,
+            persist: !no_persist,
+            watch: !no_watch,
         }
     }
 }
@@ -127,6 +139,40 @@ mod tests {
         // Only after `--`, since clap would otherwise read it as a flag.
         let opts = options(&["--", "--version"]);
         assert_eq!(opts.cmd_line.as_deref(), Some("--version"));
+    }
+
+    /// Both are things the session does unless told not to, so the flag turns
+    /// the field off rather than on -- a command line without either asks for
+    /// both.
+    #[test]
+    fn persisting_and_watching_are_on_by_default() {
+        let opts = options(&["cargo", "run"]);
+        assert!(opts.persist);
+        assert!(opts.watch);
+    }
+
+    #[test]
+    fn no_persist_and_no_watch_turn_them_off() {
+        let opts = options(&["--no-persist", "cargo", "run"]);
+        assert!(!opts.persist);
+        assert!(opts.watch);
+
+        let opts = options(&["--no-watch", "cargo", "run"]);
+        assert!(opts.persist);
+        assert!(!opts.watch);
+
+        let opts = options(&["--no-persist", "--no-watch", "-f", "a.log"]);
+        assert!(!opts.persist);
+        assert!(!opts.watch);
+    }
+
+    /// The flags are clap's, so they have to be given before the command line
+    /// -- one after it is a word of the command, not a flag for us.
+    #[test]
+    fn a_flag_after_the_command_line_belongs_to_the_command() {
+        let opts = options(&["--", "cargo", "run", "--no-watch"]);
+        assert_eq!(opts.cmd_line.as_deref(), Some("cargo run --no-watch"));
+        assert!(opts.watch);
     }
 
     #[test]

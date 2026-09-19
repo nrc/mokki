@@ -919,7 +919,11 @@ mod tests {
     /// A session which has read nothing, as one started with no input files
     /// and no command line.
     fn session() -> Arc<Mutex<Session>> {
-        Arc::new(Mutex::new(Session::new(InputSource::None, Model::new())))
+        Arc::new(Mutex::new(Session::new(
+            InputSource::None,
+            Model::new(),
+            None,
+        )))
     }
 
     /// A [`Tui`] over an empty session, and that session, so a test can look at
@@ -1464,10 +1468,13 @@ mod tests {
 
     #[test]
     fn ctrl_c_quits() {
-        let mut tui = tui();
+        let (mut tui, session) = bound();
         tui.handle_event(ctrl_c());
 
         assert!(tui.terminated());
+        // Through the session rather than by a flag of the tui's own, so that
+        // a session held elsewhere sees the same end the user asked for.
+        assert!(session.lock().unwrap().terminated());
         // The `c` is not also typed into the command input.
         assert_eq!(tui.prompt.input, "");
     }
@@ -1505,15 +1512,6 @@ mod tests {
         tui.handle_event(Event::Resize(10, 10));
 
         assert!(!tui.terminated());
-    }
-
-    #[test]
-    fn ctrl_c_tells_the_session_to_exit() {
-        let (mut tui, session) = bound();
-        tui.handle_event(ctrl_c());
-
-        assert!(tui.terminated());
-        assert!(session.lock().unwrap().terminated());
     }
 
     #[test]

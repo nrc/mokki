@@ -3,6 +3,8 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     UserError,
     cmd::{
@@ -13,7 +15,7 @@ use crate::{
 
 /// A test an event either passes or fails, written as an atom, or as an
 /// operator applied to predicates: `!level`, `level >= 3 & message >> x`.
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum Predicate {
     /// Something to compare rather than a comparison: what an event is tested
     /// against, and what a test is made of.
@@ -28,7 +30,7 @@ pub enum Predicate {
 }
 
 /// The leaf of a predicate.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Atom {
     /// A column, standing for the value that column takes in the event.
     Column(Column),

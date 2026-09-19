@@ -1,5 +1,7 @@
 use std::{fmt, path::PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Error, data::json::Event};
 
 pub mod command;
@@ -47,7 +49,7 @@ impl Input for NoInput {
 /// An opened [`Input`] cannot say what it came from, and a session which has
 /// had its state restored has no input at all until this opens one again, so
 /// the source is what the status bar names and what a reload goes back to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum InputSource {
     None,
     Files(Vec<PathBuf>),
