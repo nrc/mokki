@@ -337,6 +337,7 @@ mod tests {
             columns: columns.to_vec(),
             sort: sort.to_vec(),
             filter: None,
+            sort_filters: Vec::new(),
             search: None,
         };
         match Cache::new().render(model, &state) {

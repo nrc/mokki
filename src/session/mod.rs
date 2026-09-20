@@ -10,8 +10,9 @@ use crate::{
     Error, Options, UserError,
     cmd::{
         Column, Dispatcher,
+        args::Symbol,
         parse::{parse, parse_for_completion},
-        predicate::Predicate,
+        predicate::{Atom as PredicateAtom, Predicate},
     },
     data::{display::Cache, model::Model},
     input::{Input, InputSource},
@@ -46,11 +47,23 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn init(opts: Options) -> Result<Runtime, Error> {
+        let session_file = opts.in_session_file();
+        Runtime::init_from(opts, session_file)
+    }
+
+    /// `session_file` is where to look for a saved session, and whether it is
+    /// a file the user named rather than the guessed one.
+    ///
+    /// Taken as an argument rather than read from `opts`, which is where
+    /// [`Runtime::init`] gets it: the guessed name is relative to the working
+    /// directory, and a test which means to find nothing there cannot empty
+    /// the working directory -- it points this at a directory of its own
+    /// instead.
+    fn init_from(opts: Options, (path, named): (PathBuf, bool)) -> Result<Runtime, Error> {
         // A session file which cannot be read is only worth complaining about
         // if this one was asked for: the default name is a guess at what might
         // be lying in the working directory, and a guess which comes to
         // nothing is how a session usually starts.
-        let (path, named) = opts.in_session_file();
         let (saved, error) = match persist::read(&path) {
             Ok(saved) => (Some(saved), None),
             // A file which is not there yet is not a failure to read one:
@@ -792,6 +805,15 @@ pub struct State {
     pub columns: Vec<Column>,
     pub sort: Vec<(Column, Order)>,
     pub filter: Option<Predicate>,
+    /// The columns a `!` in a `sort` line asked to be there: an event with
+    /// nothing in one of them is left out, as if the column had been named in
+    /// the filter.
+    ///
+    /// Kept apart from `filter` rather than folded into it so that the next
+    /// `sort` line can drop the ones the last one added without touching what
+    /// `filter` was asked for; the two are put together by
+    /// [`State::filter_predicate`] and narrow the table as one.
+    pub sort_filters: Vec<Column>,
     pub search: Option<String>,
 }
 
@@ -800,12 +822,29 @@ impl State {
     /// history side bar -- which needs it for states the session has left, so
     /// it is worked out from the state rather than kept beside it.
     pub fn summary(&self) -> String {
-        match (&self.filter, &self.search) {
+        match (self.filter_predicate(), &self.search) {
             (None, None) => "Showing all events".to_owned(),
             (Some(p), None) => format!("Filter: {p}"),
             (None, Some(t)) => format!("Search: \"{t}\""),
             (Some(p), Some(t)) => format!("Search: \"{t}\"; filter: {p}"),
         }
+    }
+
+    /// Everything the table is filtered by as one predicate: what `filter`
+    /// was asked for, and the columns a `sort` line required.
+    ///
+    /// This is what the filter is *said* to be. It is not what
+    /// `data::filter::shown` tests -- that reads the two parts directly,
+    /// rather than building this for every event -- so a change here is a
+    /// change there.
+    pub fn filter_predicate(&self) -> Option<Predicate> {
+        self.sort_filters.iter().fold(self.filter.clone(), |p, c| {
+            let required = Predicate::Atom(PredicateAtom::Column(*c));
+            Some(match p {
+                None => required,
+                Some(p) => Predicate::Binary(Box::new(p), Symbol::And, Box::new(required)),
+            })
+        })
     }
 }
 
@@ -815,6 +854,7 @@ impl Default for State {
             columns: DEFAULT_COLUMNS.to_vec(),
             sort: DEFAULT_SORT_COLUMNS.to_vec(),
             filter: None,
+            sort_filters: Vec::new(),
             search: None,
         }
     }
@@ -1734,7 +1774,14 @@ mod tests {
 
     /// The session a `Runtime` has just been built with.
     fn started(opts: Options) -> Session {
-        let runtime = Runtime::init(opts).unwrap();
+        let session_file = opts.in_session_file();
+        started_from(opts, session_file)
+    }
+
+    /// The same, for the tests which say where the session file is rather
+    /// than leaving it to the options -- see [`Runtime::init_from`].
+    fn started_from(opts: Options, session_file: (PathBuf, bool)) -> Session {
+        let runtime = Runtime::init_from(opts, session_file).unwrap();
         let session = Arc::clone(&runtime.session);
         drop(runtime);
         Mutex::into_inner(Arc::into_inner(session).unwrap()).unwrap()
@@ -1814,9 +1861,13 @@ mod tests {
     #[test]
     fn a_missing_session_file_nobody_named_is_not_reported() {
         let dir = persist::TempDir::new();
-        // Named, but through the default rather than by the user: the options
-        // hold no session file at all.
-        let session = started(opts(None, Vec::new()));
+        // The guessed name, in a directory with nothing in it: the options
+        // hold no session file, and the working directory the guess would
+        // otherwise point at may well hold a session of the user's own.
+        let session = started_from(
+            opts(None, Vec::new()),
+            (dir.path(crate::DEFAULT_SESSION_FILE), false),
+        );
         assert_eq!(session.state, State::default());
         assert!(matches!(
             session.view_state.status.message,
@@ -1974,6 +2025,55 @@ mod tests {
 
         session.handle_input("search one", &Recorder::default());
         assert_eq!(saved(&path).snapshot.state.search.as_deref(), Some("one"));
+    }
+
+    /// A state filtered by `filter` and requiring `columns`.
+    fn filtered_state(filter: Option<Predicate>, columns: &[Column]) -> State {
+        State {
+            filter,
+            sort_filters: columns.to_vec(),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn the_summary_says_the_two_halves_of_the_filter_as_one() {
+        // A required column is a filter to whoever is reading the status bar
+        // -- where it came from is not the question the line answers -- so it
+        // is written into the same list.
+        let level = Predicate::Binary(
+            Box::new(Predicate::Atom(PredicateAtom::Column(Column::Level))),
+            Symbol::Gte,
+            Box::new(Predicate::Atom(PredicateAtom::Number(3.0))),
+        );
+
+        assert_eq!(
+            filtered_state(None, &[Column::Span]).summary(),
+            "Filter: span"
+        );
+        assert_eq!(
+            filtered_state(Some(level.clone()), &[Column::Span]).summary(),
+            "Filter: (level >= 3) & span"
+        );
+        assert_eq!(
+            filtered_state(None, &[Column::Span, Column::Target]).summary(),
+            "Filter: span & target"
+        );
+        // And a state with neither half still says there is no filter.
+        assert_eq!(filtered_state(None, &[]).summary(), "Showing all events");
+        assert_eq!(
+            filtered_state(Some(level), &[]).summary(),
+            "Filter: level >= 3"
+        );
+    }
+
+    #[test]
+    fn a_required_column_is_reported_beside_a_search_as_a_filter_is() {
+        let state = State {
+            search: Some("boom".to_owned()),
+            ..filtered_state(None, &[Column::Span])
+        };
+        assert_eq!(state.summary(), "Search: \"boom\"; filter: span");
     }
 
     /// A file nobody named is a guess, and a guess which came to nothing is

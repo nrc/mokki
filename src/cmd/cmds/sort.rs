@@ -2,7 +2,8 @@ use crate::{
     InputError, UserError,
     cmd::{
         Column, Command,
-        args::{ParsedArg, ParsedArgKind},
+        args::{Atom, ParsedArg, ParsedArgKind, Symbol},
+        predicate::{Atom as PredicateAtom, Predicate},
     },
     session::{Completion, Order, State, ViewState},
 };
@@ -20,6 +21,8 @@ With one or many columns, defines the current sort order. With no columns as arg
 
 Use `+` to indicate ascending order (the default) and `-` to indicate descending order.
 
+Use `!` after a column name to filter out rows where the column is missing.
+
 Available columns:
   - `date`
   - `time`
@@ -28,7 +31,7 @@ Available columns:
   - `level`
   - `target`
   ",
-            signature: "sort [[+|-]?COL | ([+|-]?COL,*)]",
+            signature: "sort [[+|-]?COL[!]? | ([+|-]?COL[!]?,*)]",
             historic: true,
             shorthand: crate::cmd::Shorthand::default(),
             exec: &sort,
@@ -110,28 +113,63 @@ fn sort(
                 .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
         }
         Some(ParsedArgKind::Atom(a)) => {
-            state.sort = vec![parse_sort_column(&a.text, a.position as usize)?]
+            if is_bang(a) {
+                return Err(args[0].error("`!` has to follow a column name".to_owned()));
+            }
+            // A lone column is read from the first argument only, so the `!`
+            // which marks it is the second: `sort time !` is `sort time!`,
+            // since the argument parser reads the two the same way.
+            let required = matches!(
+                args.get(1).map(|a| &a.kind),
+                Some(ParsedArgKind::Atom(m)) if is_bang(m)
+            );
+            let column = parse_sort_column(&a.text, a.position as usize)?;
+            // The columns the last `sort` line required go with it: what is
+            // left out is part of the order which is being replaced, not part
+            // of the filter the user asked for.
+            state.sort_filters.clear();
+            if required {
+                require_column(&mut state, column.0);
+            }
+            state.sort = vec![column];
         }
         Some(ParsedArgKind::Group(args)) => {
             // The argument each column was read from is carried along
             // with it, so that the second of two can be pointed at
             // rather than only named.
-            let cols = args
-                .iter()
-                .map(|a| {
-                    let ParsedArgKind::Atom(atom) = &a.kind else {
-                        return Err(a.error(format!("Unexpected argument: `{a}`")));
+            let mut cols: Vec<((Column, Order), bool, &ParsedArg)> = Vec::new();
+            for a in args {
+                let ParsedArgKind::Atom(atom) = &a.kind else {
+                    return Err(a.error(format!("Unexpected argument: `{a}`")));
+                };
+                if is_bang(atom) {
+                    // A `!` is an argument of its own, so it marks the column
+                    // in front of it; there has to be one.
+                    let Some((_, required, _)) = cols.last_mut() else {
+                        return Err(a.error("`!` has to follow a column name".to_owned()));
                     };
-                    Ok((parse_sort_column(&atom.text, atom.position as usize)?, a))
-                })
-                .collect::<Result<Vec<((Column, Order), &ParsedArg)>, UserError>>()?;
+                    *required = true;
+                    continue;
+                }
+                cols.push((
+                    parse_sort_column(&atom.text, atom.position as usize)?,
+                    false,
+                    a,
+                ));
+            }
 
-            for (i, ((col, _), arg)) in cols.iter().enumerate() {
-                if cols[..i].iter().any(|((c, _), _)| c == col) {
+            for (i, ((col, _), _, arg)) in cols.iter().enumerate() {
+                if cols[..i].iter().any(|((c, _), _, _)| c == col) {
                     return Err(arg.error(format!("Duplicate sort column: `{col}`")));
                 }
             }
-            state.sort = cols.into_iter().map(|(col, _)| col).collect();
+            state.sort_filters.clear();
+            for ((col, _), required, _) in &cols {
+                if *required {
+                    require_column(&mut state, *col);
+                }
+            }
+            state.sort = cols.into_iter().map(|(col, _, _)| col).collect();
         }
         Some(p @ ParsedArgKind::Pair(_)) => {
             return Err(UserError::Other(format!("Unexpected argument: `{p}`")));
@@ -162,6 +200,47 @@ fn parse_sort_column(arg: &str, position: usize) -> Result<(Column, Order), User
                 Order::Ascending,
             )),
         },
+    }
+}
+
+/// Whether an argument is the `!` which marks the column before it.
+///
+/// `!` is a symbol, so the argument parser splits `time!` into the two
+/// arguments `time` and `!` however it was spaced. A quoted `'!'` is a string
+/// the user typed the quotes of, so it is not the marker.
+fn is_bang(atom: &Atom) -> bool {
+    !atom.quoted && atom.text == "!"
+}
+
+/// Ask for the events which have a value in `column`, which is what a `!`
+/// after a column name says.
+///
+/// Kept beside the filter rather than written into it: `sort` says what to
+/// sort by, so the line is one more thing to leave out and not an answer to
+/// whatever `filter` was asked for, and the next `sort` line takes it away
+/// again. Nothing is added for a column the filter already requires -- the
+/// table would be no different, and the summary would say it twice.
+fn require_column(state: &mut State, column: Column) {
+    let required = Predicate::Atom(PredicateAtom::Column(column));
+    if let Some(filter) = &state.filter
+        && is_conjunct(filter, &required)
+    {
+        return;
+    }
+    // No check for a column already here: a column named twice in one line
+    // is an error before this is reached.
+    state.sort_filters.push(column);
+}
+
+/// Whether `predicate` already says `needle`, as one of the things it joins
+/// with `&`. Only `&`: a branch of an `|` may or may not be tested, so it
+/// says nothing about what every event which passes has.
+fn is_conjunct(predicate: &Predicate, needle: &Predicate) -> bool {
+    match predicate {
+        Predicate::Binary(lhs, Symbol::And, rhs) => {
+            is_conjunct(lhs, needle) || is_conjunct(rhs, needle)
+        }
+        p => p == needle,
     }
 }
 
@@ -359,6 +438,147 @@ mod tests {
             panic!("`time` is named twice");
         };
         assert_eq!(error.message(), "Duplicate sort column: `time`");
+    }
+
+    /// Everything a line leaves the table filtered by -- what `filter` holds
+    /// and the columns the line required -- written the way it would be
+    /// typed.
+    fn filter(args: &str) -> Option<String> {
+        exec_args(&Command::sort(), args)
+            .unwrap_or_else(|e| panic!("`sort {args}` failed: {e}"))
+            .0
+            .filter_predicate()
+            .map(|p| p.to_string())
+    }
+
+    /// The columns a line required, which is the half of the filter `sort`
+    /// owns and takes away again.
+    fn sort_filters(args: &str) -> Vec<Column> {
+        exec_args(&Command::sort(), args)
+            .unwrap_or_else(|e| panic!("`sort {args}` failed: {e}"))
+            .0
+            .sort_filters
+    }
+
+    #[test]
+    fn a_bang_filters_out_the_events_missing_the_column() {
+        // An atomic column is true of an event which has a value there, so
+        // the filter to keep is the column itself.
+        assert_eq!(filter("span!"), Some("span".to_owned()));
+        // Spaced or not: `!` is a symbol, so the argument parser reads the
+        // two the same way, and there is no way to tell them apart here.
+        assert_eq!(filter("span !"), Some("span".to_owned()));
+        assert_eq!(filter("-span!"), Some("span".to_owned()));
+        // The sort order is the column, with the `!` saying nothing about it.
+        assert_eq!(sorted("span!"), [(Column::Span, Order::Ascending)]);
+        assert_eq!(sorted("-span!"), [(Column::Span, Order::Descending)]);
+        // And a column with no `!` filters nothing.
+        assert_eq!(filter("span"), None);
+        // The `!` is kept as the column it named rather than written into
+        // the filter, which is `filter`'s alone.
+        assert_eq!(sort_filters("span!"), [Column::Span]);
+        assert_eq!(sort_filters("span"), []);
+    }
+
+    #[test]
+    fn a_bang_in_a_group_marks_only_the_column_in_front_of_it() {
+        assert_eq!(filter("(time span! target)"), Some("span".to_owned()));
+        assert_eq!(
+            filter("(time span! target!)"),
+            Some("span & target".to_owned())
+        );
+        assert_eq!(
+            sorted("(time span! target)"),
+            [
+                (Column::Time, Order::Ascending),
+                (Column::Span, Order::Ascending),
+                (Column::Target, Order::Ascending)
+            ]
+        );
+    }
+
+    /// Run `sort` against a state whose filter is `filter`.
+    fn exec_filtered(filter: &str, args: &str) -> State {
+        let state = State {
+            filter: Some(Predicate::parse(&parse_args(filter).unwrap()).unwrap()),
+            ..State::default()
+        };
+        let view_state = ViewState::new(&InputSource::None, Data::None, &state);
+        let args = parse_args(args).unwrap();
+        (Command::sort().exec)(state, view_state, args).unwrap().0
+    }
+
+    #[test]
+    fn a_bang_narrows_the_filter_already_in_hand_without_touching_it() {
+        // `sort` says what to sort by, so what `filter` was asked for is
+        // still being asked for -- and is still what `filter` holds, so the
+        // next `sort` line can take away its own half alone.
+        let state = exec_filtered("level >= warn", "span!");
+        assert_eq!(state.sort_filters, [Column::Span]);
+        assert_eq!(
+            state.filter.as_ref().map(|p| p.to_string()),
+            Some("level >= \"warn\"".to_owned())
+        );
+        assert_eq!(
+            state.filter_predicate().map(|p| p.to_string()),
+            Some("(level >= \"warn\") & span".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_column_the_filter_already_requires_is_not_required_twice_over() {
+        // The table would be no different, and the summary would say it
+        // twice.
+        let state = exec_filtered("span & (level >= warn)", "span!");
+        assert_eq!(state.sort_filters, []);
+        assert_eq!(
+            state.filter_predicate().map(|p| p.to_string()),
+            Some("span & (level >= \"warn\")".to_owned())
+        );
+
+        // Only what the filter asks of every event it keeps: a column named
+        // in one branch of an `|` may go untested, so it is still required.
+        let state = exec_filtered("span | (level >= warn)", "span!");
+        assert_eq!(state.sort_filters, [Column::Span]);
+    }
+
+    #[test]
+    fn a_new_sort_order_takes_away_the_columns_the_last_one_required() {
+        // The requirement came with the order, so it goes with it -- and
+        // what `filter` was asked for stays.
+        let state = exec_filtered("level >= warn", "span!");
+        let view_state = ViewState::new(&InputSource::None, Data::None, &state);
+        let args = parse_args("(time target)").unwrap();
+        let (state, _) = (Command::sort().exec)(state, view_state, args).unwrap();
+        assert_eq!(state.sort_filters, []);
+        assert_eq!(
+            state.filter_predicate().map(|p| p.to_string()),
+            Some("level >= \"warn\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn sort_on_its_own_leaves_the_required_columns_alone() {
+        // It reports the order rather than setting one, so there is no order
+        // for the requirements to have come with.
+        let state = exec_filtered("level >= warn", "span!");
+        let view_state = ViewState::new(&InputSource::None, Data::None, &state);
+        let (state, _) = (Command::sort().exec)(state, view_state, Vec::new()).unwrap();
+        assert_eq!(state.sort_filters, [Column::Span]);
+    }
+
+    #[test]
+    fn a_bang_with_no_column_in_front_of_it_is_an_error() {
+        for args in ["!", "(! time)", "!time"] {
+            let Err(error) = exec_args(&Command::sort(), args) else {
+                panic!("`sort {args}` has a `!` before its column");
+            };
+            assert_eq!(
+                error.message(),
+                "`!` has to follow a column name",
+                "`sort {args}`"
+            );
+        }
     }
 
     #[test]

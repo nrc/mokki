@@ -84,6 +84,7 @@ fn assert_does_nothing(command: &Command) {
     assert_eq!(state.columns, default.columns, "{name}");
     assert_eq!(state.sort, default.sort, "{name}");
     assert_eq!(state.filter, default.filter, "{name}");
+    assert_eq!(state.sort_filters, default.sort_filters, "{name}");
     assert_eq!(state.search, default.search, "{name}");
     assert!(view.side_bar.is_none(), "{name}");
     assert!(!view.terminate, "{name}");

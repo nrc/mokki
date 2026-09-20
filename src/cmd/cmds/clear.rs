@@ -49,6 +49,7 @@ mod tests {
             columns: vec![Column::Message],
             sort: vec![(Column::Level, Order::Descending)],
             filter: None,
+            sort_filters: vec![Column::Span],
             search: Some("warn".to_owned()),
         };
         let view_state = ViewState::new(&InputSource::None, Data::None, &state);
@@ -63,6 +64,7 @@ mod tests {
         assert_eq!(state.columns, default.columns);
         assert_eq!(state.sort, default.sort);
         assert_eq!(state.filter, default.filter);
+        assert_eq!(state.sort_filters, default.sort_filters);
         assert_eq!(state.search, default.search);
         // And asks the session for the half it cannot reach itself.
         assert!(view.clear_history);

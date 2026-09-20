@@ -18,11 +18,26 @@ use crate::{
 
 /// Whether an event is drawn.
 ///
-/// The filter and the search term narrow the table for reasons of their
-/// own, so an event has to pass both of them rather than either one.
+/// The filter, the columns a `sort` line required and the search term narrow
+/// the table for reasons of their own, so an event has to pass all of them
+/// rather than any one.
+///
+/// The filter and the required columns are read one after the other rather
+/// than as the one predicate [`State::filter_predicate`] puts them into: this
+/// runs for every event, and that builds a predicate to do it.
 pub(super) fn shown(model: &Model, event: &Event, state: &State) -> bool {
     if let Some(predicate) = &state.filter
         && !matches(model, event, predicate)
+    {
+        return false;
+    }
+
+    // A required column is the atomic-column test written out: the event has
+    // to have something there.
+    if state
+        .sort_filters
+        .iter()
+        .any(|c| c.value(event, model).is_none())
     {
         return false;
     }
@@ -213,6 +228,7 @@ mod tests {
             columns: vec![Column::Message],
             sort: vec![(Column::Time, Order::Ascending)],
             filter: Some(Predicate::parse(&args).expect("the filter is a predicate")),
+            sort_filters: Vec::new(),
             search: None,
         };
         let Data::Table(table) = Cache::new().render(model, &state) else {
@@ -341,6 +357,7 @@ mod tests {
             columns: vec![Column::Message],
             sort: vec![(Column::Level, Order::Descending)],
             filter: Some(Predicate::parse(&args).unwrap()),
+            sort_filters: Vec::new(),
             search: None,
         };
         let Data::Table(table) = Cache::new().render(&model, &state) else {
@@ -369,6 +386,7 @@ mod tests {
             columns: vec![Column::Message],
             sort: vec![(Column::Time, Order::Ascending)],
             filter: None,
+            sort_filters: Vec::new(),
             search: Some(term.to_owned()),
         };
         let Data::Table(table) = Cache::new().render(model, &state) else {
@@ -437,6 +455,7 @@ mod tests {
             columns: vec![Column::Message],
             sort: vec![(Column::Time, Order::Ascending)],
             filter: Some(Predicate::parse(&args).unwrap()),
+            sort_filters: Vec::new(),
             search: Some("demo".to_owned()),
         };
         let Data::Table(table) = Cache::new().render(&model, &state) else {
@@ -454,6 +473,72 @@ mod tests {
         assert_eq!(
             table.rows,
             [["slow query"], ["job failed"]].map(|row| row.map(str::to_owned).to_vec())
+        );
+    }
+
+    /// The messages left by a state which requires `columns` and filters by
+    /// `filter`, in the order they are drawn.
+    fn with_required(model: &Model, filter: Option<&str>, columns: &[Column]) -> Vec<String> {
+        let state = State {
+            columns: vec![Column::Message],
+            sort: vec![(Column::Time, Order::Ascending)],
+            filter: filter.map(|f| Predicate::parse(&parse_args(f).unwrap()).unwrap()),
+            sort_filters: columns.to_vec(),
+            search: None,
+        };
+        let Data::Table(table) = Cache::new().render(model, &state) else {
+            panic!("not a table");
+        };
+        table
+            .rows
+            .clone()
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect()
+    }
+
+    #[test]
+    fn a_column_a_sort_line_required_leaves_out_the_events_without_it() {
+        // Only one of the four is in a span, and only one is untimed, so
+        // either requirement can be told apart from no requirement at all.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        assert_eq!(with_required(&model, None, &[Column::Span]), ["slow query"]);
+        assert_eq!(
+            with_required(&model, None, &[Column::Time]),
+            ["slow query", "job failed", "listening"]
+        );
+    }
+
+    #[test]
+    fn a_required_column_and_a_filter_both_have_to_pass() {
+        // The two halves of the filter narrow the table together, the way
+        // the one predicate `State::filter_predicate` writes them as would.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        assert_eq!(
+            with_required(&model, Some("level >= warn"), &[Column::Span]),
+            ["slow query"]
+        );
+        // And the filter is not replaced by the requirement: `job failed` has
+        // the level and not the span, `listening` the other way about --
+        // neither passes both.
+        assert_eq!(
+            with_required(&model, Some("level >= error"), &[Column::Span]),
+            [] as [String; 0]
+        );
+    }
+
+    #[test]
+    fn every_required_column_has_to_be_there() {
+        // A second requirement can only take more away, never put back what
+        // the first one left out.
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        assert_eq!(
+            with_required(&model, None, &[Column::Span, Column::Time]),
+            ["slow query"]
+        );
+        assert_eq!(
+            with_required(&model, None, &[Column::Span, Column::Message]),
+            ["slow query"]
         );
     }
 }

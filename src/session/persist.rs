@@ -287,6 +287,7 @@ mod tests {
                 Symbol::Gte,
                 Box::new(Predicate::Atom(Atom::Number(3.0))),
             )),
+            sort_filters: vec![Column::Span],
             search: Some("boom".to_owned()),
         }
     }
