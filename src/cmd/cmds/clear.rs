@@ -1,6 +1,7 @@
 use crate::{
     UserError,
     cmd::{Command, args::ParsedArg},
+    data::model::Model,
     session::{State, ViewState},
 };
 
@@ -9,7 +10,7 @@ impl Command {
         Command {
             name: "clear",
             aliases: &[],
-            help: "Clears the session including history.",
+            help: "Clears the session, including history.",
             signature: "clear",
             historic: false,
             shorthand: crate::cmd::Shorthand::None,
@@ -20,6 +21,7 @@ impl Command {
 }
 
 fn clear(
+    _model: &Model,
     _state: State,
     mut view: ViewState,
     args: Vec<ParsedArg>,
@@ -54,7 +56,7 @@ mod tests {
         };
         let view_state = ViewState::new(&InputSource::None, Data::None, &state);
 
-        clear(state, view_state, args)
+        clear(&Model::new(), state, view_state, args)
     }
 
     #[test]

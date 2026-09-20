@@ -13,6 +13,7 @@ use crate::{
         args::Symbol,
         parse::{parse, parse_for_completion},
         predicate::{Atom as PredicateAtom, Predicate},
+        quote,
     },
     data::{display::Cache, model::Model},
     input::{Input, InputSource},
@@ -268,7 +269,7 @@ impl Session {
     /// Show a side bar, for tests in other modules.
     ///
     /// The `help` command shows one for real, and a test can run it, but
-    /// [`HelpSidebar`](crate::cmd::HelpSidebar) renders nothing yet -- so a
+    /// [`TextSidebar`](crate::cmd::TextSidebar) renders nothing yet -- so a
     /// test which needs to see side bar text has to supply its own.
     #[cfg(test)]
     pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>, view: &dyn View) {
@@ -301,7 +302,7 @@ impl Session {
     /// draw has to put it here.
     #[cfg(test)]
     pub(crate) fn set_content(&mut self, content: display::Data) {
-        self.view_state.content = content;
+        self.view_state.set_content(content);
     }
 
     /// Set the input panel's message, for tests in other modules.
@@ -618,11 +619,11 @@ impl Session {
         let side_bar = self.view_state.side_bar.take();
         self.view_state.status.message = StatusMessage::None;
 
-        match (cmd.exec())(
-            take(&mut self.state),
-            take(&mut self.view_state),
-            command.args,
-        ) {
+        // Taken out before the model is borrowed: the command is handed the
+        // state and the view state to keep, and the model only to read.
+        let state = take(&mut self.state);
+        let view_state = take(&mut self.view_state);
+        match (cmd.exec())(&self.model, state, view_state, command.args) {
             Ok((state, view_state)) => {
                 self.view_state = view_state;
                 // Unless the command has put up a side bar of its own or
@@ -632,7 +633,8 @@ impl Session {
                     self.view_state.side_bar = side_bar;
                 }
                 self.view_state.status.update_from_state(&state);
-                self.view_state.content = self.render_cache.render(&self.model, &state);
+                self.view_state
+                    .set_content(self.render_cache.render(&self.model, &state));
                 self.state = state;
                 // The frame goes in now that the line has run, rather than
                 // before it: pushing one throws away the frames in front of a
@@ -769,7 +771,7 @@ impl Session {
             }
         };
 
-        command.completions(&parsed, input)
+        command.completions(&self.model, &parsed, input)
     }
 }
 
@@ -825,8 +827,11 @@ impl State {
         match (self.filter_predicate(), &self.search) {
             (None, None) => "Showing all events".to_owned(),
             (Some(p), None) => format!("Filter: {p}"),
-            (None, Some(t)) => format!("Search: \"{t}\""),
-            (Some(p), Some(t)) => format!("Search: \"{t}\"; filter: {p}"),
+            // Quoted the way a predicate's strings are, so a term holding a
+            // quote or a newline is one line of text which could be typed
+            // back in rather than something which breaks the bar.
+            (None, Some(t)) => format!("Search: {}", quote(t, '"')),
+            (Some(p), Some(t)) => format!("Search: {}; filter: {p}", quote(t, '"')),
         }
     }
 
@@ -839,7 +844,7 @@ impl State {
     /// change there.
     pub fn filter_predicate(&self) -> Option<Predicate> {
         self.sort_filters.iter().fold(self.filter.clone(), |p, c| {
-            let required = Predicate::Atom(PredicateAtom::Column(*c));
+            let required = Predicate::Atom(PredicateAtom::Column(c.clone()));
             Some(match p {
                 None => required,
                 Some(p) => Predicate::Binary(Box::new(p), Symbol::And, Box::new(required)),
@@ -1390,6 +1395,60 @@ mod tests {
             "{}",
             session.view_state.status.display()
         );
+    }
+
+    #[test]
+    fn a_search_term_is_quoted_in_the_summary_rather_than_pasted_into_it() {
+        // The bar says what the session is showing as a line which could be
+        // typed back in, so a term holding a newline is written as one rather
+        // than as a second line of bar.
+        let state = State {
+            search: Some("a\nb".to_owned()),
+            ..State::default()
+        };
+        assert_eq!(state.summary(), r#"Search: "a\nb""#);
+        // The quote the term does not hold needs no escape, which is what
+        // keeps the usual case readable.
+        let state = State {
+            search: Some("it's".to_owned()),
+            ..State::default()
+        };
+        assert_eq!(state.summary(), r#"Search: "it's""#);
+    }
+
+    #[test]
+    fn a_line_which_leaves_no_events_says_so_in_the_status_bar() {
+        // A table with no rows is drawn as an empty panel, so the message is
+        // the only thing which says why; it replaces whatever the command had
+        // to say, since a set sort order over a blank panel explains nothing.
+        let model: Model = [
+            r#"{"level":"INFO","fields":{"message":"one"}}"#,
+            r#"{"level":"WARN","fields":{"message":"two"}}"#,
+        ]
+        .iter()
+        .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
+        .collect();
+
+        let mut session = Session::new(InputSource::None, model, None);
+        let view = Recorder::default();
+
+        session.handle_input("search nothing", &view);
+        assert_eq!(session.view_state.status.message, StatusMessage::NoEvents);
+        assert!(session.view_state.content.is_empty_table());
+
+        // And the message goes again as soon as there is something to show.
+        session.handle_input("search one", &view);
+        assert_eq!(session.view_state.status.message, StatusMessage::None);
+    }
+
+    #[test]
+    fn a_session_with_no_events_at_all_is_not_a_search_which_found_none() {
+        // `Data::None` is a model which has read nothing -- a command still
+        // starting up -- and the opening message belongs there; only events
+        // which were read and then left out are events not found.
+        let (session, _) = handle("search nothing");
+        assert!(matches!(session.view_state.content, display::Data::None));
+        assert_eq!(session.view_state.status.message, StatusMessage::None);
     }
 
     #[test]

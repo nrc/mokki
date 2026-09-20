@@ -1,6 +1,7 @@
 use crate::{
     UserError,
     cmd::{Command, args::ParsedArg},
+    data::model::Model,
     session::{State, ViewState},
 };
 
@@ -22,6 +23,7 @@ impl Command {
 }
 
 fn run(
+    _model: &Model,
     state: State,
     view: ViewState,
     _args: Vec<ParsedArg>,

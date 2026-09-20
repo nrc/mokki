@@ -2,7 +2,12 @@ use std::{fmt, str::FromStr};
 
 use crate::{
     InputError, UserError,
-    cmd::{args::ParsedArg, cmds::COMMANDS, parse::ParsedCmd},
+    cmd::{
+        args::{ParsedArg, ParsedArgKind, escape_char, shown},
+        cmds::COMMANDS,
+        parse::ParsedCmd,
+    },
+    data::model::Model,
     session::{Completion, State, ViewState},
 };
 
@@ -11,7 +16,9 @@ mod cmds;
 pub(crate) mod parse;
 pub(crate) mod predicate;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A column of the table: one of the things every event has a place for, or a
+/// field out of the ones the log line carried; see [`Column::Field`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Column {
     Date,
     Time,
@@ -19,18 +26,36 @@ pub enum Column {
     Span,
     Level,
     Target,
+    Filename,
+    Line,
+    Location,
+    Thread,
+    ThreadName,
+    ThreadId,
+    /// One of the fields tracing put in the event, by name: `field(count)`.
+    ///
+    /// Not in [`Column::ALL`], and not one of the names below: which fields
+    /// there are is not known until the events have been read, so this is the
+    /// one column named by what is in it rather than by what it is.
+    Field(String),
 }
 
 impl Column {
     /// Every column there is, for the searches which read all of them rather
     /// than the displayed set.
-    pub const ALL: [Column; 6] = [
+    pub const ALL: [Column; 12] = [
         Column::Date,
         Column::Time,
         Column::Message,
         Column::Span,
         Column::Level,
         Column::Target,
+        Column::Filename,
+        Column::Line,
+        Column::Location,
+        Column::Thread,
+        Column::ThreadName,
+        Column::ThreadId,
     ];
 }
 
@@ -43,6 +68,15 @@ impl fmt::Display for Column {
             Column::Span => write!(f, "span"),
             Column::Level => write!(f, "level"),
             Column::Target => write!(f, "target"),
+            Column::Filename => write!(f, "filename"),
+            Column::Line => write!(f, "line"),
+            Column::Location => write!(f, "location"),
+            Column::Thread => write!(f, "thread"),
+            Column::ThreadName => write!(f, "thread_name"),
+            Column::ThreadId => write!(f, "thread_id"),
+            // As it is typed, which is also how `FromStr` reads it back and
+            // how the heading over it is drawn.
+            Column::Field(name) => write!(f, "field({name})"),
         }
     }
 }
@@ -58,8 +92,90 @@ impl FromStr for Column {
             "span" => Ok(Column::Span),
             "level" => Ok(Column::Level),
             "target" => Ok(Column::Target),
-            _ => Err(format!("no column named `{s}`")),
+            "filename" => Ok(Column::Filename),
+            "line" => Ok(Column::Line),
+            "location" => Ok(Column::Location),
+            "thread" => Ok(Column::Thread),
+            "thread_name" => Ok(Column::ThreadName),
+            "thread_id" => Ok(Column::ThreadId),
+            // `field(name)`, or any prefix of the word: `f(name)` is the
+            // same column, the way a command word is found by a prefix. The
+            // name is whatever is between the parens, so a field whose name
+            // has a space in it is reachable by quoting it in the line that
+            // names it; one with a paren in it is not reachable at all.
+            _ => match parse_field(s) {
+                Some(name) => Ok(Column::Field(name)),
+                // Shown rather than pasted in: the name came from a line the
+                // user typed, so it can hold anything a quoted argument can.
+                None => Err(format!("no column named `{}`", shown(s))),
+            },
         }
+    }
+}
+
+/// The field name out of `field(name)`, for [`Column`]'s `FromStr`.
+///
+/// The word in front of the parens is matched on a prefix, so `f(name)` and
+/// `fie(name)` are the same column: there is one call to write, so a prefix of
+/// it is not ambiguous the way a prefix of a column name would be.
+fn parse_field(s: &str) -> Option<String> {
+    let inner = s.strip_suffix(')')?;
+    let (call, field) = inner.split_once('(')?;
+    // A word of nothing would make `(name)` a field, and a name of nothing is
+    // no field; a name holding a paren could not be written back out and read
+    // in again.
+    if call.is_empty()
+        || !FIELD_CALL.starts_with(call)
+        || field.is_empty()
+        || field.contains(['(', ')'])
+    {
+        return None;
+    }
+    Some(field.to_owned())
+}
+
+/// The word in front of the parens of a field column, which is what
+/// [`Column::Field`] prints and what [`parse_field`] reads a prefix of.
+pub(crate) const FIELD_CALL: &str = "field";
+
+/// The text an argument names a column with, and where in the line it was
+/// typed as `(position, width)`.
+///
+/// A word is its own text; a call is written back out the way [`Column`]
+/// prints and reads a field column, so both paths meet at the same `FromStr`
+/// and a sign in front of the name is still in front of it. `None` for the
+/// arguments which name no column at all.
+///
+/// The span is where it was typed rather than how long the text is: a call
+/// written back out is not the line it was written from -- `f('a b')` reads
+/// as `field(a b)` -- and a caret has to cover what the user can see.
+pub(crate) fn column_text(arg: &ParsedArg) -> Option<(String, usize, usize)> {
+    match &arg.kind {
+        ParsedArgKind::Atom(a) => Some((
+            a.text.clone(),
+            a.position as usize,
+            (a.width as usize).max(1),
+        )),
+        ParsedArgKind::Call(name, args) => {
+            let inner: Vec<String> = args
+                .iter()
+                .map(|a| match &a.kind {
+                    ParsedArgKind::Atom(a) => a.text.clone(),
+                    // Written out as it reads, so that the error names what
+                    // was typed rather than something shorter.
+                    other => other.to_string(),
+                })
+                .collect();
+            Some((
+                format!("{}({})", name.text, inner.join(", ")),
+                name.position as usize,
+                // The name alone: the call runs past it, but only the name is
+                // somewhere the line can be measured from without counting
+                // the spaces the user left inside the parens.
+                (name.width as usize).max(1),
+            ))
+        }
+        ParsedArgKind::Group(_) | ParsedArgKind::Pair(..) => None,
     }
 }
 
@@ -172,12 +288,29 @@ fn is_only(text: &str, c: char) -> bool {
 /// which can go around it. Text with both in it is quoted singly and does not
 /// read back as one argument -- there is no spelling of it which would, and
 /// what the history keeps is a record rather than a line to be run again.
-fn quote(text: &str) -> String {
-    if text.contains('\'') && !text.contains('"') {
-        format!("\"{text}\"")
-    } else {
-        format!("'{text}'")
+pub(crate) fn quote(text: &str, preferred: char) -> String {
+    let other = if preferred == '\'' { '"' } else { '\'' };
+    // The quote the text does not hold, when there is one: text with an
+    // apostrophe in it reads better in double quotes than with an escape.
+    let quote = match text.contains(preferred) && !text.contains(other) {
+        true => other,
+        false => preferred,
+    };
+
+    let mut result = String::with_capacity(text.len() + 2);
+    result.push(quote);
+    for c in text.chars() {
+        match escape_char(c, Some(quote)) {
+            Some(e) => {
+                result.push('\\');
+                result.push(e);
+            }
+            None => result.push(c),
+        }
     }
+    result.push(quote);
+
+    result
 }
 
 /// Squeeze every run of whitespace down to one space, and take the whitespace
@@ -185,12 +318,16 @@ fn quote(text: &str) -> String {
 ///
 /// Whitespace inside a quoted string is left as it was: it is text the user
 /// meant, not the gap between one argument and the next, and a search term is
-/// not the same term with its spaces squeezed out. There is no way to escape a
-/// quote, so the character which opened a string is the one which closes it,
-/// and a string left open cannot reach here -- the line would not have parsed.
+/// not the same term with its spaces squeezed out. A string left open cannot
+/// reach here -- the line would not have parsed -- so the character which
+/// opened one closes it, unless a backslash takes it as text; see
+/// [`args::unescape`].
 fn squeeze(text: &str) -> String {
     let mut result = String::new();
     let mut quote: Option<char> = None;
+    // Whether the character being read is behind a backslash, which is what
+    // keeps an escaped quote from being read as the end of the string.
+    let mut escaped = false;
     // Whether whitespace has been passed over with something already written
     // before it, so a space is owed in front of whatever comes next. Never set
     // while nothing has been written, which is what drops the indent, and
@@ -202,7 +339,11 @@ fn squeeze(text: &str) -> String {
         match quote {
             Some(q) => {
                 result.push(c);
-                if c == q {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
                     quote = None;
                 }
             }
@@ -223,8 +364,18 @@ fn squeeze(text: &str) -> String {
     result
 }
 
-pub type CmdFn =
-    &'static dyn Fn(State, ViewState, Vec<ParsedArg>) -> Result<(State, ViewState), UserError>;
+/// What a command does when its line is run.
+///
+/// The model as well as the state: a command changes what is shown, but some
+/// of them -- `fields` -- report on the events themselves, and the model is
+/// the only place those are. It is handed over by reference and comes back
+/// untouched: input is read into the model and never written from a line.
+pub type CmdFn = &'static dyn Fn(
+    &Model,
+    State,
+    ViewState,
+    Vec<ParsedArg>,
+) -> Result<(State, ViewState), UserError>;
 
 pub struct Command {
     name: &'static str,
@@ -246,7 +397,9 @@ pub struct Command {
     historic: bool,
     shorthand: Shorthand,
     exec: CmdFn,
-    complete_arg: &'static dyn Fn(usize, Option<&ParsedArg>) -> Completion,
+    /// Takes the model for the same reason [`CmdFn`] does: what can be typed
+    /// next is sometimes a thing out of the data, such as a field name.
+    complete_arg: &'static dyn Fn(&Model, usize, Option<&ParsedArg>) -> Completion,
 }
 
 impl Command {
@@ -282,7 +435,7 @@ impl Command {
             return if rest.is_empty() {
                 self.name.to_owned()
             } else {
-                format!("{} {}", self.name, quote(rest))
+                format!("{} {}", self.name, quote(rest, '\''))
             };
         }
 
@@ -392,7 +545,7 @@ impl Command {
     /// the list comes back round to what the user typed rather than having to
     /// be left to get back to it. It is not a completion, which is why the
     /// cycle starts at the one after it.
-    pub fn completions(&self, parsed: &ParsedCmd, input: &str) -> Completion {
+    pub fn completions(&self, model: &Model, parsed: &ParsedCmd, input: &str) -> Completion {
         // Nothing to finish in a line typed as a shorthand character: there is
         // no word to spell out, and everything after it is text the user is
         // writing rather than an argument to be guessed at.
@@ -451,7 +604,7 @@ impl Command {
             }
         };
 
-        match (self.complete_arg)(index, arg) {
+        match (self.complete_arg)(model, index, arg) {
             Completion::None => Completion::None,
             Completion::Suggestions(s) => {
                 result.extend(s.into_iter().map(|a| format!("{prefix}{a}")));
@@ -491,13 +644,19 @@ mod tests {
     /// Every column there is. `Column` cannot be iterated, so a variant added
     /// without being added here is only caught by `stringify` and `value`
     /// failing to compile, not by these tests.
-    const ALL_COLUMNS: [Column; 6] = [
+    const ALL_COLUMNS: [Column; 12] = [
         Column::Date,
         Column::Time,
         Column::Message,
         Column::Span,
         Column::Level,
         Column::Target,
+        Column::Filename,
+        Column::Line,
+        Column::Location,
+        Column::Thread,
+        Column::ThreadName,
+        Column::ThreadId,
     ];
 
     #[test]
@@ -523,11 +682,66 @@ mod tests {
     }
 
     #[test]
+    fn a_field_column_reads_back_from_the_name_it_prints() {
+        // The one column named by what is in it, so it is not in
+        // `ALL_COLUMNS` and has a round trip of its own.
+        let column = Column::Field("count".to_owned());
+        assert_eq!(column.to_string(), "field(count)");
+        assert_eq!("field(count)".parse::<Column>(), Ok(column.clone()));
+        // Any prefix of the word names the same column, and it reads back as
+        // the one spelling, so a state written out and read in again is the
+        // same state however it was typed.
+        for typed in ["f(count)", "fi(count)", "fiel(count)"] {
+            assert_eq!(typed.parse::<Column>(), Ok(column.clone()), "`{typed}`");
+        }
+        // A name with a space in it survives, since it is reached by quoting
+        // it in the line which names it.
+        assert_eq!(
+            "field(two words)".parse::<Column>(),
+            Ok(Column::Field("two words".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_call_which_names_no_field_column_is_no_column() {
+        for name in [
+            // No name between the parens is no field.
+            "field()",
+            // A paren in the name could not be written back out and read in
+            // again, so it is turned away rather than half-kept.
+            "field(a(b))",
+            "field(a)b)",
+            // A word which is no prefix of `field`, and no word at all.
+            "column(count)",
+            "extra(count)",
+            "fields(count)",
+            "(count)",
+            // And the parens themselves have to be there and be closed.
+            "field",
+            "field(count",
+            "fieldcount)",
+        ] {
+            assert!(name.parse::<Column>().is_err(), "`{name}`");
+        }
+    }
+
+    #[test]
     fn a_name_which_is_no_column_is_reported_with_the_name() {
         assert_eq!("".parse::<Column>(), Err("no column named ``".to_owned()));
         assert_eq!(
-            "thread".parse::<Column>(),
-            Err("no column named `thread`".to_owned())
+            "threads".parse::<Column>(),
+            Err("no column named `threads`".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_name_which_is_no_column_is_shown_with_its_escapes_written_back() {
+        // The name came from a line the user typed, so it can hold anything a
+        // quoted argument can -- and the message goes under the carets which
+        // point at it, which a newline would push out of line.
+        assert_eq!(
+            "a\nb".parse::<Column>(),
+            Err(r"no column named `a\nb`".to_owned())
         );
     }
 
@@ -587,17 +801,32 @@ mod tests {
         for typed in ["exit", "e", "quit", "q"] {
             let exec = Dispatcher {}.lookup_cmd(typed).unwrap().exec();
             let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-            let (_, view) = exec(State::default(), view_state, Vec::new()).unwrap();
+            let (_, view) = exec(&Model::new(), State::default(), view_state, Vec::new()).unwrap();
             assert!(view.terminate, "`{typed}` did not reach exit");
         }
     }
 
-    /// What tab finds for a line which names one command.
+    /// What tab finds for a line which names one command, against a session
+    /// which has read nothing.
     fn completion(input: &str) -> Completion {
+        completion_over(&Model::new(), input)
+    }
+
+    /// The same against a model which has read something, for the candidates
+    /// which come out of the data.
+    fn completion_over(model: &Model, input: &str) -> Completion {
         let parsed = parse_for_completion(input).unwrap().unwrap();
         lookup_cmd_for_completion(&parsed.name)
             .unwrap_or_else(|e| panic!("`{input}` names no one command: {e}"))
-            .completions(&parsed, input)
+            .completions(model, &parsed, input)
+    }
+
+    /// A model over one event carrying two fields.
+    fn with_fields() -> Model {
+        [r#"{"level":"INFO","fields":{"message":"a","count":3}}"#]
+            .iter()
+            .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
+            .collect()
     }
 
     /// The lines tab could put in the prompt, for the lines which have a list
@@ -647,6 +876,73 @@ mod tests {
         // And a quote inside the other kind of quotes is text as well, so it
         // neither opens nor closes anything.
         assert_eq!(canonical("search \"it's  here\""), "search \"it's  here\"");
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_the_string_it_is_in() {
+        // The spacing inside the string is still left alone, which is what
+        // the escape has to survive: an escaped quote is text, so the string
+        // runs past it to the quote which really closes it.
+        assert_eq!(
+            canonical(r"search  'it\'s  here'  "),
+            r"search 'it\'s  here'"
+        );
+        assert_eq!(canonical(r"se  'a\\'  b"), r"search 'a\\' b");
+    }
+
+    #[test]
+    fn a_quoted_string_is_written_back_as_a_line_which_could_be_typed() {
+        // The quote the text does not hold, for preference, so the usual case
+        // reads without escapes at all.
+        assert_eq!(quote("warn", '"'), r#""warn""#);
+        assert_eq!(quote("warn", '\''), "'warn'");
+        assert_eq!(quote("it's", '"'), r#""it's""#);
+        assert_eq!(quote("it's", '\''), r#""it's""#);
+        assert_eq!(quote(r#"say "hi""#, '"'), r#"'say "hi"'"#);
+        // Text holding both has to escape one of them, which is the preferred
+        // one since there is nothing to choose between them.
+        assert_eq!(quote(r#"it's "here""#, '"'), r#""it's \"here\"""#);
+        // And the characters a line cannot hold are written as escapes, so
+        // what comes back is one line rather than several.
+        assert_eq!(quote("a\nb", '\''), r"'a\nb'");
+        assert_eq!(quote("a\tb", '\''), r"'a\tb'");
+        assert_eq!(quote(r"a\b", '\''), r"'a\\b'");
+    }
+
+    #[test]
+    fn what_is_written_as_a_quoted_string_reads_back_as_itself() {
+        // The two halves of the same rule, which is what makes the history
+        // and the status bar lines to type again rather than only to read.
+        for text in [
+            "warn",
+            "one  two",
+            "it's",
+            r#"say "hi""#,
+            r#"it's "here""#,
+            "a\nb",
+            "a\tb",
+            r"a\b",
+            r"\",
+            "f(a b)",
+            "",
+        ] {
+            for preferred in ['\'', '"'] {
+                let written = quote(text, preferred);
+                let args = args::parse_args(&written)
+                    .unwrap_or_else(|e| panic!("`{written}` did not parse: {e}"));
+                let [
+                    ParsedArg {
+                        kind: ParsedArgKind::Atom(atom),
+                        ..
+                    },
+                ] = args.as_slice()
+                else {
+                    panic!("`{written}` is not one atom: {args:?}");
+                };
+                assert!(atom.quoted, "`{written}`");
+                assert_eq!(atom.text, text, "`{written}`");
+            }
+        }
     }
 
     #[test]
@@ -720,6 +1016,70 @@ mod tests {
         // Not while a name is half-typed, though -- closing there would drop
         // what the user is in the middle of.
         assert!(!completions("columns (ti").iter().any(|c| c.ends_with(')')));
+    }
+
+    #[test]
+    fn a_field_column_is_completed_from_the_fields_which_have_been_read() {
+        // The whole call is one argument, so the candidate replaces the whole
+        // of it, sign and all -- and the word in front of the parens is
+        // written out in full whichever prefix of it was typed.
+        let model = with_fields();
+        assert_eq!(
+            completion_over(&model, "columns +f(co")
+                .suggestions()
+                .to_vec(),
+            ["columns +f(co", "columns +field(count) "]
+        );
+        assert_eq!(
+            completion_over(&model, "sort -field(")
+                .suggestions()
+                .to_vec(),
+            [
+                "sort -field(",
+                "sort -field(count) ",
+                "sort -field(message) "
+            ]
+        );
+        // Inside a group the names already in it are kept in front of it, the
+        // way they are in front of a word.
+        assert_eq!(
+            completion_over(&model, "columns (time f(co")
+                .suggestions()
+                .to_vec(),
+            ["columns (time f(co", "columns (time field(count) "]
+        );
+        // A model which has read nothing has no field to offer, which is
+        // nothing rather than an empty list.
+        assert_eq!(completion("columns +f(co"), Completion::None);
+    }
+
+    #[test]
+    fn a_half_typed_column_name_could_be_the_start_of_a_field_call() {
+        // `f` begins `field(` as much as it begins `filename`, so a word
+        // which could be either is offered as both. The parens are not
+        // followed by a space: what comes next is the field name.
+        let offered = completions("columns +f");
+        assert!(
+            offered.contains(&"columns +filename ".to_owned()),
+            "{offered:?}"
+        );
+        assert!(
+            offered.contains(&"columns +field(".to_owned()),
+            "{offered:?}"
+        );
+        // The sign is carried along, and `sort` reads one on a name in a
+        // group as well.
+        let offered = completions("sort (time -f");
+        assert!(
+            offered.contains(&"sort (time -field(".to_owned()),
+            "{offered:?}"
+        );
+        // A word which begins neither is offered as neither.
+        assert!(
+            !completions("columns +ti")
+                .iter()
+                .any(|c| c.contains("field("))
+        );
     }
 
     #[test]

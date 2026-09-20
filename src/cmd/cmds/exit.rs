@@ -1,6 +1,7 @@
 use crate::{
     UserError,
     cmd::{Command, args::ParsedArg},
+    data::model::Model,
     session::{State, ViewState},
 };
 
@@ -20,6 +21,7 @@ impl Command {
 }
 
 fn exit(
+    _model: &Model,
     state: State,
     mut view: ViewState,
     _args: Vec<ParsedArg>,
@@ -38,7 +40,7 @@ mod tests {
     /// the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
         let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        (command.exec)(State::default(), view_state, Vec::new()).unwrap()
+        (command.exec)(&Model::new(), State::default(), view_state, Vec::new()).unwrap()
     }
 
     #[test]

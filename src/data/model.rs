@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt,
     hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroUsize,
 };
@@ -18,6 +19,12 @@ pub struct Model {
     root_directory: DirectoryId,
     by_thread: Vec<(Thread, Vec<EventId>)>,
     root_spans: Vec<SpanId>,
+    /// Every field name the events carry, in alphabetical order.
+    ///
+    /// Which fields there are is not known until the events have been read,
+    /// so this is what `field(name)` can be asked for and what the `fields`
+    /// command lists; see [`Model::field_names`].
+    field_names: Vec<String>,
 
     /// Interning tables, keyed as described on the `*_key` functions below.
     span_ids: HashMap<SpanKey, SpanId>,
@@ -64,6 +71,10 @@ impl Model {
             root_directory,
             by_thread,
             root_spans,
+            // Built out of the events above, so a model whose events hash the
+            // same has the same field names -- the interning tables are left
+            // out for the same reason.
+            field_names: _,
             span_ids: _,
             file_ids: _,
             thread_ids: _,
@@ -96,13 +107,27 @@ pub struct Event {
     pub time: Option<Timestamp>,
     pub level: Option<Level>,
     pub target: Option<String>,
-    file: Option<FileId>,
+    pub(super) file: Option<FileId>,
     pub line_number: Option<u32>,
     pub thread: Option<Thread>,
     pub fields: Result<Vec<(String, Value)>, String>,
 }
 
 impl Event {
+    /// One of the fields the log line carried, by name.
+    ///
+    /// The message is one of them, so `field(message)` and `message` read the
+    /// same thing; the fields are kept as tracing wrote them rather than with
+    /// the ones which have columns of their own taken out.
+    pub(super) fn field(&self, name: &str) -> Option<&Value> {
+        self.fields
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|(f, _)| f == name)
+            .map(|(_, v)| v)
+    }
+
     pub(super) fn message(&self) -> Option<String> {
         self.fields
             .as_ref()
@@ -116,7 +141,7 @@ impl Event {
 #[derive(Debug, Clone, PartialEq, Hash)]
 pub struct File {
     /// The path as the formatter emitted it, not just the last component.
-    name: String,
+    pub name: String,
     directory: DirectoryId,
     events: Vec<EventId>,
 }
@@ -148,19 +173,14 @@ pub struct Span {
     events: Vec<EventId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Threads sort by id, or by name when the formatter emitted no id -- which
+/// is what the derived order does, the fields being in that order. An unknown
+/// id orders before every known one, since `None` does, so the two kinds do
+/// not interleave.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Thread {
-    id: Option<u64>,
-    name: Option<String>,
-}
-
-impl Thread {
-    /// Threads sort by id, or by name when the formatter emitted no id. An
-    /// unknown id orders before every known one, so the two kinds do not
-    /// interleave.
-    fn order(&self) -> (Option<u64>, Option<&str>) {
-        (self.id, self.name.as_deref())
-    }
+    pub(super) id: Option<u64>,
+    pub(super) name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +207,41 @@ impl Hash for Value {
             Value::Float(f) => f.to_bits().hash(state),
             Value::Array(vs) => vs.hash(state),
             Value::Object(fields) => fields.hash(state),
+        }
+    }
+}
+
+/// A field written back out as close to the JSON it came from as makes a cell
+/// worth reading: quotes are left off a string, since the cell is the value
+/// and not a fragment of a document, but the brackets of a list or an object
+/// are kept, since without them there is no telling one from a string.
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("null"),
+            Value::String(s) => f.write_str(s),
+            Value::Int(i) => write!(f, "{i}"),
+            Value::Float(x) => write!(f, "{x}"),
+            Value::Array(values) => {
+                f.write_str("[")?;
+                for (i, v) in values.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    v.fmt(f)?;
+                }
+                f.write_str("]")
+            }
+            Value::Object(fields) => {
+                f.write_str("{")?;
+                for (i, (name, v)) in fields.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{name}: {v}")?;
+                }
+                f.write_str("}")
+            }
         }
     }
 }
@@ -246,6 +301,7 @@ impl Model {
             root_directory: DirectoryId::from_index(0),
             by_thread: Vec::new(),
             root_spans: Vec::new(),
+            field_names: Vec::new(),
             span_ids: HashMap::new(),
             file_ids: HashMap::new(),
             thread_ids: HashMap::new(),
@@ -257,12 +313,22 @@ impl Model {
         &self.spans[id.0.get() - 1]
     }
 
+    pub(super) fn file(&self, id: FileId) -> &File {
+        &self.files[id.index()]
+    }
+
     /// The events, in the order they are drawn in; [`display::render`] reads
     /// them through this.
     ///
     /// [`display::render`]: crate::data::display::render
     pub(super) fn events(&self) -> &[Event] {
         &self.events
+    }
+
+    /// Every field name the events carry, in alphabetical order; see
+    /// [`Model::field_names`](Self::field_names) on the struct.
+    pub fn field_names(&self) -> &[String] {
+        &self.field_names
     }
 
     /// How many events the model holds, for tests in other modules; the ones
@@ -281,6 +347,19 @@ impl Model {
         let file = event.filename.as_deref().map(|name| self.intern_file(name));
         let thread = self.intern_thread(event, id, time);
 
+        let fields = event_fields(event);
+        for (name, _) in &fields {
+            // Kept in order as they are inserted rather than sorted
+            // afterwards, the way every other list here is: events arrive as
+            // they are read, and there is no point at which they stop.
+            if let Err(at) = self
+                .field_names
+                .binary_search_by(|seen| seen.as_str().cmp(name))
+            {
+                self.field_names.insert(at, name.clone());
+            }
+        }
+
         self.events.push(Event {
             span,
             time,
@@ -289,7 +368,7 @@ impl Model {
             file,
             line_number: event.line_number,
             thread,
-            fields: Ok(event_fields(event)),
+            fields: Ok(fields),
         });
 
         if let Some(file) = file {
@@ -452,7 +531,7 @@ impl Model {
 
                 let index = self
                     .by_thread
-                    .partition_point(|(other, _)| other.order() <= thread.order());
+                    .partition_point(|(other, _)| *other <= thread);
                 self.by_thread.insert(index, (thread, Vec::new()));
 
                 // `thread_ids` holds positions in `by_thread`, and inserting
@@ -689,6 +768,31 @@ mod tests {
     const FLATTENED: &str = r#"{"timestamp":"2026-08-24T07:04:38.361297Z","level":"WARN","message":"in two spans","count":3,"ok":true,"ratio":1.5,"target":"demo","filename":"src/main.rs","line_number":20,"span":{"user":"nrc","name":"inner"},"spans":[{"kind":"http","req_id":7,"name":"outer"},{"user":"nrc","name":"inner"}],"threadName":"main","threadId":"ThreadId(1)"}"#;
 
     const MINIMAL: &str = r#"{"level":"INFO","fields":{"message":"minimal"}}"#;
+
+    #[test]
+    fn the_field_names_are_gathered_as_the_events_are_read() {
+        // In alphabetical order however the events arrived, and once each
+        // however many events carry the same field. The message is one of
+        // them, since `field(message)` reads it like any other.
+        let repeated = model(&[MINIMAL, NESTED, MINIMAL]);
+        assert_eq!(
+            repeated.field_names(),
+            ["count", "message", "ok", "ratio"].map(str::to_owned)
+        );
+
+        // An unrecognised top-level key is kept as a field, so it is a name
+        // here too; a span's fields are not, since `field(name)` reads an
+        // event's.
+        let odd = model(&[
+            r#"{"level":"INFO","fields":{"message":"m"},"nonesuch":1,"spans":[{"kind":"http","name":"outer"}]}"#,
+        ]);
+        assert_eq!(
+            odd.field_names(),
+            ["message", "nonesuch"].map(str::to_owned)
+        );
+
+        assert!(model(&[]).field_names().is_empty());
+    }
 
     #[test]
     fn whole_event() {

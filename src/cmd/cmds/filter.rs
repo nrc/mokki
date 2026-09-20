@@ -3,14 +3,17 @@ use crate::{
     cmd::{
         Command,
         args::{ParsedArg, ParsedArgKind},
+        cmds::placeholder_arg,
         predicate::Predicate,
     },
+    data::model::Model,
     session::{Completion, State, ViewState},
 };
 
 impl Command {
     pub const fn filter() -> Self {
         fn filter(
+            _model: &Model,
             mut state: State,
             view: ViewState,
             args: Vec<ParsedArg>,
@@ -51,11 +54,24 @@ binop     ::= literal op literal
 literal   ::= number | string | COL
 op        ::= `==` | `!=` | `<` | `>` | `<=` | `>=` | `>>`
 
-Where COL is the name of a column, a string is a single word or quoted string, and `>>` is the 'contains' operator. Any fragment may be wrapped in parentheses for precedence.
+Where COL is the name of a column -- or `field(NAME)`, which is the field called NAME out of the ones the log line carried, and which any prefix of `field` will do for -- a string is a single word or quoted string, and `>>` is the 'contains' operator. Any fragment may be wrapped in parentheses for precedence.
 
 An atomic COL is true if there is any value in that column for an event.
 
-A quoted string is always a string, not a column or number.
+Available columns:
+  - `date`
+  - `time`
+  - `message`
+  - `span`
+  - `level`
+  - `target`
+  - `filename`
+  - `line`
+  - `thread_name`
+  - `thread_id`
+  - `location` - `filename:line`
+  - `thread` - either `thread_name` or `thread_id`.
+  - `field(NAME)` - a custom field called NAME.
 ",
             signature: "filter [PREDICATE]",
             historic: true,
@@ -67,12 +83,8 @@ A quoted string is always a string, not a column or number.
 }
 
 // todo completions for predicates
-fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
-    if index > 0 || arg.is_some() {
-        Completion::None
-    } else {
-        Completion::Placeholder("<PREDICATE>".to_owned(), 11)
-    }
+fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+    placeholder_arg(index, arg, "<PREDICATE>")
 }
 
 #[cfg(test)]
@@ -85,6 +97,7 @@ mod tests {
     fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
         let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         (command.exec)(
+            &Model::new(),
             State::default(),
             view_state,
             parse_args(args).expect("the arguments parse"),
@@ -118,7 +131,7 @@ mod tests {
         // by is how to drop the filter -- unlike `columns` and `sort`, which
         // report what they hold.
         let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
-        let (state, _) = (Command::filter().exec)(state, view, Vec::new()).unwrap();
+        let (state, _) = (Command::filter().exec)(&Model::new(), state, view, Vec::new()).unwrap();
         assert_eq!(state.filter, None);
     }
 
@@ -127,7 +140,9 @@ mod tests {
         // `sort ()` is how a sort order is cleared, so `filter ()` clears a
         // filter rather than failing to be a predicate.
         let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
-        let (state, _) = (Command::filter().exec)(state, view, parse_args("()").unwrap()).unwrap();
+        let (state, _) =
+            (Command::filter().exec)(&Model::new(), state, view, parse_args("()").unwrap())
+                .unwrap();
         assert_eq!(state.filter, None);
 
         // Parens with a predicate in them are still that predicate, and parens
@@ -140,7 +155,7 @@ mod tests {
     fn a_filter_replaces_the_one_before_it() {
         let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
         let args = parse_args("message >> x").unwrap();
-        let (state, _) = (Command::filter().exec)(state, view, args).unwrap();
+        let (state, _) = (Command::filter().exec)(&Model::new(), state, view, args).unwrap();
         assert_eq!(
             state.filter,
             Some(Predicate::parse(&parse_args("message >> x").unwrap()).unwrap())

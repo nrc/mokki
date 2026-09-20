@@ -3,13 +3,16 @@ use crate::{
     cmd::{
         Command,
         args::{Atom, ParsedArg, ParsedArgKind},
+        cmds::placeholder_arg,
     },
+    data::model::Model,
     session::{Completion, State, ViewState},
 };
 
 impl Command {
     pub const fn search() -> Self {
         fn search(
+            _model: &Model,
             mut state: State,
             view: ViewState,
             args: Vec<ParsedArg>,
@@ -44,13 +47,15 @@ impl Command {
 
 TERM: the text to search for (optionally quoted).
 
-Shows any event with the search term in any column (shown or not).
+Shows any event with the search term in any column (shown or not), and in any
+of the fields the event carries, whether or not a `field(NAME)` column has been
+asked for.
 
 With no argument, drops the search term and shows all events.
 
 Backtick (`) is a shorthand for search. The rest of the input is treated as the search term.
 ",
-            signature: "search [TERM]",
+            signature: "search [TERM]?",
             historic: true,
             shorthand: crate::cmd::Shorthand::SingleQuotedArg('`'),
             exec: &search,
@@ -59,12 +64,8 @@ Backtick (`) is a shorthand for search. The rest of the input is treated as the 
     }
 }
 
-fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
-    if index > 0 || arg.is_some() {
-        Completion::None
-    } else {
-        Completion::Placeholder("<TERM?>".to_owned(), 7)
-    }
+fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+    placeholder_arg(index, arg, "<TERM?>")
 }
 
 #[cfg(test)]
@@ -77,6 +78,7 @@ mod tests {
     fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
         let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         (command.exec)(
+            &Model::new(),
             State::default(),
             view_state,
             parse_args(args).expect("the arguments parse"),
@@ -116,7 +118,7 @@ mod tests {
         // There is no empty term to search for, so a line with nothing to look
         // for drops the search rather than reporting it.
         let (state, view) = exec_args(&Command::search(), "query").unwrap();
-        let (state, _) = (Command::search().exec)(state, view, Vec::new()).unwrap();
+        let (state, _) = (Command::search().exec)(&Model::new(), state, view, Vec::new()).unwrap();
         assert_eq!(state.search, None);
     }
 
@@ -124,7 +126,7 @@ mod tests {
     fn a_search_replaces_the_one_before_it() {
         let (state, view) = exec_args(&Command::search(), "query").unwrap();
         let args = parse_args("failed").unwrap();
-        let (state, _) = (Command::search().exec)(state, view, args).unwrap();
+        let (state, _) = (Command::search().exec)(&Model::new(), state, view, args).unwrap();
         assert_eq!(state.search, Some("failed".to_owned()));
     }
 
@@ -159,7 +161,8 @@ mod tests {
         // one must not drop the other.
         let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
         let (state, _) =
-            (Command::search().exec)(state, view, parse_args("query").unwrap()).unwrap();
+            (Command::search().exec)(&Model::new(), state, view, parse_args("query").unwrap())
+                .unwrap();
         assert_eq!(state.search, Some("query".to_owned()));
         assert!(state.filter.is_some());
         assert_eq!(state.columns, State::default().columns);

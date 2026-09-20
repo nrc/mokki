@@ -5,13 +5,11 @@ use crate::{
     cmd::{
         Command,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::COMMANDS,
+        cmds::{COMMANDS, TextSidebar},
         lookup_cmd,
     },
-    session::{
-        Completion, Key, KeyPress, Session, SidebarController, SidebarScroll, State, View,
-        ViewState,
-    },
+    data::model::Model,
+    session::{Completion, State, ViewState},
 };
 
 impl Command {
@@ -31,7 +29,7 @@ COMMAND: a command to provide detailed help for",
     }
 }
 
-fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
     if index > 0 {
         return Completion::None;
     }
@@ -58,6 +56,7 @@ fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
 }
 
 fn show_help(
+    _model: &Model,
     state: State,
     mut view: ViewState,
     args: Vec<ParsedArg>,
@@ -84,12 +83,12 @@ fn show_help(
                     text.push_str("`\n");
                 }
             }
-            HelpSidebar::with_text(text)
+            help_sidebar(text)
         }
         Some(a) => {
             return Err(a.error(format!("Expected command name: found {a}")));
         }
-        None => HelpSidebar::new(),
+        None => help_sidebar(HELP_TEXT.clone()),
     };
     view.show_sidebar(Box::new(sidebar));
 
@@ -100,55 +99,12 @@ fn show_help(
 /// the rest of the run.
 static HELP_TEXT: LazyLock<String> = LazyLock::new(help_msg);
 
-pub struct HelpSidebar {
-    text: String,
-}
-
-impl HelpSidebar {
-    pub fn new() -> Self {
-        HelpSidebar {
-            text: HELP_TEXT.clone(),
-        }
-    }
-
-    fn with_text(text: String) -> Self {
-        HelpSidebar { text }
-    }
-}
-
-impl SidebarController for HelpSidebar {
-    /// The help is a page to read while the next command is typed, so it does
-    /// not take the keys away from the command input -- most often it is being
-    /// read to find out what to type. The scroll keys reach it after a
-    /// ctrl-tab, which is what the help text itself says.
-    fn takes_focus(&self) -> bool {
-        false
-    }
-
-    fn title(&self) -> String {
-        "Help".to_owned()
-    }
-
-    fn display(&self) -> String {
-        self.text.clone()
-    }
-
-    /// The help text is a page to read, so the keys which move it are the ones
-    /// which move any page. How far each of them really moves it is the view's
-    /// to say: only the view knows how much of the text is on the screen.
-    fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
-        let by = match key.key {
-            Key::Up => SidebarScroll::Up,
-            Key::Down => SidebarScroll::Down,
-            Key::PageUp => SidebarScroll::PageUp,
-            Key::PageDown => SidebarScroll::PageDown,
-            // Everything else is nothing to do with reading help: the keys
-            // which run commands are the command input's, and the user is one
-            // esc away from them.
-            _ => return,
-        };
-        view.scroll_sidebar(by);
-    }
+/// The help as a page to read.
+///
+/// A [`TextSidebar`] and nothing more: the help is text to scroll through, and
+/// so is the list of fields, so the two share one controller.
+fn help_sidebar(text: String) -> TextSidebar {
+    TextSidebar::new("Help".to_owned(), text)
 }
 
 fn help_msg() -> String {
@@ -177,7 +133,13 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::{Error, data::display::Data, data::model::Model, input::InputSource};
+    use crate::{
+        Error,
+        data::display::Data,
+        data::model::Model,
+        input::InputSource,
+        session::{Key, KeyPress, Session, SidebarController, SidebarScroll, View},
+    };
 
     /// A view which records what the side bar asks it to scroll, so that a
     /// controller can be pressed without a terminal.
@@ -201,7 +163,7 @@ mod tests {
     fn press(key: Key) -> Vec<SidebarScroll> {
         let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Recorder::default();
-        HelpSidebar::new().on_press(
+        help_sidebar(HELP_TEXT.clone()).on_press(
             KeyPress {
                 key,
                 ctrl: false,
@@ -218,7 +180,7 @@ mod tests {
     /// the dispatcher will.
     fn exec(command: &Command) -> (State, ViewState) {
         let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        (command.exec)(State::default(), view_state, Vec::new()).unwrap()
+        (command.exec)(&Model::new(), State::default(), view_state, Vec::new()).unwrap()
     }
 
     #[test]
@@ -227,7 +189,7 @@ mod tests {
         // word, so the position is the argument's own.
         let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         let args = crate::cmd::args::parse_args("zzz").unwrap();
-        let Err(error) = show_help(State::default(), view_state, args) else {
+        let Err(error) = show_help(&Model::new(), State::default(), view_state, args) else {
             panic!("`zzz` names no command");
         };
         let UserError::InputError(e) = &error else {
@@ -243,26 +205,35 @@ mod tests {
         // become, and a word which starts an alias is finished as that alias
         // rather than as the name it reaches.
         let args = crate::cmd::args::parse_args("q").unwrap();
-        assert_eq!(complete_arg(0, args.first()).suggestions(), ["quit "]);
+        assert_eq!(
+            complete_arg(&Model::new(), 0, args.first()).suggestions(),
+            ["quit "]
+        );
         let args = crate::cmd::args::parse_args("e").unwrap();
-        assert_eq!(complete_arg(0, args.first()).suggestions(), ["exit "]);
+        assert_eq!(
+            complete_arg(&Model::new(), 0, args.first()).suggestions(),
+            ["exit "]
+        );
         // A word which starts both a name and that command's own alias is
         // offered once, as the name: `col` reaches `columns` whichever
         // spelling it is finished as, so two candidates would be a choice
         // between nothing.
         let args = crate::cmd::args::parse_args("col").unwrap();
-        assert_eq!(complete_arg(0, args.first()).suggestions(), ["columns "]);
+        assert_eq!(
+            complete_arg(&Model::new(), 0, args.first()).suggestions(),
+            ["columns "]
+        );
         // Every command when there is nothing to narrow them down, which is
         // the list `help ` on its own offers -- each under its name, by the
         // same rule: the empty word starts every alias as well.
-        let all = complete_arg(0, None);
+        let all = complete_arg(&Model::new(), 0, None);
         let all = all.suggestions();
         assert_eq!(all.len(), COMMANDS.len(), "{all:?}");
         assert!(all.contains(&"exit ".to_owned()), "{all:?}");
         assert!(all.contains(&"columns ".to_owned()), "{all:?}");
         // Only the first argument is completed: `help` takes one command,
         // and nothing to offer is `None` rather than an empty list.
-        assert_eq!(complete_arg(1, None), Completion::None);
+        assert_eq!(complete_arg(&Model::new(), 1, None), Completion::None);
     }
 
     #[test]

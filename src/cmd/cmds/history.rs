@@ -5,7 +5,9 @@ use crate::{
     cmd::{
         Command,
         args::{Atom, ParsedArg, ParsedArgKind},
+        cmds::placeholder_arg,
     },
+    data::model::Model,
     session::{
         Completion, History, Key, KeyPress, Selection, Session, SidebarController, SidebarOverflow,
         State, View, ViewState,
@@ -34,15 +36,12 @@ FRAME: jump to this frame in history",
     }
 }
 
-fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
-    if index > 0 || arg.is_some() {
-        Completion::None
-    } else {
-        Completion::Placeholder("<FRAME>".to_owned(), 7)
-    }
+fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+    placeholder_arg(index, arg, "<FRAME>")
 }
 
 fn show_history(
+    _model: &Model,
     state: State,
     mut view: ViewState,
     args: Vec<ParsedArg>,
@@ -268,7 +267,8 @@ mod tests {
     fn history_opens_a_side_bar_which_names_itself() {
         let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         let (_, view) =
-            (Command::history().exec)(State::default(), view_state, Vec::new()).unwrap();
+            (Command::history().exec)(&Model::new(), State::default(), view_state, Vec::new())
+                .unwrap();
         let sidebar = view.side_bar.as_ref().expect("the side bar it opens");
         assert_eq!(sidebar.title(), "History");
         // It is the side bar the keys go to as it opens, unlike `help`, and
@@ -590,7 +590,7 @@ mod tests {
     fn a_word_which_is_no_frame_number_is_pointed_at() {
         let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         let args = crate::cmd::args::parse_args("zzz").unwrap();
-        let Err(error) = show_history(State::default(), view_state, args) else {
+        let Err(error) = show_history(&Model::new(), State::default(), view_state, args) else {
             panic!("`zzz` is no frame number");
         };
         let UserError::InputError(e) = &error else {

@@ -487,8 +487,12 @@ impl Tui {
     /// Draw whatever the session has rendered into the main panel.
     fn draw_main(&self, frame: &mut Frame, area: Rect, content: &Data) {
         match content {
-            Data::Table(table) => self.draw_table(frame, area, table),
-            Data::None => {
+            Data::Table(table) if !table.rows.is_empty() => self.draw_table(frame, area, table),
+            // A table with no rows is drawn as an empty panel rather than as
+            // its headings over nothing: the headings say which columns are
+            // on show, which over no rows reads as a table still loading.
+            // `ViewState::set_content` puts the reason in the status bar.
+            _ => {
                 self.body_height.set(0);
                 frame.render_widget(self.main_block(), area);
             }
@@ -515,8 +519,17 @@ impl Tui {
         // Clamped again here, and not only where the keys move it: the content
         // can be replaced by a shorter table while the scroll stays where it
         // was, which would otherwise leave the panel empty.
+        //
+        // To the last page rather than to the last row, which is where
+        // scrolling down stops -- see `scroll_main`. Clamping to the last row
+        // leaves a table which now fits showing its last row alone under a
+        // panel of blanks, so a filter which leaves eight events reads as one
+        // event found.
         let total = table.rows.len();
-        let offset = self.scroll.min(total.saturating_sub(1));
+        // At least one row of panel, so that a panel with no room for any
+        // still shows the row the scroll is at rather than nothing.
+        let page = usize::from(visible).max(1);
+        let offset = self.scroll.min(total.saturating_sub(page));
 
         // Which rows are on show, in the bottom border: the bar beside them
         // says how far down the table they are, and this says which they are
@@ -2322,17 +2335,37 @@ mod tests {
     }
 
     #[test]
-    fn a_shorter_table_is_shown_from_a_row_it_has() {
+    fn a_shorter_table_is_shown_from_the_last_page_it_has() {
         // The scroll is where the last table left it, which the new one may
-        // have no row at; the panel shows its last row rather than nothing.
+        // have no row at. The panel shows a full page ending at the last row
+        // rather than the last row on its own: a filter which leaves three
+        // events has to read as three events found.
         let (mut tui, session) = bound();
         show_content(&tui, &session, numbered(20));
         for _ in 0..10 {
             press_after_drawing(&mut tui, KeyCode::Down);
         }
 
+        // Five rows fit, so a table of three fits whole and is shown from the
+        // top however far down the last one was scrolled.
         show_content(&tui, &session, numbered(3));
-        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row2"]);
+        assert_eq!(
+            main_panel(&tui, 40, 20)[..4],
+            ["head", "row0", "row1", "row2"]
+        );
+
+        // One which is still longer than the panel keeps the scroll it can:
+        // eight rows, five of them on show, so the last page starts at the
+        // fourth.
+        show_content(&tui, &session, numbered(20));
+        for _ in 0..15 {
+            press_after_drawing(&mut tui, KeyCode::Down);
+        }
+        show_content(&tui, &session, numbered(8));
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row3"]);
+        // And the count says so: the last five of the eight.
+        let screen = drawn(&tui, 40, 20);
+        assert!(screen.contains("4-8 of 8"), "{screen}");
     }
 
     #[test]
@@ -2391,6 +2424,24 @@ mod tests {
         assert!(!drawn.contains(THUMB), "{drawn}");
         // The count is still there: it is what says how many rows there are.
         assert!(drawn.contains("1-3 of 3"), "{drawn}");
+    }
+
+    #[test]
+    fn a_table_with_no_rows_draws_no_headings() {
+        // The headings say which columns are on show, which over no rows
+        // reads as a table whose events have yet to arrive; the status bar
+        // says why the panel is empty instead.
+        let (tui, session) = bound();
+        show_table(&tui, &session, &["head"], &[]);
+        let empty = drawn(&tui, 40, 20);
+        assert!(!empty.contains("head"), "{empty}");
+        assert!(empty.contains("No events found"), "{empty}");
+
+        // One row is enough for both to come back.
+        show_table(&tui, &session, &["head"], &[&["row0"]]);
+        let filled = drawn(&tui, 40, 20);
+        assert!(filled.contains("head"), "{filled}");
+        assert!(filled.contains("row0"), "{filled}");
     }
 
     #[test]

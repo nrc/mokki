@@ -3,8 +3,10 @@ use crate::{
     cmd::{
         Column, Command,
         args::{Atom, ParsedArg, ParsedArgKind, Symbol},
+        column_text,
         predicate::{Atom as PredicateAtom, Predicate},
     },
+    data::model::Model,
     session::{Completion, Order, State, ViewState},
 };
 
@@ -30,6 +32,13 @@ Available columns:
   - `span`
   - `level`
   - `target`
+  - `filename`
+  - `line`
+  - `thread_name`
+  - `thread_id`
+  - `location` - `filename:line`
+  - `thread` - either `thread_name` or `thread_id`.
+  - `field(NAME)` - a custom field called NAME.
   ",
             signature: "sort [[+|-]?COL[!]? | ([+|-]?COL[!]?,*)]",
             historic: true,
@@ -40,7 +49,7 @@ Available columns:
     }
 }
 
-fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
     if index > 0 {
         return Completion::None;
     }
@@ -52,7 +61,16 @@ fn complete_arg(index: usize, arg: Option<&ParsedArg>) -> Completion {
         // takes a sign of its own, so the word being finished is completed the
         // way a lone argument is.
         Some(ParsedArgKind::Group(group)) => {
-            return super::complete_column_group(group, column_candidates);
+            return super::complete_column_group(model, group, column_candidates);
+        }
+        // A call reaches here while its `(` is still open, the same way a
+        // group does: `sort -f(co` is a field name being typed.
+        Some(ParsedArgKind::Call(name, args)) => {
+            let names = super::complete_field_call(model, name, args);
+            return match names.is_empty() {
+                true => Completion::None,
+                false => Completion::Suggestions(names),
+            };
         }
         None => "",
         _ => return Completion::None,
@@ -96,10 +114,14 @@ fn column_candidates(typed: &str) -> Vec<String> {
             let s = c.to_string();
             s.starts_with(name).then(|| format!("{sign}{s} "))
         })
+        // A field column is named by a call rather than by a word, so what is
+        // offered is the start of one.
+        .chain(super::field_call_candidate(name).map(|c| format!("{sign}{c}")))
         .collect()
 }
 
 fn sort(
+    _model: &Model,
     mut state: State,
     mut view: ViewState,
     args: Vec<ParsedArg>,
@@ -112,8 +134,12 @@ fn sort(
             view.status
                 .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
         }
-        Some(ParsedArgKind::Atom(a)) => {
-            if is_bang(a) {
+        // A call names a column too -- `field(count)` -- and names it with the
+        // same text `Column` reads, sign and all; see `column_text`.
+        Some(ParsedArgKind::Atom(..) | ParsedArgKind::Call(..)) => {
+            if let ParsedArgKind::Atom(a) = &args[0].kind
+                && is_bang(a)
+            {
                 return Err(args[0].error("`!` has to follow a column name".to_owned()));
             }
             // A lone column is read from the first argument only, so the `!`
@@ -123,13 +149,15 @@ fn sort(
                 args.get(1).map(|a| &a.kind),
                 Some(ParsedArgKind::Atom(m)) if is_bang(m)
             );
-            let column = parse_sort_column(&a.text, a.position as usize)?;
+            let (name, pos, width) =
+                column_text(&args[0]).expect("an atom or a call names a column");
+            let column = parse_sort_column(&name, pos, width)?;
             // The columns the last `sort` line required go with it: what is
             // left out is part of the order which is being replaced, not part
             // of the filter the user asked for.
             state.sort_filters.clear();
             if required {
-                require_column(&mut state, column.0);
+                require_column(&mut state, column.0.clone());
             }
             state.sort = vec![column];
         }
@@ -139,10 +167,9 @@ fn sort(
             // rather than only named.
             let mut cols: Vec<((Column, Order), bool, &ParsedArg)> = Vec::new();
             for a in args {
-                let ParsedArgKind::Atom(atom) = &a.kind else {
-                    return Err(a.error(format!("Unexpected argument: `{a}`")));
-                };
-                if is_bang(atom) {
+                if let ParsedArgKind::Atom(atom) = &a.kind
+                    && is_bang(atom)
+                {
                     // A `!` is an argument of its own, so it marks the column
                     // in front of it; there has to be one.
                     let Some((_, required, _)) = cols.last_mut() else {
@@ -151,11 +178,10 @@ fn sort(
                     *required = true;
                     continue;
                 }
-                cols.push((
-                    parse_sort_column(&atom.text, atom.position as usize)?,
-                    false,
-                    a,
-                ));
+                let Some((name, pos, width)) = column_text(a) else {
+                    return Err(a.error(format!("Unexpected argument: `{a}`")));
+                };
+                cols.push((parse_sort_column(&name, pos, width)?, false, a));
             }
 
             for (i, ((col, _), _, arg)) in cols.iter().enumerate() {
@@ -166,7 +192,7 @@ fn sort(
             state.sort_filters.clear();
             for ((col, _), required, _) in &cols {
                 if *required {
-                    require_column(&mut state, *col);
+                    require_column(&mut state, col.clone());
                 }
             }
             state.sort = cols.into_iter().map(|(col, _, _)| col).collect();
@@ -180,26 +206,30 @@ fn sort(
 }
 
 /// One sort column, read from `COL`, `+COL` or `-COL`.
-fn parse_sort_column(arg: &str, position: usize) -> Result<(Column, Order), UserError> {
-    match arg.strip_prefix('-') {
-        Some(name) => Ok((
-            name.parse()
-                .map_err(|s| InputError::new(position + 1, name.chars().count(), s))?,
-            Order::Descending,
-        )),
+///
+/// The span is passed in rather than measured off the name, for the reason
+/// `columns::parse_column` takes one: what a column reads as is not always
+/// the text it was typed as.
+fn parse_sort_column(
+    arg: &str,
+    position: usize,
+    width: usize,
+) -> Result<(Column, Order), UserError> {
+    // Past the sign, which is one character of the argument and no part of
+    // the name.
+    let (name, position, width) = match arg.starts_with(['+', '-']) {
+        true => (&arg[1..], position + 1, width.saturating_sub(1)),
+        false => (arg, position, width),
+    };
+    let order = match arg.starts_with('-') {
+        true => Order::Descending,
         // `+` is allowed but says nothing: ascending is the default.
-        None => match arg.strip_prefix('+') {
-            Some(name) => Ok((
-                name.parse()
-                    .map_err(|s| InputError::new(position + 1, name.chars().count(), s))?,
-                Order::Ascending,
-            )),
-            None => Ok((
-                arg.parse()
-                    .map_err(|s| InputError::new(position, arg.chars().count(), s))?,
-                Order::Ascending,
-            )),
-        },
+        false => Order::Ascending,
+    };
+
+    match name.parse() {
+        Ok(column) => Ok((column, order)),
+        Err(s) => Err(InputError::new(position, width.max(1), s).into()),
     }
 }
 
@@ -221,7 +251,7 @@ fn is_bang(atom: &Atom) -> bool {
 /// again. Nothing is added for a column the filter already requires -- the
 /// table would be no different, and the summary would say it twice.
 fn require_column(state: &mut State, column: Column) {
-    let required = Predicate::Atom(PredicateAtom::Column(column));
+    let required = Predicate::Atom(PredicateAtom::Column(column.clone()));
     if let Some(filter) = &state.filter
         && is_conjunct(filter, &required)
     {
@@ -264,6 +294,7 @@ mod tests {
     fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
         let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
         (command.exec)(
+            &Model::new(),
             State::default(),
             view_state,
             parse_args(args).expect("the arguments parse"),
@@ -293,11 +324,48 @@ mod tests {
     }
 
     #[test]
+    fn a_column_name_with_an_underscore_is_one_word() {
+        // `thread_name` reaches the command as one argument rather than as
+        // `thread`, an unexpected character and `name`.
+        assert_eq!(
+            sorted("thread_name"),
+            [(Column::ThreadName, Order::Ascending)]
+        );
+        assert_eq!(
+            sorted("(-thread_id line)"),
+            [
+                (Column::ThreadId, Order::Descending),
+                (Column::Line, Order::Ascending)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_field_column_can_be_sorted_by() {
+        let count = Column::Field("count".to_owned());
+        assert_eq!(sorted("field(count)"), [(count.clone(), Order::Ascending)]);
+        assert_eq!(
+            sorted("-field(count)"),
+            [(count.clone(), Order::Descending)]
+        );
+        assert_eq!(
+            sorted("(time fie(count))"),
+            [
+                (Column::Time, Order::Ascending),
+                (count.clone(), Order::Ascending)
+            ]
+        );
+        // The `!` which asks for the events which have one is an argument of
+        // its own, so it follows a call the way it follows a word.
+        assert_eq!(sort_filters("field(count)!"), [count]);
+    }
+
+    #[test]
     fn a_sort_error_points_at_the_column_it_is_about() {
         // The name alone, without the sign: the sign is not what is wrong
-        // with `-thread`.
-        assert_eq!(error_span("-thread"), Some((1, 6)));
-        assert_eq!(error_span("(time thread)"), Some((6, 6)));
+        // with `-origin`.
+        assert_eq!(error_span("-origin"), Some((1, 6)));
+        assert_eq!(error_span("(time origin)"), Some((6, 6)));
         // The second of the two, since the first one is the one which set the
         // order and the second is the one which adds nothing.
         assert_eq!(error_span("(time level time)"), Some((12, 4)));
@@ -320,7 +388,9 @@ mod tests {
         // "Current sort order: ." would read as a bug rather than as an
         // answer, and the empty order is reachable -- `sort ()` sets it.
         let (state, view) = exec_args(&Command::sort(), "()").unwrap();
-        let view = (Command::sort().exec)(state, view, Vec::new()).unwrap().1;
+        let view = (Command::sort().exec)(&Model::new(), state, view, Vec::new())
+            .unwrap()
+            .1;
         assert!(
             view.status.display().contains("No sort order"),
             "{}",
@@ -363,12 +433,21 @@ mod tests {
     }
 
     #[test]
+    fn a_call_is_pointed_at_over_what_was_typed_rather_than_what_it_reads_as() {
+        // `g('a b')` is eight characters of line and reads as `g(a b)`, which
+        // is six: a caret run measured off what it reads as would stop short
+        // of what the user typed, in the middle of the quotes.
+        assert_eq!(error_span("-g('a b')"), Some((1, 8)));
+        assert_eq!(error_span("(time g('a b'))"), Some((6, 8)));
+    }
+
+    #[test]
     fn a_word_which_is_no_column_is_reported_with_the_word() {
-        for args in ["thread", "(time thread)"] {
+        for args in ["origin", "(time origin)"] {
             let Err(error) = exec_args(&Command::sort(), args) else {
-                panic!("`thread` is no column");
+                panic!("`origin` is no column");
             };
-            assert_eq!(error.message(), "no column named `thread`", "`sort {args}`");
+            assert_eq!(error.message(), "no column named `origin`", "`sort {args}`");
         }
     }
 
@@ -420,7 +499,9 @@ mod tests {
         // What is reported has to be what would set the same order again, so
         // the descending column keeps its `-` and the ascending one has none.
         let (state, view) = exec_args(&Command::sort(), "(-level time)").unwrap();
-        let view = (Command::sort().exec)(state, view, Vec::new()).unwrap().1;
+        let view = (Command::sort().exec)(&Model::new(), state, view, Vec::new())
+            .unwrap()
+            .1;
         assert!(
             view.status
                 .display()
@@ -505,7 +586,9 @@ mod tests {
         };
         let view_state = ViewState::new(&InputSource::None, Data::None, &state);
         let args = parse_args(args).unwrap();
-        (Command::sort().exec)(state, view_state, args).unwrap().0
+        (Command::sort().exec)(&Model::new(), state, view_state, args)
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -549,7 +632,7 @@ mod tests {
         let state = exec_filtered("level >= warn", "span!");
         let view_state = ViewState::new(&InputSource::None, Data::None, &state);
         let args = parse_args("(time target)").unwrap();
-        let (state, _) = (Command::sort().exec)(state, view_state, args).unwrap();
+        let (state, _) = (Command::sort().exec)(&Model::new(), state, view_state, args).unwrap();
         assert_eq!(state.sort_filters, []);
         assert_eq!(
             state.filter_predicate().map(|p| p.to_string()),
@@ -563,7 +646,8 @@ mod tests {
         // for the requirements to have come with.
         let state = exec_filtered("level >= warn", "span!");
         let view_state = ViewState::new(&InputSource::None, Data::None, &state);
-        let (state, _) = (Command::sort().exec)(state, view_state, Vec::new()).unwrap();
+        let (state, _) =
+            (Command::sort().exec)(&Model::new(), state, view_state, Vec::new()).unwrap();
         assert_eq!(state.sort_filters, [Column::Span]);
     }
 
@@ -586,12 +670,12 @@ mod tests {
         // The sign is stripped and what is left has to name a column; `-` on
         // its own leaves nothing. (A sign in the middle of a word does not
         // reach here at all -- the argument parser rejects it first.)
-        for args in ["-", "+", "-thread"] {
+        for args in ["-", "+", "-origin"] {
             assert!(exec_args(&Command::sort(), args).is_err(), "`sort {args}`");
         }
-        let Err(error) = exec_args(&Command::sort(), "-thread") else {
-            panic!("`thread` is no column");
+        let Err(error) = exec_args(&Command::sort(), "-origin") else {
+            panic!("`origin` is no column");
         };
-        assert_eq!(error.message(), "no column named `thread`");
+        assert_eq!(error.message(), "no column named `origin`");
     }
 }

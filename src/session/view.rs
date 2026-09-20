@@ -66,8 +66,8 @@ impl ViewState {
     /// leaves behind.
     pub(crate) fn new(input: &InputSource, content: display::Data, state: &State) -> Self {
         ViewState {
+            status: Status::new(input, state, message_for(&content, StatusMessage::Init)),
             content,
-            status: Status::new(input, state, StatusMessage::Init),
             ..Default::default()
         }
     }
@@ -87,9 +87,10 @@ impl ViewState {
         state: &State,
         view_state: PersistedViewState,
     ) -> Self {
+        let content = cache.render(model, state);
         ViewState {
-            content: cache.render(model, state),
-            status: Status::new(input, state, view_state.message),
+            status: Status::new(input, state, message_for(&content, view_state.message)),
+            content,
             shown_init_sidebar_msg: view_state.shown_init_sidebar_msg,
             ..Default::default()
         }
@@ -105,9 +106,9 @@ impl ViewState {
         state: &State,
         view_state: PersistedViewState,
     ) {
-        self.status.message = view_state.message;
         self.status.update_from_state(state);
         self.content = cache.render(model, state);
+        self.status.message = message_for(&self.content, view_state.message);
         self.input_message = String::new();
         self.shown_init_sidebar_msg = view_state.shown_init_sidebar_msg;
     }
@@ -117,6 +118,19 @@ impl ViewState {
             shown_init_sidebar_msg: self.shown_init_sidebar_msg,
             message: self.status.message.clone(),
         }
+    }
+
+    /// Set what the main panel shows, and say so when it will show nothing.
+    ///
+    /// A table with no rows is the one thing on the screen which explains
+    /// nothing about itself: its headings come from the state rather than
+    /// from the events, so drawn over no rows they read as a table whose rows
+    /// have yet to arrive. The view draws none of it -- see
+    /// `Tui::draw_main` -- which leaves the status bar to say why the panel
+    /// is empty.
+    pub fn set_content(&mut self, content: display::Data) {
+        self.status.message = message_for(&content, self.status.message.clone());
+        self.content = content;
     }
 
     pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
@@ -133,6 +147,16 @@ impl ViewState {
         self.side_bar = None;
         self.sidebar_hidden = true;
         self.status.message = StatusMessage::None;
+    }
+}
+
+/// The message which goes with what is being shown: a command's own answer,
+/// unless what it left is an empty table, which has nothing on the screen to
+/// explain it; see [`ViewState::set_content`].
+fn message_for(content: &display::Data, message: StatusMessage) -> StatusMessage {
+    match content.is_empty_table() {
+        true => StatusMessage::NoEvents,
+        false => message,
     }
 }
 
@@ -185,6 +209,9 @@ pub(crate) enum StatusMessage {
     InitSidebar,
     Text(String),
     Error(String),
+    /// Every event was left out by what is being shown; see
+    /// [`ViewState::set_content`].
+    NoEvents,
 }
 
 impl fmt::Display for StatusMessage {
@@ -197,6 +224,7 @@ impl fmt::Display for StatusMessage {
             StatusMessage::InitSidebar => write!(f, "<esc> to hide side bar"),
             StatusMessage::Text(s) => f.write_str(s),
             StatusMessage::Error(s) => write!(f, "** Error: {s} **"),
+            StatusMessage::NoEvents => write!(f, "No events found"),
         }
     }
 }

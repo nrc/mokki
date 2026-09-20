@@ -23,6 +23,12 @@ pub enum ParsedArgKind {
     Group(Vec<ParsedArg>),
     /// A colon-separated pair: `name: value`; see [`Pair`].
     Pair(Pair),
+    /// An atom and the parenthesised group which follows it: `span(name)`.
+    ///
+    /// Touching is what makes one: `f(x)` is a call, and `f (x)` is the atom
+    /// and the group it was before there were calls. A run of symbols is no
+    /// name either, so `!(level)` is still `!` applied to a group.
+    Call(Atom, Vec<ParsedArg>),
 }
 
 /// A position or an offset in the line, as an argument stores it.
@@ -32,6 +38,11 @@ pub enum ParsedArgKind {
 /// first.
 fn narrow(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
+}
+
+/// The same for an [`Atom::width`], which is narrower again.
+fn narrow_width(width: u32) -> u16 {
+    u16::try_from(width).unwrap_or(u16::MAX)
 }
 
 /// A single word, number, or quoted string: one argument with text in it, as
@@ -52,6 +63,25 @@ pub struct Atom {
     /// these per word of every line parsed -- and a line too long to count in
     /// one is a line nobody typed.
     pub position: u32,
+    /// How many characters of the line the text took, counted from
+    /// [`position`](Self::position).
+    ///
+    /// Not the length of the text: an escape is two characters of line and
+    /// one of text, so `'a\nb'` is four characters wide and three long. The
+    /// quotes are outside it, as the opening one is outside `position`.
+    ///
+    /// Kept rather than worked out, because the text no longer says: once the
+    /// escapes have been read there is nothing left to count them by, and the
+    /// carets under an error have to cover what the user typed.
+    ///
+    /// On the name of a [`Call`](ParsedArgKind::Call) this runs to the `)`
+    /// rather than to the end of the name: the whole call is the one
+    /// argument, and nothing reads the name's own width.
+    ///
+    /// `u16` rather than `u32`, which keeps an [`Atom`] the size it was
+    /// before this was added to it: a `position` has to reach anywhere in the
+    /// line, but a single argument that wide is one nobody typed.
+    pub width: u16,
 }
 
 /// A colon-separated pair: `name: value`.
@@ -109,11 +139,17 @@ impl Pair {
 
 impl ParsedArgKind {
     /// An atom argument, which is what most of them are.
+    ///
+    /// As wide in the line as its text is long, which is right for text with
+    /// no escapes in it: the parser sets the real width as it pushes the
+    /// argument, since only it knows where the text ended.
     fn atom(text: String, quoted: bool, position: u32) -> ParsedArgKind {
+        let width = narrow_width(narrow(text.chars().count()));
         ParsedArgKind::Atom(Atom {
             text,
             quoted,
             position,
+            width,
         })
     }
 }
@@ -151,10 +187,17 @@ impl ParsedArg {
             // the opening one is already left out of the position: what is
             // pointed at is the text, which is what the error is about.
             //
+            // The width rather than the length of the text: an escape is two
+            // characters of line and one of text, so a caret run measured off
+            // the text would stop short and end in the middle of one.
+            //
             // At least one character wide, since a caret of no width points at
             // nothing at all -- `''` is an atom of no text, and an error about
             // it still has to be shown somewhere.
-            ParsedArgKind::Atom(a) => Some((a.position as usize, a.text.chars().count().max(1))),
+            ParsedArgKind::Atom(a) => Some((a.position as usize, (a.width as usize).max(1))),
+            // A call is pointed at by its name, which is what an error about
+            // one is about; the arguments point at themselves.
+            ParsedArgKind::Call(a, _) => Some((a.position as usize, (a.width as usize).max(1))),
             ParsedArgKind::Group(_) | ParsedArgKind::Pair(..) => None,
         }
     }
@@ -181,7 +224,7 @@ impl fmt::Display for ParsedArg {
 impl fmt::Display for ParsedArgKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParsedArgKind::Atom(a) => write!(f, "atomic argument: `{}`", a.text),
+            ParsedArgKind::Atom(a) => write!(f, "atomic argument: `{}`", shown(&a.text)),
             ParsedArgKind::Group(args) => {
                 f.write_str("grouped argument: `(")?;
                 for (i, a) in args.iter().enumerate() {
@@ -192,7 +235,22 @@ impl fmt::Display for ParsedArgKind {
                 }
                 f.write_str(")`")
             }
-            ParsedArgKind::Pair(p) => write!(f, "named argument: `{}: {}`", p.name(), p.value()),
+            ParsedArgKind::Pair(p) => write!(
+                f,
+                "named argument: `{}: {}`",
+                shown(p.name()),
+                shown(p.value())
+            ),
+            ParsedArgKind::Call(atom, args) => {
+                write!(f, "call argument: `{}(", shown(&atom.text))?;
+                for (i, a) in args.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    a.fmt(f)?;
+                }
+                f.write_str(")`")
+            }
         }
     }
 }
@@ -269,6 +327,75 @@ pub(super) fn is_symbol(c: char) -> bool {
     matches!(c, '!' | '=' | '<' | '>' | '@' | '&' | '|')
 }
 
+/// What a backslash and `c` stand for inside a quoted argument, or `None` for
+/// the characters which spell no escape.
+///
+/// Only inside quotes: a backslash in a bare word is the character it always
+/// was, which is to say one the parser turns away. The list is short on
+/// purpose -- these are the characters a line cannot otherwise hold, plus the
+/// two which would otherwise end the argument.
+pub(super) fn unescape(c: char) -> Option<char> {
+    Some(match c {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        '0' => '\0',
+        '\\' => '\\',
+        '\'' => '\'',
+        '"' => '"',
+        _ => return None,
+    })
+}
+
+/// The character which follows a backslash to write `c` inside an argument
+/// quoted with `quote`, or `None` for the characters which stand for
+/// themselves.
+///
+/// The inverse of [`unescape`], for writing a line which could have been
+/// typed. The quote which is not in use stands for itself, which is what lets
+/// `"it's"` be written without an escape; `None` is for text which is not
+/// being quoted at all, where neither kind needs one.
+pub(super) fn escape_char(c: char, quote: Option<char>) -> Option<char> {
+    match c {
+        '\\' => Some('\\'),
+        '\n' => Some('n'),
+        '\t' => Some('t'),
+        '\r' => Some('r'),
+        '\0' => Some('0'),
+        c if Some(c) == quote => Some(c),
+        _ => None,
+    }
+}
+
+/// Text as a message can show it: the characters a line cannot hold written
+/// as the escapes they were typed as, and everything else left alone.
+///
+/// Unquoted, since the message puts its own marks around it. What this is for
+/// is keeping a newline in an argument from becoming a newline in the message
+/// about it -- which would take the carets drawn above it out of line, and
+/// put half the sentence somewhere the user is not looking.
+pub(super) fn shown(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for c in text.chars() {
+        match escape_char(c, None) {
+            Some(e) => {
+                result.push('\\');
+                result.push(e);
+            }
+            None => result.push(c),
+        }
+    }
+
+    result
+}
+
+/// The characters a word is spelled with. `_` is one of them so that a name
+/// with an underscore in it -- `thread_name`, or a field a log line carries
+/// -- is one atom rather than an error on the underscore.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Move every atom along by `offset`.
 ///
 /// [`parse_args`] counts from the start of the text it is given, which is the
@@ -279,16 +406,42 @@ pub(crate) fn shift_positions(args: Vec<ParsedArg>, offset: usize) -> Vec<Parsed
     args.into_iter()
         .map(|a| ParsedArg {
             kind: match a.kind {
-                ParsedArgKind::Atom(a) => {
-                    ParsedArgKind::atom(a.text, a.quoted, a.position.saturating_add(narrow(offset)))
-                }
+                ParsedArgKind::Atom(a) => ParsedArgKind::Atom(Atom {
+                    position: a.position.saturating_add(narrow(offset)),
+                    ..a
+                }),
                 ParsedArgKind::Group(g) => ParsedArgKind::Group(shift_positions(g, offset)),
+                ParsedArgKind::Call(atom, args) => ParsedArgKind::Call(
+                    Atom {
+                        position: atom.position.saturating_add(narrow(offset)),
+                        ..atom
+                    },
+                    shift_positions(args, offset),
+                ),
                 // A pair carries no position to move.
                 p @ ParsedArgKind::Pair(..) => p,
             },
             ..a
         })
         .collect()
+}
+
+/// A finished group, as whichever of the two things a `(` opened: a call when
+/// an atom was touching it, and a group on its own when nothing was.
+fn close_group(group: ParsedArgKind, callee: Option<Atom>, end: usize) -> ParsedArgKind {
+    match callee {
+        Some(atom) => {
+            let ParsedArgKind::Group(args) = group else {
+                unreachable!("only groups are stacked")
+            };
+            // The whole call is what an error about it points at, so the
+            // name's width runs to the end of the call rather than to the end
+            // of the name; see `Atom::width`.
+            let width = narrow_width(narrow(end).saturating_sub(atom.position));
+            ParsedArgKind::Call(Atom { width, ..atom }, args)
+        }
+        None => group,
+    }
 }
 
 /// The arguments of a line.
@@ -329,6 +482,14 @@ pub(super) fn parse_args_and_positions(
     let mut quote_pos = 0;
     let mut pair_pos = 0;
     let mut paren_stack: Vec<usize> = Vec::new();
+    // Where the backslash of an escape being read was, for the error about an
+    // escape which spells nothing -- and `None` the rest of the time, which is
+    // what says the character being read is its own.
+    let mut escape: Option<usize> = None;
+    // One entry per open paren, in lockstep with the two stacks above: the
+    // atom the `(` touched, for the groups which are calls, and `None` for the
+    // groups which are groups.
+    let mut callee_stack: Vec<Option<Atom>> = Vec::new();
     // The position one past the last character, for spans which run to the end
     // of the arguments.
     let end = input.chars().count();
@@ -338,6 +499,10 @@ pub(super) fn parse_args_and_positions(
     // the input to finish whatever was still being typed, which is how the
     // last argument of a half-typed line comes back open.
     let mut closes;
+    // The index of the character being read, for the same reason `closes` is
+    // here: `push!` is written before the loop, so the loop's own variables
+    // are not in scope inside it.
+    let mut index;
 
     // Every argument is pushed by the character which ends it, so that
     // character is what says whether the argument is closed -- every one of
@@ -361,8 +526,18 @@ pub(super) fn parse_args_and_positions(
             }
         };
         ($s:ident, $q:expr, $p:expr) => {
+            // How much of the line the text took: `i` is the character which
+            // ends the atom and `$p` is where its text began, so an escape is
+            // counted as the two characters it was typed as rather than as
+            // the one it stands for.
+            let width = narrow_width(narrow(index).saturating_sub($p));
             let arg = ParsedArg {
-                kind: ParsedArgKind::atom($s, $q, $p),
+                kind: ParsedArgKind::Atom(Atom {
+                    text: $s,
+                    quoted: $q,
+                    position: $p,
+                    width,
+                }),
                 closed: closes,
             };
             match state_stack.last_mut() {
@@ -378,12 +553,14 @@ pub(super) fn parse_args_and_positions(
             }
         };
         () => {
+            // In lockstep with `state_stack`, so a group being popped here has
+            // its open paren and its callee slot waiting there.
+            let open = paren_stack.pop().unwrap();
+            let callee = callee_stack.pop().unwrap();
             // A group is only popped by its `)`, so it is closed by the same
             // character which ends it.
-            let g = ParsedArg::closed(state_stack.pop().unwrap());
-            // In lockstep with `state_stack`, so a group being popped here
-            // has its open paren waiting there.
-            let open = paren_stack.pop().unwrap();
+            // One past the `)`, which is the character being read.
+            let g = ParsedArg::closed(close_group(state_stack.pop().unwrap(), callee, index + 1));
             match state_stack.last_mut() {
                 Some(ParsedArgKind::Group(v)) => v.push(g),
                 None => {
@@ -397,9 +574,47 @@ pub(super) fn parse_args_and_positions(
 
     for (i, c) in input.chars().chain([' ']).enumerate() {
         closes = i < end;
+        index = i;
+
+        // A character behind a backslash is text whatever it would otherwise
+        // have been -- the quote which would have closed the argument
+        // included -- so it is taken before the states below get a look at it.
+        if let Some(at) = escape {
+            escape = None;
+            // The line ends on the backslash itself: this is the space added
+            // after the input rather than anything the user typed, and the
+            // unclosed quote which must also be there is the better thing to
+            // say about it.
+            if !closes {
+                continue;
+            }
+            let Some(c) = unescape(c) else {
+                return Err(InputError::new(
+                    at,
+                    2,
+                    format!("Unknown escape in arguments: `\\{c}`"),
+                )
+                .into());
+            };
+            // An escape only starts inside a quote, and a quote is only open
+            // while one of these two is being read.
+            state = match state {
+                Some(ParsedArgKind::Atom(mut a)) => {
+                    a.text.push(c);
+                    Some(ParsedArgKind::Atom(a))
+                }
+                Some(ParsedArgKind::Pair(mut p)) => {
+                    p.push_value(c);
+                    Some(ParsedArgKind::Pair(p))
+                }
+                _ => unreachable!("an escape is only read inside a quoted argument"),
+            };
+            continue;
+        }
+
         match state {
             None => match c {
-                c if c.is_alphanumeric() => {
+                c if is_word(c) => {
                     state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
                 '+' | '-' => {
@@ -411,6 +626,7 @@ pub(super) fn parse_args_and_positions(
                 '(' => {
                     state_stack.push(ParsedArgKind::Group(Vec::new()));
                     paren_stack.push(i);
+                    callee_stack.push(None);
                     state = None;
                 }
                 ')' if !state_stack.is_empty() => {
@@ -438,6 +654,9 @@ pub(super) fn parse_args_and_positions(
                 text: mut s,
                 quoted: was_quoted,
                 position: pos,
+                // Worked out again by `push!` when the atom is finished: how
+                // wide it is is not known while it is still being read.
+                width: _,
             })) => match c {
                 '\'' | '"' => match quoted {
                     None => {
@@ -458,6 +677,10 @@ pub(super) fn parse_args_and_positions(
                     }
                     _ => unreachable!(),
                 },
+                '\\' if quoted.is_some() => {
+                    escape = Some(i);
+                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
+                }
                 c if quoted.is_some() => {
                     s.push(c);
                     state = Some(ParsedArgKind::atom(s, was_quoted, pos));
@@ -468,10 +691,32 @@ pub(super) fn parse_args_and_positions(
                     p.push_separator(c);
                     state = Some(ParsedArgKind::Pair(p));
                 }
+                // An atom the `(` touches names a call rather than ending
+                // where the group begins; see [`ParsedArgKind::Call`]. A run
+                // of symbols is no name -- `!(level)` is `!` applied to a
+                // group -- and an atom is a run of one kind of character, so
+                // its last one says which it is.
+                '(' if !s.ends_with(is_symbol) => {
+                    // The whole call is the argument, so it starts where its
+                    // name does: that is the position the line would be cut
+                    // at, and the span an unclosed `(` is reported over.
+                    paren_stack.push(pos as usize);
+                    callee_stack.push(Some(Atom {
+                        // The name ends where the `(` begins, and holds no
+                        // escapes: a call is only named by a bare word.
+                        width: narrow_width(narrow(i).saturating_sub(pos)),
+                        text: s,
+                        quoted: was_quoted,
+                        position: pos,
+                    }));
+                    state_stack.push(ParsedArgKind::Group(Vec::new()));
+                    state = None;
+                }
                 '(' => {
                     push!(s, was_quoted, pos);
                     state_stack.push(ParsedArgKind::Group(Vec::new()));
                     paren_stack.push(i);
+                    callee_stack.push(None);
                     state = None;
                 }
                 ')' if !state_stack.is_empty() => {
@@ -489,7 +734,7 @@ pub(super) fn parse_args_and_positions(
                 }
                 // A sign begins a word here for the reason it begins one at
                 // the start of an argument: `time>-1` is `time`, `>`, `-1`.
-                c if s.ends_with(is_symbol) && (c.is_alphanumeric() || c == '+' || c == '-') => {
+                c if s.ends_with(is_symbol) && (is_word(c) || c == '+' || c == '-') => {
                     push!(s, was_quoted, pos);
                     state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
@@ -497,7 +742,7 @@ pub(super) fn parse_args_and_positions(
                     s.push(c);
                     state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                 }
-                c if c.is_alphanumeric() => {
+                c if is_word(c) => {
                     s.push(c);
                     state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                 }
@@ -522,7 +767,9 @@ pub(super) fn parse_args_and_positions(
                     .into());
                 }
             },
-            Some(ParsedArgKind::Group(_)) => unreachable!(),
+            // Neither is ever what is being read: a group is only ever on
+            // the stack, and a call is made out of one as its `)` pops it.
+            Some(ParsedArgKind::Group(_) | ParsedArgKind::Call(..)) => unreachable!(),
             Some(ParsedArgKind::Pair(mut p)) => match c {
                 '\'' | '"' => match quoted {
                     None => {
@@ -549,6 +796,10 @@ pub(super) fn parse_args_and_positions(
                     }
                     _ => unreachable!(),
                 },
+                '\\' if quoted.is_some() => {
+                    escape = Some(i);
+                    state = Some(ParsedArgKind::Pair(p));
+                }
                 c if quoted.is_some() => {
                     p.push_value(c);
                     state = Some(ParsedArgKind::Pair(p));
@@ -564,13 +815,11 @@ pub(super) fn parse_args_and_positions(
                     push!(pair p);
                     state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
-                c if p.value().ends_with(is_symbol)
-                    && (c.is_alphanumeric() || c == '+' || c == '-') =>
-                {
+                c if p.value().ends_with(is_symbol) && (is_word(c) || c == '+' || c == '-') => {
                     push!(pair p);
                     state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
-                c if c.is_alphanumeric() => {
+                c if is_word(c) => {
                     p.push_value(c);
                     state = Some(ParsedArgKind::Pair(p));
                 }
@@ -590,6 +839,7 @@ pub(super) fn parse_args_and_positions(
                         push!(pair p);
                         state_stack.push(ParsedArgKind::Group(Vec::new()));
                         paren_stack.push(i);
+                        callee_stack.push(None);
                         state = None;
                     }
                 }
@@ -650,22 +900,25 @@ pub(super) fn parse_args_and_positions(
         // to offer, so it is carried on the error rather than thrown away.
         // None of them are closed: the `)` which would have closed each one
         // is the character the user has not typed.
-        let mut group = ParsedArg {
-            kind: state_stack
-                .pop()
-                .expect("a paren on the stack opened a group"),
-            closed: false,
-        };
+        let mut inner: Option<ParsedArg> = None;
         while let Some(outer) = state_stack.pop() {
             let ParsedArgKind::Group(mut v) = outer else {
                 unreachable!("only groups are stacked")
             };
-            v.push(group);
-            group = ParsedArg {
-                kind: ParsedArgKind::Group(v),
+            if let Some(arg) = inner.take() {
+                v.push(arg);
+            }
+            let callee = callee_stack
+                .pop()
+                .expect("a group on the stack has a callee slot");
+            inner = Some(ParsedArg {
+                // A call left open runs to the end of what was typed, which
+                // is the span the unclosed paren is reported over too.
+                kind: close_group(ParsedArgKind::Group(v), callee, end),
                 closed: false,
-            };
+            });
         }
+        let group = inner.expect("a paren on the stack opened a group");
         return Err(UserError::UnclosedParen(
             InputError::new(
                 open,
@@ -686,12 +939,12 @@ mod tests {
     /// What a line's arguments parse to, for the lines which are meant to
     /// parse at all.
     ///
-    /// Atom positions are flattened to zero here, and every argument is
-    /// closed: these tests are about what the text parses to, and spelling out
-    /// the offset of every atom in every expectation would bury that.
-    /// `an_atom_knows_where_it_started` and
+    /// Atom positions and widths are flattened to zero here, and every
+    /// argument is closed: these tests are about what the text parses to, and
+    /// spelling out where every atom sat in the line would bury that.
+    /// `an_atom_knows_where_it_started`, `an_atom_knows_how_wide_it_was` and
     /// `an_argument_is_closed_by_whatever_ends_it` use `parse_args` directly
-    /// to test the two of them.
+    /// to test those.
     fn args(input: &str) -> Vec<ParsedArg> {
         normalized(parse_args(input).unwrap_or_else(|e| panic!("`{input}` did not parse: {e}")))
     }
@@ -700,13 +953,23 @@ mod tests {
         args.into_iter()
             .map(|a| ParsedArg {
                 kind: match a.kind {
-                    ParsedArgKind::Atom(a) => ParsedArgKind::atom(a.text, a.quoted, 0),
+                    ParsedArgKind::Atom(a) => ParsedArgKind::Atom(flat(a)),
                     ParsedArgKind::Group(g) => ParsedArgKind::Group(normalized(g)),
+                    ParsedArgKind::Call(a, args) => ParsedArgKind::Call(flat(a), normalized(args)),
                     p @ ParsedArgKind::Pair(..) => p,
                 },
                 closed: true,
             })
             .collect()
+    }
+
+    /// One atom with its place in the line forgotten.
+    fn flat(atom: Atom) -> Atom {
+        Atom {
+            position: 0,
+            width: 0,
+            ..atom
+        }
     }
 
     /// One argument normalized, as [`normalized`] does a whole line's worth.
@@ -715,12 +978,22 @@ mod tests {
     }
 
     fn atom(s: &str) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::atom(s.to_owned(), false, 0))
+        ParsedArg::closed(ParsedArgKind::Atom(Atom {
+            text: s.to_owned(),
+            quoted: false,
+            position: 0,
+            width: 0,
+        }))
     }
 
     /// The same atom, written with quotes around it.
     fn quoted(s: &str) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::atom(s.to_owned(), true, 0))
+        ParsedArg::closed(ParsedArgKind::Atom(Atom {
+            text: s.to_owned(),
+            quoted: true,
+            position: 0,
+            width: 0,
+        }))
     }
 
     /// A pair, written as it was typed: name, colon, whatever space was left
@@ -740,6 +1013,20 @@ mod tests {
 
     fn group(args: Vec<ParsedArg>) -> ParsedArg {
         ParsedArg::closed(ParsedArgKind::Group(args))
+    }
+
+    /// A call of `name`, with its position flattened the way [`normalized`]
+    /// flattens an atom's.
+    fn call(name: &str, args: Vec<ParsedArg>) -> ParsedArg {
+        ParsedArg::closed(ParsedArgKind::Call(
+            Atom {
+                text: name.to_owned(),
+                quoted: false,
+                position: 0,
+                width: 0,
+            },
+            args,
+        ))
     }
 
     /// Every symbol there is, `Unknown` included. `Symbol` cannot be
@@ -929,10 +1216,11 @@ mod tests {
 
     #[test]
     fn a_character_an_atom_cannot_hold_is_reported_with_the_character() {
-        // Alphanumerics and `.` make a word, and `! = < > @ & |` make a run
-        // of symbols; everything else has to be quoted -- the `_` and `-` of
-        // field names and flags included.
-        for input in ["a_b", "a-b", "src/main.rs", "a;b"] {
+        // Alphanumerics, `_` and `.` make a word, and `! = < > @ & |` make a
+        // run of symbols; everything else has to be quoted -- the `-` of a
+        // flag included, since a leading one is a sign and so starts a word
+        // of its own, and the `\` which is an escape only inside quotes.
+        for input in ["a-b", "src/main.rs", "a;b", "a\\nb"] {
             let Err(error) = parse_args(input) else {
                 panic!("`{input}` is not made of atom characters");
             };
@@ -941,6 +1229,165 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn an_atom_the_parens_touch_is_a_call() {
+        assert_eq!(args("f(a b)"), [call("f", vec![atom("a"), atom("b")])]);
+        // A call with nothing in it is still a call -- the parens are what
+        // make one, not what is inside them.
+        assert_eq!(args("f()"), [call("f", vec![])]);
+        // Calls nest, inside a group and inside another call alike.
+        assert_eq!(
+            args("(f(a) b)"),
+            [group(vec![call("f", vec![atom("a")]), atom("b")])]
+        );
+        assert_eq!(
+            args("f(g(a))"),
+            [call("f", vec![call("g", vec![atom("a")])])]
+        );
+        // And a call is an argument like any other, so the line goes on.
+        assert_eq!(args("f(a) b"), [call("f", vec![atom("a")]), atom("b")]);
+    }
+
+    #[test]
+    fn only_a_name_touching_the_parens_makes_a_call() {
+        // A space between the two leaves them the atom and the group they
+        // were before there were calls.
+        assert_eq!(args("f (a)"), [atom("f"), group(vec![atom("a")])]);
+        // A run of symbols is no name: `!(level)` has to stay `!` applied to
+        // a group, which is what a predicate reads it as.
+        assert_eq!(args("!(a)"), [atom("!"), group(vec![atom("a")])]);
+        assert_eq!(args(">=(a)"), [atom(">="), group(vec![atom("a")])]);
+        // A quoted atom ends at its quote, so the parens after it are a group
+        // of their own.
+        assert_eq!(args("'f'(a)"), [quoted("f"), group(vec![atom("a")])]);
+        // A pair's value is not a name either.
+        assert_eq!(args("n: v(a)"), [pair("n: v"), group(vec![atom("a")])]);
+    }
+
+    #[test]
+    fn a_call_is_typed_from_its_name() {
+        // The name is where the argument starts, which is what the line would
+        // be cut at to rewrite it, and what an error about the call points
+        // at -- the parens are the rest of the same argument.
+        let (args, positions) = parse_args_and_positions("  f(a)").unwrap();
+        assert_eq!(positions, [2]);
+        // And pointed at over the whole of it, which is what the name is as
+        // wide as; see `Atom::width`.
+        assert_eq!(args[0].span(), Some((2, 4)));
+
+        let ParsedArgKind::Call(name, inner) = &args[0].kind else {
+            panic!("`f(a)` is a call");
+        };
+        assert_eq!(name.position, 2);
+        assert_eq!(inner[0].span(), Some((4, 1)));
+    }
+
+    #[test]
+    fn a_call_left_open_comes_back_with_what_was_typed_of_it() {
+        // The same recovery a group gets: an unclosed call is exactly where a
+        // completion has something to offer, so what parsed is carried on the
+        // error rather than thrown away, and the span runs from the name.
+        let Err(UserError::UnclosedParen(error, arg)) = parse_args("f(a") else {
+            panic!("`f(a` leaves a call open");
+        };
+        assert_eq!(error.span(), (0, 3));
+        assert!(!arg.closed);
+        assert_eq!(forget(arg), call("f", vec![atom("a")]));
+
+        // A call around a group around a call, all three left open.
+        let Err(UserError::UnclosedParen(_, arg)) = parse_args("f((g(a") else {
+            panic!("`f((g(a` leaves three open");
+        };
+        assert_eq!(
+            forget(arg),
+            call("f", vec![group(vec![call("g", vec![atom("a")])])])
+        );
+    }
+
+    #[test]
+    fn an_underscore_carries_a_word_on() {
+        // A column name has one in it -- `thread_name` -- and so do the
+        // fields of most log lines, so an underscore is part of the word
+        // rather than the end of it.
+        assert_eq!(args("thread_name"), [atom("thread_name")]);
+        assert_eq!(args("_leading"), [atom("_leading")]);
+        assert_eq!(
+            args("thread_id==1"),
+            [atom("thread_id"), atom("=="), atom("1")]
+        );
+    }
+
+    #[test]
+    fn a_quoted_atom_reads_escapes() {
+        // The characters a line cannot otherwise hold at all.
+        assert_eq!(args(r"'a\nb'"), [quoted("a\nb")]);
+        assert_eq!(args(r"'a\tb'"), [quoted("a\tb")]);
+        assert_eq!(args(r"'a\rb'"), [quoted("a\rb")]);
+        assert_eq!(args(r"'a\0b'"), [quoted("a\0b")]);
+        // And the two which would otherwise mean something: a backslash, and
+        // the quote which would have ended the argument.
+        assert_eq!(args(r"'a\\b'"), [quoted(r"a\b")]);
+        assert_eq!(args(r"'it\'s'"), [quoted("it's")]);
+        assert_eq!(args(r#""say \"hi\"""#), [quoted(r#"say "hi""#)]);
+        // The quote which is not in use needs no escape, and takes one
+        // anyway: both spellings say the same thing.
+        assert_eq!(args(r#""it's""#), [quoted("it's")]);
+        assert_eq!(args(r#""it\'s""#), [quoted("it's")]);
+        // A backslash is one character of text once it is read, so an escaped
+        // one does not escape what follows it.
+        assert_eq!(args(r"'a\\' b"), [quoted(r"a\"), atom("b")]);
+    }
+
+    #[test]
+    fn an_escape_which_spells_nothing_is_pointed_at() {
+        // Both characters of it: the backslash alone says nothing about what
+        // was wrong with it, and the letter alone reads as text which is
+        // fine where it stands.
+        assert_eq!(error_span(r"'a\qb'"), (2, 2));
+        let Err(error) = parse_args(r"'\q'") else {
+            panic!(r"`\q` spells no escape");
+        };
+        assert_eq!(error.message(), r"Unknown escape in arguments: `\q`");
+        // The list is short on purpose, so a letter which means something in
+        // some other language does not quietly mean it here.
+        for input in [r"'\a'", r"'\e'", r"'\x41'", r"'\u{41}'", r"'\ '"] {
+            assert!(parse_args(input).is_err(), "`{input}`");
+        }
+    }
+
+    #[test]
+    fn a_line_which_ends_on_a_backslash_is_an_unclosed_quote() {
+        // The quote is what the user has not finished, and saying the escape
+        // is unknown would be about a character they have not typed yet.
+        let Err(error) = parse_args(r"'a\") else {
+            panic!(r"`'a\` leaves a quote open");
+        };
+        assert_eq!(error.message(), "Unclosed quote in arguments");
+    }
+
+    #[test]
+    fn a_quoted_atom_holds_parens_and_whitespace_without_escaping_them() {
+        // Inside quotes there is nothing to end: a paren is text rather than
+        // a group, and a space is text rather than the next argument.
+        assert_eq!(args("'f(a b)'"), [quoted("f(a b)")]);
+        assert_eq!(args("'('"), [quoted("(")]);
+        assert_eq!(args("')'"), [quoted(")")]);
+        // Which is what makes a field whose name has a paren-free space in it
+        // reachable: `field('two words')` is one call of one name.
+        assert_eq!(
+            args("field('two words')"),
+            [call("field", vec![quoted("two words")])]
+        );
+    }
+
+    #[test]
+    fn a_pair_value_reads_escapes_too() {
+        // A quoted value is quoted the same way a lone atom is, so what is
+        // written inside it is read the same way.
+        assert_eq!(args(r"n: 'a\nb'"), [pair("n: a\nb")]);
+        assert_eq!(args(r"n: 'it\'s'"), [pair("n: it's")]);
     }
 
     #[test]
@@ -974,11 +1421,14 @@ mod tests {
         // The last argument of a line is the one still being typed, and
         // nothing in the line has ended it yet.
         assert_eq!(closed("a b"), [true, false]);
-        // Whitespace or a comma after it closes it, and so do the parens of a
-        // group starting right after it.
+        // Whitespace or a comma after it closes it, and so does the `(` of a
+        // group starting after it.
         assert_eq!(closed("a b "), [true, true]);
         assert_eq!(closed("a,b,"), [true, true]);
-        assert_eq!(closed("a()"), [true, true]);
+        assert_eq!(closed("a ()"), [true, true]);
+        // A `(` which touches the atom makes one argument of the two, closed
+        // by the `)` which ends it.
+        assert_eq!(closed("a()"), [true]);
         // A quoted atom is closed by its closing quote: `'a'b` is two
         // arguments, so the quote ends the first as much as a space would.
         assert_eq!(closed("'a'"), [true]);
@@ -1024,6 +1474,10 @@ mod tests {
                     match &a.kind {
                         ParsedArgKind::Atom(a) => out.push((a.text.clone(), a.position as usize)),
                         ParsedArgKind::Group(g) => walk(g, out),
+                        ParsedArgKind::Call(a, args) => {
+                            out.push((a.text.clone(), a.position as usize));
+                            walk(args, out);
+                        }
                         ParsedArgKind::Pair(..) => {}
                     }
                 }
@@ -1067,6 +1521,115 @@ mod tests {
         assert_eq!(positions("é a"), [("é".to_owned(), 0), ("a".to_owned(), 2)]);
     }
 
+    #[test]
+    fn an_atom_knows_how_wide_it_was() {
+        /// Every atom in a line, as `(text, position, width)`, groups
+        /// flattened.
+        fn widths(input: &str) -> Vec<(String, usize, usize)> {
+            fn walk(args: &[ParsedArg], out: &mut Vec<(String, usize, usize)>) {
+                for a in args {
+                    match &a.kind {
+                        ParsedArgKind::Atom(a) => {
+                            out.push((a.text.clone(), a.position as usize, a.width as usize))
+                        }
+                        ParsedArgKind::Group(g) => walk(g, out),
+                        ParsedArgKind::Call(a, args) => {
+                            out.push((a.text.clone(), a.position as usize, a.width as usize));
+                            walk(args, out);
+                        }
+                        ParsedArgKind::Pair(..) => {}
+                    }
+                }
+            }
+
+            let mut out = Vec::new();
+            walk(&parse_args(input).unwrap(), &mut out);
+            out
+        }
+
+        // A word is as wide as it is long.
+        assert_eq!(widths("abc"), [("abc".to_owned(), 0, 3)]);
+        // A quoted one starts after its quote and stops before the other, so
+        // it is as wide as what is between them.
+        assert_eq!(widths("'abc'"), [("abc".to_owned(), 1, 3)]);
+        // An escape is two characters of line and one of text, which is the
+        // case the width is kept for: the text alone can no longer say.
+        assert_eq!(widths(r"'a\nb'"), [("a\nb".to_owned(), 1, 4)]);
+        assert_eq!(widths(r"'\n\t\\'"), [("\n\t\\".to_owned(), 1, 6)]);
+        assert_eq!(widths(r"'it\'s'"), [("it's".to_owned(), 1, 5)]);
+        // Nothing between the quotes is nothing wide.
+        assert_eq!(widths("''"), [(String::new(), 1, 0)]);
+        // The last atom of a line still being typed runs to the end of it.
+        assert_eq!(
+            widths("a bc"),
+            [("a".to_owned(), 0, 1), ("bc".to_owned(), 2, 2)]
+        );
+        // A call's name is as wide as the whole call, which is the one
+        // argument the two of them make; see `Atom::width`.
+        assert_eq!(
+            widths("field('a b')"),
+            [("field".to_owned(), 0, 12), ("a b".to_owned(), 7, 3)]
+        );
+        // A call left open runs to the end of what was typed.
+        let Err(UserError::UnclosedParen(_, arg)) = parse_args("f(co") else {
+            panic!("`f(co` leaves a call open");
+        };
+        let ParsedArgKind::Call(name, _) = &arg.kind else {
+            panic!("`f(co` is a call");
+        };
+        assert_eq!((name.position, name.width), (0, 4));
+    }
+
+    #[test]
+    fn an_argument_is_described_with_its_escapes_written_back() {
+        // A message about an argument goes on the line under the carets which
+        // point at it, so a newline in the argument would take the rest of
+        // the sentence somewhere the user is not looking.
+        fn described(input: &str) -> String {
+            parse_args(input).unwrap().first().unwrap().to_string()
+        }
+
+        assert_eq!(described("abc"), "atomic argument: `abc`");
+        assert_eq!(described(r"'a\nb'"), r"atomic argument: `a\nb`");
+        assert_eq!(described(r"'a\tb'"), r"atomic argument: `a\tb`");
+        // A backslash is written back as one too, or text holding the two
+        // characters `\` and `n` would read as text holding a newline.
+        assert_eq!(described(r"'a\\nb'"), r"atomic argument: `a\\nb`");
+        // A quote is not escaped: nothing is quoting the text here, so
+        // neither kind can end anything.
+        assert_eq!(described(r"'it\'s'"), "atomic argument: `it's`");
+        // The same in the two arguments which are made of others.
+        assert_eq!(described(r"n: 'a\nb'"), r"named argument: `n: a\nb`");
+        assert_eq!(
+            described(r"f('a\nb')"),
+            r"call argument: `f(atomic argument: `a\nb`)`"
+        );
+    }
+
+    #[test]
+    fn an_argument_is_pointed_at_over_what_was_typed_of_it() {
+        fn span(input: &str) -> Option<(usize, usize)> {
+            parse_args(input).unwrap().first().unwrap().span()
+        }
+
+        // The text rather than the quotes around it, which is what the error
+        // is about -- but all of the text, escapes and all, so the carets
+        // stop where it stops.
+        assert_eq!(span("abc"), Some((0, 3)));
+        assert_eq!(span("'abc'"), Some((1, 3)));
+        assert_eq!(span(r"'a\nb'"), Some((1, 4)));
+        // At least one character wide, since a caret of no width points at
+        // nothing at all.
+        assert_eq!(span("''"), Some((1, 1)));
+        // A call is pointed at over the whole of it, name and parens and
+        // all: the three of them are one argument. A group and a pair know
+        // nowhere.
+        assert_eq!(span("field(count)"), Some((0, 12)));
+        assert_eq!(span("f('a b')"), Some((0, 8)));
+        assert_eq!(span("(a b)"), None);
+        assert_eq!(span("n: v"), None);
+    }
+
     /// The span an error points at, as `(position, length)`.
     fn error_span(input: &str) -> (usize, usize) {
         match parse_args(input) {
@@ -1081,7 +1644,7 @@ mod tests {
         // One character wide: the rest of the line is fine, and widening the
         // span would say otherwise.
         assert_eq!(error_span("a;b"), (1, 1));
-        assert_eq!(error_span("  a_b"), (3, 1));
+        assert_eq!(error_span("  a;b"), (3, 1));
         assert_eq!(error_span(".5"), (0, 1));
         assert_eq!(error_span(")"), (0, 1));
         // Which character is wrong depends on what came before it, so the

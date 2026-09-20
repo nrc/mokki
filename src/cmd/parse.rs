@@ -240,6 +240,10 @@ mod tests {
                 match &a.kind {
                     ParsedArgKind::Atom(a) => out.push(a.position as usize),
                     ParsedArgKind::Group(g) => walk(g, out),
+                    ParsedArgKind::Call(a, args) => {
+                        out.push(a.position as usize);
+                        walk(args, out);
+                    }
                     ParsedArgKind::Pair(..) => {}
                 }
             }

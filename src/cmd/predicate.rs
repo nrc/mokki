@@ -10,6 +10,7 @@ use crate::{
     cmd::{
         Column,
         args::{self, ParsedArg, ParsedArgKind, Symbol, is_symbol},
+        column_text, quote,
     },
 };
 
@@ -103,17 +104,12 @@ impl Atom {
 /// Always quoted, even for text which would read back bare: the quotes are
 /// what says that an atom is text rather than a column or a number, which is
 /// the one thing a filter cannot be read without knowing.
+///
+/// Double quotes for preference here, where a filter is being written out, and
+/// single ones where a whole line is; either way what comes back is a line
+/// which could be typed again, escapes and all.
 fn write_string(string: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    // A quoted argument has no escapes, so a string holding one quote is
-    // written with the other. A string holding both cannot be typed at all; it
-    // is written with double quotes, which is the closest there is to showing
-    // what it says.
-    let quote = if !string.contains('\'') && string.contains('"') {
-        '\''
-    } else {
-        '"'
-    };
-    write!(f, "{quote}{string}{quote}")
+    f.write_str(&quote(string, '"'))
 }
 
 /// Written for the errors which name an operand, so that they can say what
@@ -123,7 +119,9 @@ impl fmt::Display for Atom {
         match self {
             Atom::Column(column) => write!(f, "the column `{column}`"),
             Atom::Number(number) => write!(f, "the number `{number}`"),
-            Atom::String(string) => write!(f, "the string `{string}`"),
+            // Shown rather than pasted in, so a string holding a newline is
+            // one line of message; see `args::shown`.
+            Atom::String(string) => write!(f, "the string `{}`", args::shown(string)),
         }
     }
 }
@@ -266,6 +264,17 @@ impl Predicate {
                 Ok(Predicate::Atom(Atom::parse(name, *quoted)))
             }
             ParsedArgKind::Group(args) => Predicate::parse(args),
+            // A call names a column and nothing else: `field(count)` is the
+            // one column which is written that way, so a call which is not
+            // one is an error rather than a string the way an unknown word
+            // is -- nobody types parentheses by mistake.
+            ParsedArgKind::Call(..) => {
+                let (name, ..) = column_text(arg).expect("a call names a column");
+                match name.parse::<Column>() {
+                    Ok(column) => Ok(Predicate::Atom(Atom::Column(column))),
+                    Err(message) => Err(arg.error(message)),
+                }
+            }
             ParsedArgKind::Pair(..) => Err(arg.error(format!("expected a predicate, found {arg}"))),
         }
     }
@@ -448,7 +457,7 @@ mod tests {
         // Which is what makes `message >> timeout` writable without
         // quotes, and what a column name typed wrong costs: it is a string
         // the events are compared against rather than an error.
-        assert_eq!(predicate("thread"), string("thread"));
+        assert_eq!(predicate("origin"), string("origin"));
         assert_eq!(predicate("levl"), string("levl"));
         // Quoting is what a string needs to hold whitespace, or nothing.
         assert_eq!(predicate("'a b'"), string("a b"));
@@ -691,8 +700,8 @@ mod tests {
             "`&` joins two predicates, and its left side is the number `3`, which is true of every event"
         );
         assert_eq!(
-            not_a_predicate("level == time & thread"),
-            "`&` joins two predicates, and its right side is the string `thread`, which is true of every event"
+            not_a_predicate("level == time & origin"),
+            "`&` joins two predicates, and its right side is the string `origin`, which is true of every event"
         );
     }
 
@@ -828,10 +837,35 @@ mod tests {
 
     #[test]
     fn a_string_holding_a_quote_is_written_with_the_other_kind() {
-        // There are no escapes in a quoted argument, so the quote which is not
-        // in the string is the one it can be written with.
+        // The quote which is not in the string needs no escape, so it is the
+        // one the string is written with.
         assert_eq!(string("it's").to_string(), "\"it's\"");
         assert_eq!(string("say \"no\"").to_string(), "'say \"no\"'");
+        // A string holding both has to escape one of them, and a string
+        // holding a newline writes it as an escape rather than as a second
+        // line of status bar.
+        assert_eq!(string("it's \"here\"").to_string(), r#""it's \"here\"""#);
+        assert_eq!(string("a\nb").to_string(), r#""a\nb""#);
+        assert_eq!(string("a\\b").to_string(), r#""a\\b""#);
+    }
+
+    #[test]
+    fn an_operand_is_named_in_an_error_with_its_escapes_written_back() {
+        // The `Display` which describes an atom for an error message, as
+        // against the `write` which spells it as a line: a newline in the
+        // string would otherwise be a newline in the message.
+        assert_eq!(
+            Atom::String("a\nb".to_owned()).to_string(),
+            r"the string `a\nb`"
+        );
+        assert_eq!(
+            Atom::String("a\\b".to_owned()).to_string(),
+            r"the string `a\\b`"
+        );
+        assert_eq!(
+            Atom::String("it's".to_owned()).to_string(),
+            "the string `it's`"
+        );
     }
 
     #[test]
@@ -849,6 +883,11 @@ mod tests {
             "(level == time & span >> target) | date == message",
             "level == time & (span >> target | date == message)",
             "!(level == time) & !target",
+            // The strings which only read back because of the escapes.
+            r#"message >> 'it\'s'"#,
+            r#"message >> 'a\nb'"#,
+            r#"message >> 'a\\b'"#,
+            r#"message >> "it's \"here\"""#,
         ] {
             let parsed = predicate(input);
             assert_eq!(predicate(&parsed.to_string()), parsed, "{input}");

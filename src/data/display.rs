@@ -11,7 +11,7 @@ use crate::{
     data::{
         filter::shown,
         json::Level,
-        model::{Event, Model},
+        model::{Event, Model, Thread, Value},
     },
     session::{Order, State},
 };
@@ -22,6 +22,18 @@ pub enum Data {
     //Tree,
     #[default]
     None,
+}
+
+impl Data {
+    /// Whether this is a table which came out with no rows in it.
+    ///
+    /// Not the same as [`Data::None`], which is a model with nothing in it at
+    /// all: this is events which were read and then all left out, and the two
+    /// are shown differently -- see
+    /// [`ViewState::set_content`](crate::session::ViewState::set_content).
+    pub fn is_empty_table(&self) -> bool {
+        matches!(self, Data::Table(table) if table.rows.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +186,7 @@ fn columns_to_read(state: &State) -> (Vec<Column>, Vec<(usize, Order)>) {
         .map(|(c, order)| match columns.iter().position(|cc| cc == c) {
             Some(i) => (i, *order),
             None => {
-                columns.push(*c);
+                columns.push(c.clone());
                 (columns.len() - 1, *order)
             }
         })
@@ -261,6 +273,53 @@ impl Column {
                 .target
                 .as_ref()
                 .map(|s| ColumnValue::String(s.to_owned())),
+            Column::Filename => event
+                .file
+                .map(|f| ColumnValue::String(model.file(f).name.to_owned())),
+            // A line is a number rather than its text so that it orders and
+            // compares as one: line 9 comes before line 10, and `line > 100`
+            // means what it says.
+            Column::Line => event.line_number.map(|n| ColumnValue::Number(n.into())),
+            // Where the event was logged, as a compiler writes it: the file
+            // on its own when the formatter emitted no line number, and
+            // nothing at all when it emitted no file -- a line number with no
+            // file to put it in is no location.
+            Column::Location => event.file.map(|f| {
+                let name = &model.file(f).name;
+                ColumnValue::String(match event.line_number {
+                    Some(line) => format!("{name}:{line}"),
+                    None => name.to_owned(),
+                })
+            }),
+            // The thread itself, for the comparisons which read whichever
+            // half of it they are asked about; see `Operand::compare`. An
+            // event whose thread has neither half -- an id the formatter
+            // spelled in a way `parse_thread_id` does not read, and no name
+            // -- has nothing here, so `thread` is true exactly when one of
+            // the two columns below is.
+            Column::Thread => event
+                .thread
+                .as_ref()
+                .filter(|t| t.id.is_some() || t.name.is_some())
+                .cloned()
+                .map(ColumnValue::Thread),
+            Column::ThreadName => event
+                .thread
+                .as_ref()
+                .and_then(|t| t.name.clone())
+                .map(ColumnValue::String),
+            // A thread with a name but no id has nothing here, and one with an
+            // id the formatter spelled in some way `ThreadId(..)` does not
+            // cover has nothing either; see `parse_thread_id`.
+            Column::ThreadId => event
+                .thread
+                .as_ref()
+                .and_then(|t| t.id)
+                .map(|id| ColumnValue::Number(id as f64)),
+            // Whatever the log line put under that name, as whichever kind of
+            // value it turned out to be: a number compares and orders as one,
+            // and everything else is read as the text it is drawn with.
+            Column::Field(name) => event.field(name).map(field_value),
         }
     }
 
@@ -269,8 +328,43 @@ impl Column {
             Column::Date => value.timestamp().strftime("%F").to_string(),
             Column::Time => value.timestamp().strftime("%T.%6f").to_string(),
             Column::Level => value.level().to_string(),
-            Column::Message | Column::Span | Column::Target => value.string(),
+            Column::Line | Column::ThreadId => value.number().to_string(),
+            // A thread is drawn by its name, which is what a person reading
+            // the log knows it as; the id is what is left when there is no
+            // name.
+            Column::Thread => match value.thread() {
+                Thread {
+                    name: Some(name), ..
+                } => name,
+                Thread { id: Some(id), .. } => id.to_string(),
+                // `value` above keeps no thread which has neither.
+                Thread { .. } => unreachable!(),
+            },
+            Column::Message
+            | Column::Span
+            | Column::Target
+            | Column::Filename
+            | Column::Location
+            | Column::ThreadName => value.string(),
+            // A field is whichever kind the log line made it, so the column
+            // reads what it was given rather than one kind it knows.
+            Column::Field(_) => value.loose_text(),
         }
+    }
+}
+
+/// What a field holds, as a column value.
+///
+/// A free function rather than only the `Column::Field` arm above, because
+/// [`filter`](crate::data::filter) reads the fields of an event without a
+/// `Column` to name each of them: a search covers every field there is, and
+/// building a column for each would mean a `String` per field per event.
+pub(super) fn field_value(value: &Value) -> ColumnValue {
+    match value {
+        Value::Int(i) => ColumnValue::Number(*i as f64),
+        Value::Float(x) => ColumnValue::Number(*x),
+        Value::String(s) => ColumnValue::String(s.clone()),
+        value => ColumnValue::String(value.to_string()),
     }
 }
 
@@ -279,6 +373,8 @@ pub(super) enum ColumnValue {
     Timestamp(Timestamp),
     String(String),
     Level(Level),
+    Number(f64),
+    Thread(Thread),
 }
 
 impl ColumnValue {
@@ -300,6 +396,32 @@ impl ColumnValue {
         match self {
             ColumnValue::Level(l) => l,
             _ => unreachable!(),
+        }
+    }
+
+    /// Written back as a whole number, which is what every column holding one
+    /// has: `Display` for `f64` prints `20f64` as `20`, not `20.0`.
+    fn number(self) -> f64 {
+        match self {
+            ColumnValue::Number(n) => n,
+            _ => unreachable!(),
+        }
+    }
+
+    fn thread(self) -> Thread {
+        match self {
+            ColumnValue::Thread(t) => t,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The text a value of no fixed kind is drawn as, which is what a field
+    /// holds: the column cannot say in advance which kind it will be, so it
+    /// reads whichever one the log line put there.
+    pub(super) fn loose_text(self) -> String {
+        match self {
+            ColumnValue::Number(n) => n.to_string(),
+            value => value.string(),
         }
     }
 }
@@ -525,6 +647,183 @@ mod tests {
             &[(Column::Date, Order::Ascending)],
         );
         assert_eq!(column(&table), ["a", "b", "c"]);
+    }
+
+    /// Two events from different files, lines and threads, for the columns
+    /// which read none of the fields the constants above carry.
+    const IN_FILE: &str = r#"{"timestamp":"2026-08-24T07:04:38.000001Z","level":"INFO","fields":{"message":"a"},"filename":"src/main.rs","line_number":9,"threadName":"worker","threadId":"ThreadId(2)"}"#;
+    const IN_OTHER_FILE: &str = r#"{"timestamp":"2026-08-24T07:04:38.000002Z","level":"INFO","fields":{"message":"b"},"filename":"src/lib.rs","line_number":100,"threadName":"main","threadId":"ThreadId(1)"}"#;
+
+    #[test]
+    fn the_source_and_thread_columns_are_drawn_from_the_event() {
+        let model = model(&[IN_FILE]);
+        let table = rendered(
+            &model,
+            &[
+                Column::Filename,
+                Column::Line,
+                Column::ThreadName,
+                Column::ThreadId,
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            table.headers,
+            ["filename", "line", "thread_name", "thread_id"]
+        );
+        // The whole path as the formatter emitted it, and the numbers without
+        // a decimal point although they are carried as floats.
+        assert_eq!(table.rows, [["src/main.rs", "9", "worker", "2"]]);
+    }
+
+    #[test]
+    fn the_source_and_thread_columns_are_empty_when_the_event_has_none() {
+        // The formatter gates each of these behind a builder flag, so an
+        // event without them is the usual case rather than a broken one.
+        let model = model(&[MINIMAL]);
+        let table = rendered(
+            &model,
+            &[
+                Column::Filename,
+                Column::Line,
+                Column::ThreadName,
+                Column::ThreadId,
+            ],
+            &[],
+        );
+
+        assert_eq!(table.rows, [["", "", "", ""]]);
+    }
+
+    /// One event carrying a field of every kind there is to draw.
+    const FIELDS: &str = r#"{"level":"INFO","fields":{"message":"a","count":3,"ratio":1.5,"route":"/api","ok":null,"tags":["x","y"],"peer":{"host":"h","port":80}}}"#;
+
+    #[test]
+    fn a_field_column_is_headed_and_drawn_as_it_was_asked_for() {
+        let model = model(&[FIELDS, MINIMAL]);
+        let table = rendered(
+            &model,
+            &[
+                Column::Field("count".to_owned()),
+                Column::Field("route".to_owned()),
+                Column::Field("nonesuch".to_owned()),
+            ],
+            &[],
+        );
+
+        // The heading is the column as it was typed, since that is the only
+        // name it has.
+        assert_eq!(
+            table.headers,
+            ["field(count)", "field(route)", "field(nonesuch)"]
+        );
+        // A field no event carries is an empty cell, the way any other
+        // column with nothing in it is.
+        assert_eq!(table.rows, [["3", "/api", ""], ["", "", ""]]);
+    }
+
+    #[test]
+    fn a_field_is_drawn_as_whichever_kind_of_value_it_holds() {
+        let model = model(&[FIELDS]);
+        let table = rendered(
+            &model,
+            &[
+                Column::Field("ratio".to_owned()),
+                Column::Field("ok".to_owned()),
+                Column::Field("tags".to_owned()),
+                Column::Field("peer".to_owned()),
+                // The message is a field like any other, so it is reachable
+                // both ways.
+                Column::Field("message".to_owned()),
+            ],
+            &[],
+        );
+
+        // A null is a value which is there, so it is drawn rather than left
+        // blank; a list and an object keep their brackets, since without them
+        // there is no telling either from a string.
+        assert_eq!(
+            table.rows,
+            [["1.5", "null", "[x, y]", "{host: h, port: 80}", "a"]]
+        );
+    }
+
+    #[test]
+    fn a_numeric_field_orders_as_a_number() {
+        // The reason a number is kept as one: as text, `10` sorts before `3`.
+        const TEN: &str = r#"{"level":"INFO","fields":{"message":"b","count":10}}"#;
+        let model = model(&[TEN, FIELDS]);
+        let count = Column::Field("count".to_owned());
+        let table = rendered(
+            &model,
+            std::slice::from_ref(&count),
+            &[(count.clone(), Order::Ascending)],
+        );
+        assert_eq!(column(&table), ["3", "10"]);
+    }
+
+    #[test]
+    fn a_location_is_the_file_and_the_line_the_way_a_compiler_writes_one() {
+        const NO_LINE: &str =
+            r#"{"level":"INFO","fields":{"message":"b"},"filename":"src/lib.rs"}"#;
+        // A line number with no file to put it in is no location at all.
+        const NO_FILE: &str = r#"{"level":"INFO","fields":{"message":"c"},"line_number":20}"#;
+        let model = model(&[IN_FILE, NO_LINE, NO_FILE, MINIMAL]);
+        let table = rendered(&model, &[Column::Location], &[]);
+
+        assert_eq!(table.rows, [["src/main.rs:9"], ["src/lib.rs"], [""], [""]]);
+    }
+
+    #[test]
+    fn a_thread_is_drawn_by_its_name_and_by_its_id_when_it_has_none() {
+        // The name is what a person reading the log knows the thread as, so
+        // it wins over the id when the formatter emitted both.
+        const NAMELESS: &str =
+            r#"{"level":"INFO","fields":{"message":"a"},"threadId":"ThreadId(7)"}"#;
+        let model = model(&[IN_FILE, NAMELESS, MINIMAL]);
+        let table = rendered(&model, &[Column::Thread], &[]);
+
+        // The event with no thread at all leaves the cell empty.
+        assert_eq!(table.rows, [["worker"], ["7"], [""]]);
+    }
+
+    #[test]
+    fn a_thread_the_formatter_named_in_no_way_we_read_is_no_thread() {
+        // The id is there but is not spelled `ThreadId(n)`, and there is no
+        // name, so neither half of the thread is known: `thread` is empty,
+        // which is what makes it true exactly when one of the two halves is.
+        const ODD_ID: &str = r#"{"level":"INFO","fields":{"message":"a"},"threadId":"worker-3"}"#;
+        let model = model(&[ODD_ID]);
+        let table = rendered(
+            &model,
+            &[Column::Thread, Column::ThreadName, Column::ThreadId],
+            &[],
+        );
+
+        assert_eq!(table.rows, [["", "", ""]]);
+    }
+
+    #[test]
+    fn threads_sort_by_id_and_then_by_name() {
+        // Two ids order as numbers, and a thread with no id sorts before
+        // every thread which has one rather than by its name against theirs.
+        const NAMED_ONLY: &str = r#"{"timestamp":"2026-08-24T07:04:38.000003Z","level":"INFO","fields":{"message":"c"},"threadName":"aaa"}"#;
+        let model = model(&[IN_FILE, IN_OTHER_FILE, NAMED_ONLY]);
+        let table = rendered(
+            &model,
+            &[Column::Thread],
+            &[(Column::Thread, Order::Ascending)],
+        );
+        assert_eq!(column(&table), ["aaa", "main", "worker"]);
+    }
+
+    #[test]
+    fn a_line_orders_as_a_number_not_as_its_text() {
+        // The case the number is for: as text, `100` sorts before `9`.
+        let model = model(&[IN_OTHER_FILE, IN_FILE]);
+        let table = rendered(&model, &[Column::Line], &[(Column::Line, Order::Ascending)]);
+        assert_eq!(column(&table), ["9", "100"]);
     }
 
     #[test]
