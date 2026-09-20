@@ -15,11 +15,11 @@ struct Args {
     #[arg(short = 's', value_name = "filename")]
     session_file: Option<PathBuf>,
 
-    /// Do not save the session as it is worked on.
+    /// Do not persist the session to a session file.
     #[arg(long)]
     no_persist: bool,
 
-    /// Do not reread the input as it grows.
+    /// todo
     #[arg(long)]
     no_watch: bool,
 

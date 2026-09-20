@@ -1,7 +1,7 @@
 use std::{
     cmp::Ordering,
     hash::{DefaultHasher, Hash, Hasher},
-    rc::Rc,
+    sync::Arc,
 };
 
 use jiff::Timestamp;
@@ -18,7 +18,11 @@ use crate::{
 
 #[derive(Debug, Clone, Default)]
 pub enum Data {
-    Table(Rc<Table>),
+    /// Shared rather than copied: a rendering goes into the cache and onto the
+    /// screen both. `Arc` and not `Rc` because the session it belongs to is
+    /// read on the thread which rereads the input; see
+    /// [`session::reload`](crate::session).
+    Table(Arc<Table>),
     //Tree,
     #[default]
     None,
@@ -146,7 +150,7 @@ fn render(model: &Model, state: &State) -> Data {
         .collect();
     rows.sort_by(|a, b| compare_rows(a, b, &sort));
 
-    Data::Table(Rc::new(Table {
+    Data::Table(Arc::new(Table {
         headers: headers(state),
         rows: rows
             .into_iter()
@@ -454,7 +458,7 @@ mod tests {
 
     /// The table a state renders to, through a cache of its own -- these tests
     /// are about the rendering rather than about what is kept.
-    fn rendered(model: &Model, columns: &[Column], sort: &[(Column, Order)]) -> Rc<Table> {
+    fn rendered(model: &Model, columns: &[Column], sort: &[(Column, Order)]) -> Arc<Table> {
         let state = State {
             columns: columns.to_vec(),
             sort: sort.to_vec(),

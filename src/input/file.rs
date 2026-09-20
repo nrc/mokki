@@ -43,14 +43,6 @@ impl FileInput {
         (input, errors)
     }
 
-    /// Every event read so far, including those already handed out.
-    ///
-    /// Named to avoid colliding with [`Input::events`], which consumes the
-    /// input; a by-value receiver would win method resolution over this one.
-    pub fn all_events(&self) -> &[Event] {
-        &self.events
-    }
-
     /// Rebuilds `events` from the files on disk, returning any problems.
     fn reread(&mut self) -> Vec<Error> {
         let mut events = Vec::new();
@@ -104,6 +96,12 @@ impl Input for FileInput {
         let event = self.events.get(self.next)?.clone();
         self.next += 1;
         Some(event)
+    }
+
+    /// Everything read so far, those already handed out included: the files
+    /// are still there to be read again, so this is what they hold.
+    fn all_events(&self) -> Option<&[Event]> {
+        Some(&self.events)
     }
 }
 
@@ -195,7 +193,7 @@ mod tests {
         // The first two were already handed out, so only the new one comes back.
         assert_eq!(input.next_event().unwrap().message(), Some("three"));
         assert!(input.next_event().is_none());
-        assert_eq!(input.all_events().len(), 3);
+        assert_eq!(input.all_events().unwrap().len(), 3);
     }
 
     #[test]
@@ -273,7 +271,7 @@ mod tests {
         let mut input = FileInput::new(Vec::new()).unwrap();
 
         assert!(input.paths.is_empty());
-        assert!(input.all_events().is_empty());
+        assert!(input.all_events().unwrap().is_empty());
         assert!(input.next_event().is_none());
         input.refresh().unwrap();
     }
@@ -284,11 +282,15 @@ mod tests {
         let a = dir.write("a.log", LINES);
 
         let mut input = FileInput::new(vec![a]).unwrap();
-        assert_eq!(input.all_events().len(), 2, "read up front, not on demand");
+        assert_eq!(
+            input.all_events().unwrap().len(),
+            2,
+            "read up front, not on demand"
+        );
 
         input.next_event().unwrap();
         assert_eq!(
-            input.all_events().len(),
+            input.all_events().unwrap().len(),
             2,
             "handing an event out does not consume it"
         );
@@ -311,7 +313,7 @@ mod tests {
         );
         // The events read before it vanished are gone with it, since a refresh
         // rebuilds from what is on disk.
-        assert!(input.all_events().is_empty());
+        assert!(input.all_events().unwrap().is_empty());
         assert!(input.next_event().is_none());
     }
 
@@ -327,7 +329,7 @@ mod tests {
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains(":3:"), "{}", errors[0]);
         // The good lines either side of it are still read.
-        assert_eq!(input.all_events().len(), 2);
+        assert_eq!(input.all_events().unwrap().len(), 2);
     }
 
     #[test]
@@ -347,7 +349,7 @@ mod tests {
         assert_eq!(errors.len(), 1);
         let message = errors[0].to_string();
         assert!(message.contains(&dir.0.display().to_string()), "{message}");
-        assert!(input.all_events().is_empty());
+        assert!(input.all_events().unwrap().is_empty());
     }
 
     #[test]
@@ -358,7 +360,7 @@ mod tests {
         let a = dir.write("a.log", LINES);
 
         let input = FileInput::new(vec![a.clone(), a]).unwrap();
-        assert_eq!(input.all_events().len(), 4);
+        assert_eq!(input.all_events().unwrap().len(), 4);
     }
 
     #[test]
@@ -397,7 +399,7 @@ mod tests {
         // Rereading unchanged files must not replay what was already read.
         input.refresh().unwrap();
         assert!(input.next_event().is_none());
-        assert_eq!(input.all_events().len(), 2);
+        assert_eq!(input.all_events().unwrap().len(), 2);
     }
 
     #[test]
@@ -421,7 +423,7 @@ mod tests {
             input.next_event().is_none(),
             "the position clamps to the shorter file"
         );
-        assert_eq!(input.all_events().len(), 1);
+        assert_eq!(input.all_events().unwrap().len(), 1);
 
         // As the rotated file fills up again, its events come back from where
         // the clamp left off. Without the clamp the position would still be

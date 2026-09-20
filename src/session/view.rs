@@ -1,4 +1,4 @@
-use std::{fmt, ops::Range};
+use std::{fmt, ops::Range, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -182,14 +182,20 @@ impl Status {
         "Sawmill".to_owned()
     }
 
-    pub fn display(&self) -> String {
-        let mut result = self.summary.clone();
-        result.push_str("\n  <- ");
-        result.push_str(&self.input);
-        result.push('\n');
-        result.push_str(&self.message.to_string());
+    /// What the session is showing, which is the bar's first line.
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
 
-        result
+    /// What is being read, which is the bar's second line -- bare, without
+    /// whatever the view puts around it.
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    /// What the session has to say for itself, which is the bar's third line.
+    pub fn message(&self) -> String {
+        self.message.to_string()
     }
 
     pub fn set_message(&mut self, msg: String) {
@@ -209,9 +215,13 @@ pub(crate) enum StatusMessage {
     InitSidebar,
     Text(String),
     Error(String),
-    /// Every event was left out by what is being shown; see
-    /// [`ViewState::set_content`].
+    /// Every event was filtered out.
     NoEvents,
+    /// The input changed on disk and was re-read again.
+    Reloaded {
+        added: usize,
+        total: usize,
+    },
 }
 
 impl fmt::Display for StatusMessage {
@@ -225,6 +235,15 @@ impl fmt::Display for StatusMessage {
             StatusMessage::Text(s) => f.write_str(s),
             StatusMessage::Error(s) => write!(f, "** Error: {s} **"),
             StatusMessage::NoEvents => write!(f, "No events found"),
+            // The input was fully re-read.
+            StatusMessage::Reloaded { added: 0, total } => {
+                write!(f, "Input reloaded ({total} events)")
+            }
+            // The input was appended to.
+            StatusMessage::Reloaded { added: 1, .. } => write!(f, "Input reloaded (1 new event)"),
+            StatusMessage::Reloaded { added, .. } => {
+                write!(f, "Input reloaded ({added} new events)")
+            }
         }
     }
 }
@@ -262,6 +281,22 @@ pub trait View {
     /// Tell the view that the state it is drawing has changed.
     fn invalidate(&self, state: &ViewState);
 
+    /// A handle this view can be woken through from another thread, or `None`
+    /// for one which cannot be.
+    ///
+    /// [`invalidate`](View::invalidate) is no use from off the view's own
+    /// thread -- a `Tui` is full of `Cell`s and is not `Sync` -- so a view
+    /// which something else drives hands out one of these instead. It says
+    /// only "the session has moved, come and look"; the looking is done on the
+    /// view's own thread, where it can reach its own state.
+    ///
+    /// A `None` here is what stops the reloader thread being started at all,
+    /// so a view which cannot be woken is not left with a session changing
+    /// underneath it unseen.
+    fn waker(&self) -> Option<Arc<dyn ViewWaker>> {
+        None
+    }
+
     /// Display the session until it terminates, taking over the terminal.
     fn run(&mut self) -> Result<(), Error>;
 
@@ -295,6 +330,15 @@ pub trait View {
     fn set_sidebar_selection(&self, selection: Option<Selection>) {
         let _ = selection;
     }
+}
+
+/// What [`View::waker`] hands out: a poke, from any thread, saying the session
+/// has changed.
+///
+/// Deliberately says nothing about what changed. Whatever moved the session did
+/// so with it locked, so the view has only to read it again.
+pub trait ViewWaker: Send + Sync {
+    fn wake(&self);
 }
 
 /// One step of the side bar's scroll, in the units the view moves it by.

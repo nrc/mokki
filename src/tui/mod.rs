@@ -25,7 +25,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -44,7 +46,8 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::data::display::{self, Data};
 use crate::session::{
-    Key, KeyPress, Selection, Session, SidebarOverflow, SidebarScroll, View, ViewState,
+    Key, KeyPress, Selection, Session, SidebarOverflow, SidebarScroll, Status, View, ViewState,
+    ViewWaker,
 };
 
 mod prompt;
@@ -198,6 +201,12 @@ pub struct Tui {
     side_extent: Cell<(usize, u16)>,
     /// What the session last said to draw; see [`Shown`].
     shown: RefCell<Shown>,
+    /// Whether the input is being reread as it changes, which the status bar
+    /// says and the event loop waits differently for.
+    watching: bool,
+    /// Set by whatever is rereading the input to say the session has moved
+    /// under us; see [`Woken`].
+    woken: Arc<Woken>,
     /// Where in the session's history the user has walked to: the line which
     /// ran that frame, its one-based position, and how many frames there are.
     /// `None` when the history is not being walked, which is the usual state.
@@ -221,9 +230,12 @@ struct Shown {
     content: display::Data,
     /// The status bar's border label.
     status_title: String,
-    /// The status bar's text. Always there, unlike the side bar's: the bar is
-    /// drawn whether or not it has anything to say.
-    status: String,
+    /// The status bar's text, as the status itself rather than as lines.
+    /// Always there, unlike the side bar's: the bar is drawn whether or not it
+    /// has anything to say. Kept as the status because only `draw` knows how
+    /// wide the bar is, and the input line is fitted to that width; see
+    /// [`Tui::status_text`].
+    status: Status,
     /// What the side bar's controller has to say for itself, or `None` when
     /// there is no side bar. The side panel is shown exactly when the session
     /// has one.
@@ -247,7 +259,7 @@ impl Shown {
         Shown {
             content: state.content.clone(),
             status_title: state.status.title(),
-            status: state.status.display(),
+            status: state.status.clone(),
             side_bar: state.side_bar.as_deref().map(|side_bar| SideBar {
                 title: side_bar.title(),
                 text: side_bar.display(),
@@ -269,6 +281,49 @@ struct SideBar {
     /// What to do with a line too wide for the panel.
     overflow: SidebarOverflow,
 }
+
+/// What the status bar's input line says before the input's own name.
+const INPUT_PREFIX: &str = "  <- ";
+
+/// The mark on the end of the status bar's input line for a session which is
+/// rereading its input as it changes.
+const WATCHING: &str = " (watching for changes)";
+
+/// The same mark for a bar with no room for the long one; see
+/// [`Tui::input_line`].
+const WATCHING_SHORT: &str = " (watching)";
+
+/// The TUI's [`Waker`]: a flag the event loop looks at between keys.
+///
+/// A poke and not a message, because two reloads landing before the loop comes
+/// round are one thing to do: read the session again and draw it. The loop
+/// cannot be interrupted while it waits for a key -- nothing can interrupt a
+/// terminal read -- so while there is anything which might wake it, it waits
+/// in slices and looks here between them; see [`Tui::event_loop`].
+#[derive(Debug, Default)]
+struct Woken(AtomicBool);
+
+impl Woken {
+    /// Whether the view has been woken since this was last asked, taking the
+    /// flag: what has been acted on must not be acted on again.
+    fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl ViewWaker for Woken {
+    fn wake(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// How long the event loop waits for a key before looking to see whether it
+/// has been woken.
+///
+/// How long the screen can be out of date for, rather than how often anything
+/// is done: a tick with nothing waiting does nothing at all. Only a session
+/// which is watching its input ticks; see [`Tui::event_loop`].
+const TICK: Duration = Duration::from_millis(100);
 
 /// Which panel the user's keys go to.
 ///
@@ -315,7 +370,10 @@ enum Scroll {
 }
 
 impl Tui {
-    pub fn new(session: Arc<Mutex<Session>>) -> Tui {
+    /// `watching` says whether something is rereading the input as it changes,
+    /// which is both what the status bar says and why the loop cannot simply
+    /// wait for a key.
+    pub fn new(session: Arc<Mutex<Session>>, watching: bool) -> Tui {
         // Taken now rather than left empty until the first command: the first
         // frame is drawn before any event arrives, and the session already has
         // the model it was built around.
@@ -333,6 +391,8 @@ impl Tui {
             side_extent: Cell::new((0, 0)),
             body_height: Cell::new(0),
             shown: RefCell::new(shown),
+            watching,
+            woken: Arc::new(Woken::default()),
             history: None,
         }
     }
@@ -350,13 +410,41 @@ impl Tui {
     }
 
     /// Draw, wait for an event, repeat, until the user quits.
+    ///
+    /// A session which is not watching anything waits for a key and nothing
+    /// else, which is all there is to wait for. One which is has a reload
+    /// landing on another thread at any moment, and a terminal read cannot be
+    /// interrupted to be told about it, so that one waits in slices and looks
+    /// between them; see [`TICK`] and [`Woken`].
     fn event_loop(&mut self, mut terminal: DefaultTerminal) -> io::Result<()> {
         while !self.terminated() {
             terminal.draw(|frame| self.draw(frame))?;
+            if self.watching && !self.wait_for_key()? {
+                // Woken rather than typed at: round again to draw what the
+                // reload left, without a key to handle.
+                continue;
+            }
             self.handle_event(event::read()?);
         }
 
         Ok(())
+    }
+
+    /// Wait until there is a key to read, or until a reload asks for a redraw.
+    ///
+    /// `false` says there is nothing to read and the screen is out of date.
+    fn wait_for_key(&self) -> io::Result<bool> {
+        while !event::poll(TICK)? {
+            if self.woken.take() {
+                // Read here rather than drawn: everything a reload changed is
+                // in the session, and this is the view's own thread -- the one
+                // place `invalidate` can be called from.
+                self.invalidate(self.session().view_state());
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
     }
 
     /// Handle a key the command input has the focus for, and do whatever it
@@ -417,19 +505,61 @@ impl Tui {
         self.focus = ring[(index + step) % ring.len()];
     }
 
+    /// The status bar's three lines: what is being shown, what it is being
+    /// read from, and what the session has to say about it.
+    ///
+    /// Put together here rather than by the session, which has the three
+    /// strings but not the width they have to fit into.
+    fn status_text(&self, status: &Status, width: u16) -> String {
+        format!(
+            "{}\n{}\n{}",
+            status.summary(),
+            self.input_line(status, width),
+            status.message()
+        )
+    }
+
+    /// The status bar's middle line: what is being read, and, for a session
+    /// rereading it as it changes, the mark saying so.
+    ///
+    /// The mark goes last, so a line drawn as it stands would carry it off the
+    /// edge of a narrow bar along with the tail of the input's name. The name
+    /// gives way instead: it is cut short and the shorter mark used, since
+    /// that the input is live is the one thing on the line the user cannot
+    /// work out for themselves.
+    fn input_line(&self, status: &Status, width: u16) -> String {
+        let line = format!("{INPUT_PREFIX}{}", status.input());
+        if !self.watching {
+            // Nothing to keep on the screen, so the panel's edge may as well
+            // do the cutting, as it does for the other two lines.
+            return line;
+        }
+
+        let long = format!("{line}{WATCHING}");
+        if long.chars().count() <= usize::from(width) {
+            return long;
+        }
+
+        let short = u16::try_from(WATCHING_SHORT.chars().count()).unwrap_or(u16::MAX);
+        // `truncate` leaves a line alone at a width of nothing, there being
+        // nothing to be drawn in no columns; here the mark is kept whatever it
+        // costs, so a bar that narrow cuts the name away to the `...` saying
+        // so.
+        let room = width.saturating_sub(short).max(1);
+        format!("{}{WATCHING_SHORT}", truncate(&line, room))
+    }
+
     fn draw(&self, frame: &mut Frame) {
         let shown = self.shown.borrow();
         let screen = Screen::new(frame.area(), shown.side_bar.is_some());
 
-        // Unwrapped, unlike the side bar: `Status::display` gives exactly the
+        // Unwrapped, unlike the side bar: `status_text` gives exactly the
         // three lines the bar is tall, so wrapping a long one would push the
         // lines below it off the bar altogether. A line too wide for the
         // screen is truncated instead.
-        frame.render_widget(
-            Paragraph::new(shown.status.as_str())
-                .block(panel_block().title(shown.status_title.as_str())),
-            screen.status_bar,
-        );
+        let block = panel_block().title(shown.status_title.as_str());
+        let text = self.status_text(&shown.status, block.inner(screen.status_bar).width);
+        frame.render_widget(Paragraph::new(text).block(block), screen.status_bar);
         self.draw_main(frame, screen.main_panel, &shown.content);
         // The side panel is labelled, since what is in it changes: the label is
         // the controller's own title, so a side bar names itself.
@@ -811,6 +941,10 @@ impl View for Tui {
         *self.shown.borrow_mut() = Shown::new(state);
     }
 
+    fn waker(&self) -> Option<Arc<dyn ViewWaker>> {
+        Some(Arc::clone(&self.woken) as Arc<dyn ViewWaker>)
+    }
+
     fn scroll_sidebar(&self, by: SidebarScroll) {
         self.scroll_side(by);
     }
@@ -886,7 +1020,7 @@ impl View for Tui {
 #[cfg(test)]
 mod tests {
 
-    use std::rc::Rc;
+    use std::path::PathBuf;
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -943,7 +1077,7 @@ mod tests {
     /// both sides of the seam.
     fn bound() -> (Tui, Arc<Mutex<Session>>) {
         let session = session();
-        (Tui::new(Arc::clone(&session)), session)
+        (Tui::new(Arc::clone(&session), false), session)
     }
 
     /// A [`Tui`] over an empty session, for the tests which never look at it.
@@ -1043,7 +1177,7 @@ mod tests {
 
     /// A table to draw, from headers and rows written out as strings.
     fn table(headers: &[&str], rows: &[&[&str]]) -> Data {
-        Data::Table(Rc::new(display::Table {
+        Data::Table(Arc::new(display::Table {
             headers: headers.iter().map(|h| (*h).to_owned()).collect(),
             rows: rows
                 .iter()
@@ -1056,7 +1190,7 @@ mod tests {
     /// the panel is showing.
     fn numbered(count: usize) -> Data {
         let rows: Vec<Vec<String>> = (0..count).map(|i| vec![format!("row{i}")]).collect();
-        Data::Table(Rc::new(display::Table {
+        Data::Table(Arc::new(display::Table {
             headers: vec!["head".to_owned()],
             rows,
         }))
@@ -2191,7 +2325,7 @@ mod tests {
             .lock()
             .unwrap()
             .set_content(table(&["head"], &[&["already here"]]));
-        let tui = Tui::new(Arc::clone(&session));
+        let tui = Tui::new(Arc::clone(&session), false);
 
         assert!(drawn(&tui, 40, 16).contains("already here"));
     }
@@ -2485,6 +2619,156 @@ mod tests {
         tui.handle_event(press(KeyCode::Down));
         assert_eq!(tui.prompt.input, "export");
         assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
+    }
+
+    /// A [`Tui`] over a session started on a file it is watching, and that
+    /// session.
+    fn watching(input: &str) -> (Tui, Arc<Mutex<Session>>) {
+        let session = Arc::new(Mutex::new(Session::new(
+            InputSource::Files(vec![PathBuf::from(input)]),
+            Model::new(),
+            None,
+        )));
+        (Tui::new(Arc::clone(&session), true), session)
+    }
+
+    #[test]
+    fn the_status_bar_says_when_the_input_is_being_watched() {
+        let (tui, _session) = watching("a.log");
+        let drawn = drawn(&tui, 80, 16);
+
+        assert!(drawn.contains("a.log (watching for changes)"), "{drawn}");
+    }
+
+    #[test]
+    fn a_status_bar_with_no_room_for_the_long_mark_still_says_it() {
+        // The mark is the last thing on the line, so a bar which is drawn as
+        // it stands loses it over the edge -- which is the one thing on the
+        // line the user cannot work out for themselves.
+        let (tui, _session) = watching("some/rather/long/path/to/a.log");
+        let drawn = drawn(&tui, 30, 16);
+
+        assert!(drawn.contains("(watching)"), "{drawn}");
+        assert!(!drawn.contains("for changes"), "{drawn}");
+    }
+
+    /// The status bar's middle line, as the bar of `width` columns draws it.
+    fn input_line(tui: &Tui, input: &str, width: u16) -> String {
+        let session = Session::new(
+            InputSource::Files(vec![PathBuf::from(input)]),
+            Model::new(),
+            None,
+        );
+        tui.input_line(&session.view_state().status, width)
+    }
+
+    #[test]
+    fn the_status_bar_is_the_summary_the_input_and_the_message() {
+        // The three the session hands out, in the bar's own order, with the
+        // input line dressed by the view and the other two as they came.
+        let (tui, session) = bound();
+        let mut status = session.lock().unwrap().view_state().status.clone();
+        status.set_message("done".to_owned());
+
+        let text = tui.status_text(&status, 80);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, ["Showing all events", "  <- No input", "done"]);
+    }
+
+    #[test]
+    fn the_input_line_carries_the_watching_mark() {
+        let (watching, _session) = watching("a.log");
+        assert_eq!(
+            input_line(&watching, "a.log", 80),
+            "  <- a.log (watching for changes)"
+        );
+        assert_eq!(input_line(&tui(), "a.log", 80), "  <- a.log");
+    }
+
+    #[test]
+    fn an_input_line_which_just_fits_is_not_cut() {
+        // Exactly the width, which is the case an off-by-one would cut.
+        let (watching, _session) = watching("a.log");
+        let full = "  <- a.log (watching for changes)";
+        let width = u16::try_from(full.chars().count()).unwrap();
+        assert_eq!(input_line(&watching, "a.log", width), full);
+        // One column short of it: the long mark goes, and what is left is the
+        // whole name with the short one -- there was room for that all along.
+        assert_eq!(
+            input_line(&watching, "a.log", width - 1),
+            "  <- a.log (watching)"
+        );
+    }
+
+    #[test]
+    fn a_narrow_input_line_gives_up_the_name_rather_than_the_mark() {
+        let (watching, _session) = watching("a.log");
+        let line = input_line(&watching, "a.log", 20);
+        assert_eq!(line, "  <- ... (watching)");
+        assert!(line.chars().count() <= 20, "{line}");
+    }
+
+    #[test]
+    fn a_bar_too_narrow_even_for_the_short_mark_still_says_it() {
+        // Nothing useful can be drawn in this and nothing sensible cut to fit
+        // it; what matters is that it comes to a string rather than a panic.
+        // The name is cut away to the three dots saying so, the mark is kept
+        // whatever it costs, and the panel's edge clips what is left.
+        let (watching, _session) = watching("a.log");
+        assert_eq!(input_line(&watching, "a.log", 4), "... (watching)");
+    }
+
+    #[test]
+    fn an_unwatched_input_line_is_left_to_the_panel_to_clip() {
+        // No mark to keep on the screen, so nothing is gained by cutting the
+        // name here rather than letting the edge of the bar do it.
+        assert_eq!(
+            input_line(&tui(), "a-very-long-file-name.log", 10),
+            "  <- a-very-long-file-name.log"
+        );
+    }
+
+    #[test]
+    fn a_session_which_is_not_watching_says_nothing_about_it() {
+        let (tui, _session) = bound();
+        assert!(!drawn(&tui, 80, 16).contains("watching"));
+    }
+
+    #[test]
+    fn a_wake_brings_the_view_round_to_what_changed_under_it() {
+        // What the thread rereading the input does instead of `invalidate`,
+        // which it cannot call from off this thread. The wake says only that
+        // something moved; reading the session again is the view's own part,
+        // and this is it -- `wait_for_key` does the same with a terminal to
+        // wait on.
+        let (tui, session) = watching("a.log");
+        let waker = tui.waker().unwrap();
+
+        // Behind the view's back, as a reload lands.
+        session
+            .lock()
+            .unwrap()
+            .set_content(table(&["head"], &[&["new event"]]));
+        assert!(!drawn(&tui, 40, 20).contains("new event"), "not yet read");
+
+        waker.wake();
+        assert!(tui.woken.take(), "the flag is what the loop looks at");
+        tui.invalidate(session.lock().unwrap().view_state());
+        assert!(drawn(&tui, 40, 20).contains("new event"));
+    }
+
+    #[test]
+    fn a_wake_which_has_been_acted_on_is_not_acted_on_again() {
+        // Taken rather than read: two reloads landing before the loop comes
+        // round are one redraw, and the redraw which follows them must not be
+        // followed by another for nothing.
+        let tui = tui();
+        let waker = tui.waker().unwrap();
+
+        waker.wake();
+        waker.wake();
+        assert!(tui.woken.take());
+        assert!(!tui.woken.take());
     }
 
     #[test]

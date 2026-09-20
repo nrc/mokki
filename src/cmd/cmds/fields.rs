@@ -141,8 +141,8 @@ mod tests {
         assert_eq!(
             listed(&Model::new(), "oo"),
             (
-                "Fields matching `oo`".to_owned(),
-                "No fields matching `oo`.".to_owned()
+                "Fields >> `oo`".to_owned(),
+                "No fields containing `oo`.".to_owned()
             )
         );
     }
@@ -153,7 +153,7 @@ mod tests {
         // for finding a field whose name is half remembered.
         assert_eq!(
             listed(&model(), "ut"),
-            ("Fields matching `ut`".to_owned(), "route".to_owned())
+            ("Fields >> `ut`".to_owned(), "route".to_owned())
         );
         assert_eq!(
             listed(&model(), "e").1,
@@ -163,7 +163,7 @@ mod tests {
         // panel.
         assert_eq!(
             listed(&model(), "nonesuch").1,
-            "No fields matching `nonesuch`."
+            "No fields containing `nonesuch`."
         );
         // Quoting is how to ask about a name with a space in it, so the
         // quotes are all that is left of the quoting.
@@ -177,8 +177,8 @@ mod tests {
         assert_eq!(
             listed(&model(), r"'a\nb'"),
             (
-                r"Fields matching `a\nb`".to_owned(),
-                r"No fields matching `a\nb`.".to_owned()
+                r"Fields >> `a\nb`".to_owned(),
+                r"No fields containing `a\nb`.".to_owned()
             )
         );
     }

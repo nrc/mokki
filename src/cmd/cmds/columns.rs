@@ -219,7 +219,7 @@ mod tests {
 
     /// The message a line puts in the status bar.
     fn message(command: &Command, args: &str) -> String {
-        exec_args(command, args).unwrap().1.status.display()
+        exec_args(command, args).unwrap().1.status.message()
     }
 
     /// The span an error points at, for the errors which point at one.

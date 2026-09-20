@@ -303,7 +303,7 @@ mod tests {
 
     /// The message a line puts in the status bar.
     fn message(command: &Command, args: &str) -> String {
-        exec_args(command, args).unwrap().1.status.display()
+        exec_args(command, args).unwrap().1.status.message()
     }
 
     /// The sort order a line leaves behind.
@@ -392,9 +392,9 @@ mod tests {
             .unwrap()
             .1;
         assert!(
-            view.status.display().contains("No sort order"),
+            view.status.message().contains("No sort order"),
             "{}",
-            view.status.display()
+            view.status.message()
         );
     }
 
@@ -504,10 +504,10 @@ mod tests {
             .1;
         assert!(
             view.status
-                .display()
+                .message()
                 .contains("Current sort order: -level, time."),
             "{}",
-            view.status.display()
+            view.status.message()
         );
     }
 

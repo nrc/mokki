@@ -1,4 +1,5 @@
 use std::{
+    hash::Hash,
     mem::take,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -15,8 +16,8 @@ use crate::{
         predicate::{Atom as PredicateAtom, Predicate},
         quote,
     },
-    data::{display::Cache, model::Model},
-    input::{Input, InputSource},
+    data::{display::Cache, json, model::Model},
+    input::{Input, InputSource, Watcher},
     session::{
         history::Snapshot,
         persist::{SessionFile, SessionFileRef},
@@ -31,10 +32,13 @@ use crate::data::display;
 
 mod history;
 mod persist;
+mod reload;
 mod view;
 
 pub use history::History;
-pub use view::{Key, KeyPress, Selection, SidebarOverflow, SidebarScroll, View, ViewState};
+pub use view::{
+    Key, KeyPress, Selection, SidebarOverflow, SidebarScroll, Status, View, ViewState, ViewWaker,
+};
 
 use view::StatusMessage;
 
@@ -43,7 +47,10 @@ pub struct Runtime {
     /// Shared with the view, which drives it: the session is what the view
     /// hands commands to, and where it reads the state to draw.
     session: Arc<Mutex<Session>>,
-    input: Box<dyn Input>,
+    /// The watch on the input files, held so that it lasts as long as
+    /// the run does: dropping it stops the watch, and the
+    /// thread rereading the files. `None` when there is nothing to watch.
+    _watcher: Option<Watcher>,
 }
 
 impl Runtime {
@@ -83,6 +90,17 @@ impl Runtime {
         };
 
         let mut input = source.clone().open()?;
+
+        // Started before the input is read rather than after, so that a file
+        // which changes while we are reading it is not missed in the gap.
+        let (watch, watch_error) = match (opts.watch, &source) {
+            (true, InputSource::Files(paths)) => match Watcher::new(paths) {
+                Ok(watch) => (Some(watch), None),
+                Err(e) => (None, Some(e)),
+            },
+            _ => (None, None),
+        };
+
         let model = parse_input(&mut input);
         // A file the user named and which could not be read is left alone
         // rather than written over: whatever is in it is theirs, and the first
@@ -97,21 +115,30 @@ impl Runtime {
             None => Session::new(source, model, out_file),
         };
         if let Some(error) = error {
-            // Nowhere else for it to go: the TUI is about to take the
-            // terminal, so anything printed here would be wiped by the
-            // alternate screen. It says what follows from the failure as well
-            // as the failure, since the session carrying on unsaved is the
-            // part the user has to know about.
             session.view_state.status.message = StatusMessage::Error(format!(
-                "The session file could not be read, so this session will not be saved: {error}"
+                "The session file could not be read; this session will not be saved: {error}"
             ));
+        } else if let Some(error) = watch_error {
+            session.view_state.status.message = StatusMessage::Error(error.to_string());
         }
         let session = Arc::new(Mutex::new(session));
+        let view = Tui::new(Arc::clone(&session), watch.is_some());
+        // The input goes to the thread which rereads it, and is not seen again
+        // here: once the view has the terminal, the session is the only way to
+        // anything. A view with no waker is one which could not be told about
+        // a reload, so it is left reading what it read at startup.
+        let watcher = match (watch, view.waker()) {
+            (Some((watcher, changes)), Some(waker)) => {
+                reload::spawn(Arc::clone(&session), input, changes, waker);
+                Some(watcher)
+            }
+            _ => None,
+        };
 
         Ok(Runtime {
-            view: Box::new(Tui::new(Arc::clone(&session))),
+            view: Box::new(view),
             session,
-            input,
+            _watcher: watcher,
         })
     }
 
@@ -134,6 +161,26 @@ fn parse_input(input: &mut dyn Input) -> Model {
     model.finish();
 
     model
+}
+
+/// What a reread of the input found, for [`Session::input_changed`].
+///
+/// Which of the two it is depends on the input rather than on what happened:
+/// files can be read again from the start, a command's output cannot. See
+/// [`Input::all_events`].
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made per reread and moved once; boxing the model \
+              would buy an allocation to save a move"
+)]
+pub(crate) enum Reloaded {
+    /// Everything the input now holds, as a model built from scratch: what
+    /// was read before it is gone, along with any events which are no longer
+    /// in the files.
+    Whole(Model),
+    /// The events which have arrived since the last look, to be added to the
+    /// model already there.
+    Added(Vec<json::Event>),
 }
 
 pub struct Session {
@@ -346,6 +393,65 @@ impl Session {
             });
         }
         self.show(snapshot);
+    }
+
+    /// Take in what a reread of the input found, and put it on the screen.
+    ///
+    /// Returns whether anything on the screen moved, which is what says
+    /// whether the view is worth waking. Nothing changed is the usual answer:
+    /// a watch fires for a file being touched and for the other files in the
+    /// same directory, and a session which redrew for each of those would
+    /// flicker for no reason.
+    ///
+    /// No `view` and no [`View::invalidate`]: the caller is on another thread,
+    /// where the view cannot be reached. The wake it sends instead is what
+    /// brings the view round to read this for itself; see [`View::waker`].
+    pub(crate) fn input_changed(&mut self, reloaded: Reloaded, errors: Vec<Error>) -> bool {
+        let (before, was) = (&self.model.get_hash(), self.model.event_count());
+        match reloaded {
+            Reloaded::Whole(model) => self.model = model,
+            Reloaded::Added(events) => {
+                for event in &events {
+                    self.model.push(event);
+                }
+                // Nothing else keeps the model's stored hash up to date, and
+                // the render cache is read against it; see [`Model::finish`].
+                self.model.finish();
+            }
+        }
+
+        let moved = &self.model.get_hash() != before;
+        if !moved && errors.is_empty() {
+            return false;
+        }
+
+        // The problems come first when there are any: an event which did not
+        // arrive is worth more than a count of the ones which did.
+        self.view_state.status.message = if errors.is_empty() {
+            let total = self.model.event_count();
+            StatusMessage::Reloaded {
+                added: total.saturating_sub(was),
+                total,
+            }
+        } else {
+            StatusMessage::Error(
+                errors
+                    .iter()
+                    .map(Error::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        };
+        // After the message, which `set_content` keeps unless the table has
+        // come out empty -- in which case saying so wins. The state is
+        // whatever is on the screen, which mid-walk is the frame the walk has
+        // reached: the events are new, but where they are being looked at from
+        // is not.
+        self.view_state
+            .set_content(self.render_cache.render(&self.model, &self.state));
+        // Nothing is saved: the state and the history have not moved, and the
+        // model is not part of the session file.
+        true
     }
 
     /// Tell everything which follows the session that it has moved: the file
@@ -1031,6 +1137,132 @@ mod tests {
         assert_eq!(model.event_count(), 0);
     }
 
+    /// A model of one event per message, for handing to `input_changed`.
+    fn model_of(messages: &[&str]) -> Model {
+        let mut model = Model::new();
+        for message in messages {
+            let line = format!(r#"{{"level":"INFO","fields":{{"message":"{message}"}}}}"#);
+            model.push(&serde_json::from_str(&line).unwrap());
+        }
+        model.finish();
+        model
+    }
+
+    /// The rows the main panel would draw for a session.
+    fn rows(session: &Session) -> usize {
+        match &session.view_state.content {
+            display::Data::Table(table) => table.rows.len(),
+            display::Data::None => 0,
+        }
+    }
+
+    #[test]
+    fn a_reread_which_found_more_events_shows_them_and_says_how_many() {
+        let mut session = session();
+        assert!(session.input_changed(Reloaded::Whole(model_of(&["one", "two"])), Vec::new()));
+
+        assert_eq!(session.model.event_count(), 2);
+        assert_eq!(rows(&session), 2);
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Reloaded { added: 2, total: 2 }
+        );
+    }
+
+    #[test]
+    fn a_reread_which_found_the_same_events_changes_nothing() {
+        // The usual answer: a watch fires for the file being touched and for
+        // the files beside it, and a session which redrew for every one of
+        // those would flicker for no reason. The view is not woken either --
+        // that is what the `false` is for.
+        let mut session = session();
+        session.input_changed(Reloaded::Whole(model_of(&["one"])), Vec::new());
+        session.view_state.status.message = StatusMessage::Text("something else".to_owned());
+
+        assert!(!session.input_changed(Reloaded::Whole(model_of(&["one"])), Vec::new()));
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Text("something else".to_owned()),
+            "an unchanged input has nothing to say"
+        );
+    }
+
+    #[test]
+    fn a_file_rewritten_shorter_loses_the_events_which_went_with_it() {
+        // Why the model is built again from scratch rather than added to: the
+        // events which are no longer in the file are no longer anywhere.
+        let mut session = session();
+        session.input_changed(Reloaded::Whole(model_of(&["one", "two"])), Vec::new());
+
+        assert!(session.input_changed(Reloaded::Whole(model_of(&["one"])), Vec::new()));
+        assert_eq!(session.model.event_count(), 1);
+        assert_eq!(rows(&session), 1);
+        // Nothing was added, so the message counts what is there instead.
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Reloaded { added: 0, total: 1 }
+        );
+    }
+
+    #[test]
+    fn events_which_only_arrived_are_added_to_what_is_already_there() {
+        // The other kind of reread, for an input which cannot be read again
+        // from the start; see `Input::all_events`.
+        let mut session = session();
+        session.input_changed(Reloaded::Whole(model_of(&["one"])), Vec::new());
+
+        let added = fake(&[r#"{"level":"WARN","fields":{"message":"two"}}"#]).0;
+        assert!(session.input_changed(Reloaded::Added(added), Vec::new()));
+        assert_eq!(session.model.event_count(), 2);
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Reloaded { added: 1, total: 2 }
+        );
+    }
+
+    #[test]
+    fn a_reread_which_went_wrong_says_so_and_the_session_carries_on() {
+        // A file which has gone away, or a line half-written when we looked.
+        // It is worth waking the view for even though the events did not
+        // change, since the message is the only sign of it.
+        let mut session = session();
+        let errors = vec![Error::Json("a.log".to_owned(), 2, "bad".to_owned())];
+
+        assert!(session.input_changed(Reloaded::Whole(Model::new()), errors));
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Error("a.log:2: bad".to_owned())
+        );
+    }
+
+    #[test]
+    fn every_problem_with_a_reread_is_reported_rather_than_just_the_first() {
+        let mut session = session();
+        let errors = vec![
+            Error::Json("a.log".to_owned(), 1, "first".to_owned()),
+            Error::Json("a.log".to_owned(), 2, "second".to_owned()),
+        ];
+
+        session.input_changed(Reloaded::Whole(model_of(&["one"])), errors);
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Error("a.log:1: first; a.log:2: second".to_owned()),
+            "the count of new events gives way to what went wrong"
+        );
+    }
+
+    #[test]
+    fn events_which_the_filter_leaves_out_still_arrive_in_the_model() {
+        // The state is whatever is on the screen, filter and all: a reread
+        // renders through it rather than around it.
+        let mut session = session();
+        session.state.search = Some("two".to_owned());
+        assert!(session.input_changed(Reloaded::Whole(model_of(&["one", "two"])), Vec::new()));
+
+        assert_eq!(session.model.event_count(), 2);
+        assert_eq!(rows(&session), 1, "only the event searched for is shown");
+    }
+
     /// A view which records what it is shown, so a session can be driven
     /// without a terminal.
     ///
@@ -1331,10 +1563,10 @@ mod tests {
             session
                 .view_state
                 .status
-                .display()
+                .summary()
                 .starts_with("Showing all events"),
             "{}",
-            session.view_state.status.display()
+            session.view_state.status.summary()
         );
     }
 
@@ -1390,10 +1622,10 @@ mod tests {
             session
                 .view_state
                 .status
-                .display()
+                .summary()
                 .starts_with("Showing all events"),
             "{}",
-            session.view_state.status.display()
+            session.view_state.status.summary()
         );
     }
 
@@ -1882,10 +2114,10 @@ mod tests {
             session
                 .view_state
                 .status
-                .display()
+                .summary()
                 .contains(&session.state.summary()),
             "the status bar says what was restored: {}",
-            session.view_state.status.display()
+            session.view_state.status.summary()
         );
     }
 

@@ -6,12 +6,14 @@ use crate::{Error, data::json::Event};
 
 pub mod command;
 pub mod file;
+pub mod watch;
 
 pub use command::CommandInput;
 pub use file::FileInput;
+pub use watch::Watcher;
 
 /// A source of [`Event`]s, such as a file being tailed or a running command.
-pub trait Input {
+pub trait Input: Send {
     /// Pick up whatever the source has produced since the last call.
     ///
     /// Returns every problem encountered rather than stopping at the first, so
@@ -20,6 +22,17 @@ pub trait Input {
 
     /// The next available event, or `None` when the input is exhausted for now.
     fn next_event(&mut self) -> Option<Event>;
+
+    /// Every event the source now holds, those already handed out included,
+    /// for an input which can be read again from the start.
+    ///
+    /// `None` for one whose events are gone once they have been handed out --
+    /// a command's output, which arrives down a pipe and is not kept. The
+    /// difference is what says whether a source which has changed can be
+    /// rebuilt from or only added to.
+    fn all_events(&self) -> Option<&[Event]> {
+        None
+    }
 
     /// Adapt this input into an [`Iterator`] over its events.
     fn events(self) -> Events<Self>
@@ -98,6 +111,10 @@ impl<I: Input + ?Sized> Input for &mut I {
     fn next_event(&mut self) -> Option<Event> {
         (**self).next_event()
     }
+
+    fn all_events(&self) -> Option<&[Event]> {
+        (**self).all_events()
+    }
 }
 
 impl<I: Input + ?Sized> Input for Box<I> {
@@ -107,6 +124,10 @@ impl<I: Input + ?Sized> Input for Box<I> {
 
     fn next_event(&mut self) -> Option<Event> {
         (**self).next_event()
+    }
+
+    fn all_events(&self) -> Option<&[Event]> {
+        (**self).all_events()
     }
 }
 
@@ -118,20 +139,6 @@ impl<I: Input + ?Sized> Input for Box<I> {
 /// those impls instead; `IntoIterator` then comes from the standard library's
 /// blanket impl for all iterators.
 pub struct Events<I>(I);
-
-impl<I> Events<I> {
-    pub fn into_inner(self) -> I {
-        self.0
-    }
-
-    pub fn get_ref(&self) -> &I {
-        &self.0
-    }
-
-    pub fn get_mut(&mut self) -> &mut I {
-        &mut self.0
-    }
-}
 
 impl<I: Input> Iterator for Events<I> {
     type Item = Event;
@@ -324,6 +331,20 @@ mod tests {
             messages(refresh(Box::new(Broken) as Box<dyn Input>)),
             expected
         );
+    }
+
+    impl<I> Events<I> {
+        pub fn into_inner(self) -> I {
+            self.0
+        }
+
+        pub fn get_ref(&self) -> &I {
+            &self.0
+        }
+
+        pub fn get_mut(&mut self) -> &mut I {
+            &mut self.0
+        }
     }
 
     #[test]

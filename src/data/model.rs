@@ -57,6 +57,13 @@ impl Model {
         self.hash = hasher.finish();
     }
 
+    /// The model's hash on its own.
+    pub fn get_hash(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Everything the model holds, for [`Model::finish`].
     ///
     /// The interning tables are left out: they are built from the lists above
@@ -331,9 +338,12 @@ impl Model {
         &self.field_names
     }
 
-    /// How many events the model holds, for tests in other modules; the ones
-    /// here reach into the fields directly.
-    #[cfg(test)]
+    /// How many events the model holds.
+    ///
+    /// Separate from [`events`](Self::events), which is the rendering's and
+    /// which nothing outside this module needs: the status bar counts what a
+    /// reread found without looking at any of it, and the tests in other
+    /// modules count what they put in.
     pub(crate) fn event_count(&self) -> usize {
         self.events.len()
     }

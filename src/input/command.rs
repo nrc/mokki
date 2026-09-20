@@ -64,7 +64,8 @@ impl CommandInput {
 
     /// Whether the command has finished. Events it already produced may still
     /// be queued.
-    pub fn has_exited(&mut self) -> bool {
+    #[cfg(test)]
+    fn has_exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 

@@ -21,6 +21,9 @@ pub enum Error {
     Multiple(Vec<Error>),
     #[display("{0}:{1}: {2}")]
     Json(String, usize, String),
+    #[display("could not watch files: {0}")]
+    #[from]
+    Watch(notify::Error),
 }
 
 #[derive(Debug, PartialEq, errare::Error)]

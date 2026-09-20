@@ -390,9 +390,11 @@ mod tests {
             .display()
     }
 
-    /// What the status bar says the session is showing.
+    /// What the status bar says the session is showing, and what it has to
+    /// say about the line which left it showing that.
     fn showing(session: &Session) -> String {
-        session.view_state().status.display()
+        let status = &session.view_state().status;
+        format!("{}\n{}", status.summary(), status.message())
     }
 
     #[test]
