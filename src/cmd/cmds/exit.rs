@@ -1,8 +1,7 @@
 use crate::{
     UserError,
     cmd::{Command, args::ParsedArg},
-    data::model::Model,
-    session::{State, ViewState},
+    session::Session,
 };
 
 impl Command {
@@ -20,32 +19,21 @@ impl Command {
     }
 }
 
-fn exit(
-    _model: &Model,
-    state: State,
-    mut view: ViewState,
-    _args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError> {
+fn exit(session: &mut Session, _args: Vec<ParsedArg>) -> Result<(), UserError> {
+    let view = &mut session.view_state;
     view.terminate = true;
 
-    Ok((state, view))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{data::display::Data, input::InputSource};
-
-    /// Run a command against the state of a session which has read nothing, as
-    /// the dispatcher will.
-    fn exec(command: &Command) -> (State, ViewState) {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        (command.exec)(&Model::new(), State::default(), view_state, Vec::new()).unwrap()
-    }
+    use crate::cmd::cmds::exec_args;
 
     #[test]
     fn exit_asks_the_session_to_terminate() {
-        let (_, view) = exec(&Command::exit());
-        assert!(view.terminate);
+        let session = exec_args(&Command::exit(), "").unwrap();
+        assert!(session.view_state.terminate);
     }
 }

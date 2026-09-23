@@ -8,7 +8,8 @@ use crate::{
         parse::ParsedCmd,
     },
     data::model::Model,
-    session::{Completion, State, ViewState},
+    input::InputSource,
+    session::{Completion, Session},
 };
 
 pub(crate) mod args;
@@ -366,16 +367,19 @@ fn squeeze(text: &str) -> String {
 
 /// What a command does when its line is run.
 ///
-/// The model as well as the state: a command changes what is shown, but some
-/// of them -- `fields` -- report on the events themselves, and the model is
-/// the only place those are. It is handed over by reference and comes back
-/// untouched: input is read into the model and never written from a line.
-pub type CmdFn = &'static dyn Fn(
-    &Model,
-    State,
-    ViewState,
-    Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError>;
+/// Handed the whole session, and changes it in place: the state and the view
+/// state for what is shown, the model for the commands which report on the
+/// events -- `fields` -- or change what is read -- `open`, `close`.
+///
+/// A command which fails need not undo what it did to the state or the view
+/// state, which the session puts back as they were before the line; anything
+/// else it must leave alone until it knows the line will run.
+pub type CmdFn = &'static dyn Fn(&mut Session, Vec<ParsedArg>) -> Result<(), UserError>;
+
+/// What a command offers for an argument being typed: given the model and the
+/// input, which argument it is, and what has been typed of it.
+pub type CompleteFn =
+    &'static dyn Fn(&Model, &InputSource, usize, Option<&ParsedArg>) -> Completion;
 
 pub struct Command {
     name: &'static str,
@@ -398,8 +402,10 @@ pub struct Command {
     shorthand: Shorthand,
     exec: CmdFn,
     /// Takes the model for the same reason [`CmdFn`] does: what can be typed
-    /// next is sometimes a thing out of the data, such as a field name.
-    complete_arg: &'static dyn Fn(&Model, usize, Option<&ParsedArg>) -> Completion,
+    /// next is sometimes a thing out of the data, such as a field name. And
+    /// the input, since `close` is finished with the name of a file which is
+    /// open.
+    complete_arg: CompleteFn,
 }
 
 impl Command {
@@ -545,7 +551,13 @@ impl Command {
     /// the list comes back round to what the user typed rather than having to
     /// be left to get back to it. It is not a completion, which is why the
     /// cycle starts at the one after it.
-    pub fn completions(&self, model: &Model, parsed: &ParsedCmd, input: &str) -> Completion {
+    pub fn completions(
+        &self,
+        model: &Model,
+        source: &InputSource,
+        parsed: &ParsedCmd,
+        input: &str,
+    ) -> Completion {
         // Nothing to finish in a line typed as a shorthand character: there is
         // no word to spell out, and everything after it is text the user is
         // writing rather than an argument to be guessed at.
@@ -604,7 +616,7 @@ impl Command {
             }
         };
 
-        match (self.complete_arg)(model, index, arg) {
+        match (self.complete_arg)(model, source, index, arg) {
             Completion::None => Completion::None,
             Completion::Suggestions(s) => {
                 result.extend(s.into_iter().map(|a| format!("{prefix}{a}")));
@@ -639,7 +651,7 @@ impl Shorthand {
 mod tests {
     use super::*;
     use crate::cmd::parse::{parse, parse_for_completion};
-    use crate::{data::display::Data, input::InputSource};
+    use crate::input::InputSource;
 
     /// Every column there is. `Column` cannot be iterated, so a variant added
     /// without being added here is only caught by `stringify` and `value`
@@ -800,9 +812,9 @@ mod tests {
         // through the alias.
         for typed in ["exit", "e", "quit", "q"] {
             let exec = Dispatcher {}.lookup_cmd(typed).unwrap().exec();
-            let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-            let (_, view) = exec(&Model::new(), State::default(), view_state, Vec::new()).unwrap();
-            assert!(view.terminate, "`{typed}` did not reach exit");
+            let mut session = Session::new(InputSource::None, Model::new(), None);
+            exec(&mut session, Vec::new()).unwrap();
+            assert!(session.view_state.terminate, "`{typed}` did not reach exit");
         }
     }
 
@@ -818,7 +830,7 @@ mod tests {
         let parsed = parse_for_completion(input).unwrap().unwrap();
         lookup_cmd_for_completion(&parsed.name)
             .unwrap_or_else(|e| panic!("`{input}` names no one command: {e}"))
-            .completions(model, &parsed, input)
+            .completions(model, &InputSource::None, &parsed, input)
     }
 
     /// A model over one event carrying two fields.

@@ -17,12 +17,12 @@ use crate::{
         quote,
     },
     data::{display::Cache, json, model::Model},
-    input::{Input, InputSource, Watcher},
+    input::{FileInput, Input, InputSource, Watcher},
     session::{
         history::Snapshot,
         persist::{SessionFile, SessionFileRef},
+        reload::Reloader,
     },
-    tui::Tui,
 };
 
 /// Only [`Session::set_content`] needs the module itself, and only a test
@@ -42,125 +42,38 @@ pub use view::{
 
 use view::StatusMessage;
 
-pub struct Runtime {
-    view: Box<dyn View>,
-    /// Shared with the view, which drives it: the session is what the view
-    /// hands commands to, and where it reads the state to draw.
-    session: Arc<Mutex<Session>>,
-    /// The watch on the input files, held so that it lasts as long as
-    /// the run does: dropping it stops the watch, and the
-    /// thread rereading the files. `None` when there is nothing to watch.
-    _watcher: Option<Watcher>,
-}
-
-impl Runtime {
-    pub fn init(opts: Options) -> Result<Runtime, Error> {
-        let session_file = opts.in_session_file();
-        Runtime::init_from(opts, session_file)
-    }
-
-    /// `session_file` is where to look for a saved session, and whether it is
-    /// a file the user named rather than the guessed one.
-    ///
-    /// Taken as an argument rather than read from `opts`, which is where
-    /// [`Runtime::init`] gets it: the guessed name is relative to the working
-    /// directory, and a test which means to find nothing there cannot empty
-    /// the working directory -- it points this at a directory of its own
-    /// instead.
-    fn init_from(opts: Options, (path, named): (PathBuf, bool)) -> Result<Runtime, Error> {
-        // A session file which cannot be read is only worth complaining about
-        // if this one was asked for: the default name is a guess at what might
-        // be lying in the working directory, and a guess which comes to
-        // nothing is how a session usually starts.
-        let (saved, error) = match persist::read(&path) {
-            Ok(saved) => (Some(saved), None),
-            // A file which is not there yet is not a failure to read one:
-            // `-s` on a session which has never been saved is naming where to
-            // save it, which is the usual way to start one.
-            Err(_) if !path.exists() => (None, None),
-            Err(e) => (None, named.then_some(e)),
-        };
-
-        // Whatever the user named wins over what the session was saved from:
-        // a line naming an input is a line asking to look at that input, and
-        // the saved one is only what to fall back on.
-        let source = match (opts.input(), &saved) {
-            (InputSource::None, Some(saved)) => saved.history.input.clone(),
-            (source, _) => source,
-        };
-
-        let mut input = source.clone().open()?;
-
+pub fn start_reloader(session: &Arc<Mutex<Session>>, view: &dyn View, input: Box<dyn Input>) {
+    // The input goes to the thread which rereads it, and is not seen again
+    // here: once the view has the terminal, the session is the only way to
+    // anything. A view with no waker is one which could not be told about
+    // a reload, so it is left reading what it read at startup.
+    if let Some(waker) = view.waker() {
+        let mut locked = session.lock().unwrap();
         // Started before the input is read rather than after, so that a file
         // which changes while we are reading it is not missed in the gap.
-        let (watch, watch_error) = match (opts.watch, &source) {
-            (true, InputSource::Files(paths)) => match Watcher::new(paths) {
+        let (watch, watch_error) = match &locked.history.input {
+            InputSource::Files(paths) => match Watcher::new(paths) {
                 Ok(watch) => (Some(watch), None),
                 Err(e) => (None, Some(e)),
             },
             _ => (None, None),
         };
 
-        let model = parse_input(&mut input);
-        // A file the user named and which could not be read is left alone
-        // rather than written over: whatever is in it is theirs, and the first
-        // command would otherwise throw it away without even a backup.
-        let out_file = if error.is_some() {
-            None
-        } else {
-            opts.out_session_file()
-        };
-        let mut session = match saved {
-            Some(saved) => Session::from_file(source, model, out_file, saved),
-            None => Session::new(source, model, out_file),
-        };
-        if let Some(error) = error {
-            session.view_state.status.message = StatusMessage::Error(format!(
-                "The session file could not be read; this session will not be saved: {error}"
-            ));
-        } else if let Some(error) = watch_error {
-            session.view_state.status.message = StatusMessage::Error(error.to_string());
+        if !locked.view_state.status.message.is_err()
+            && let Some(error) = watch_error
+        {
+            locked.view_state.status.message = StatusMessage::Error(error.to_string());
         }
-        let session = Arc::new(Mutex::new(session));
-        let view = Tui::new(Arc::clone(&session), watch.is_some());
-        // The input goes to the thread which rereads it, and is not seen again
-        // here: once the view has the terminal, the session is the only way to
-        // anything. A view with no waker is one which could not be told about
-        // a reload, so it is left reading what it read at startup.
-        let watcher = match (watch, view.waker()) {
-            (Some((watcher, changes)), Some(waker)) => {
-                reload::spawn(Arc::clone(&session), input, changes, waker);
-                Some(watcher)
-            }
-            _ => None,
-        };
 
-        Ok(Runtime {
-            view: Box::new(view),
-            session,
-            _watcher: watcher,
-        })
+        let mut reloader = Reloader::new(Arc::downgrade(&session), waker);
+
+        if let Some((watcher, changes)) = watch {
+            reloader.keep(watcher);
+            reloader.start(input, changes, locked.input_generation);
+        }
+        locked.view_state.status.watching = reloader.is_watching();
+        locked.reloader = Some(reloader);
     }
-
-    pub fn run(mut self) -> Result<(), Error> {
-        self.view.run()
-    }
-}
-
-/// Read everything the input has for us into a fresh [`Model`].
-///
-/// Neither input blocks: files have been read whole by the time they get here,
-/// while a command which has only just started often has nothing to give yet.
-/// Either way this is only the model as it stands at startup -- events which
-/// arrive later come in through [`Input::refresh`].
-fn parse_input(input: &mut dyn Input) -> Model {
-    let mut model = Model::new();
-    for event in input.events() {
-        model.push(&event);
-    }
-    model.finish();
-
-    model
 }
 
 /// What a reread of the input found, for [`Session::input_changed`].
@@ -184,8 +97,8 @@ pub(crate) enum Reloaded {
 }
 
 pub struct Session {
-    state: State,
-    view_state: ViewState,
+    pub state: State,
+    pub view_state: ViewState,
     /// Where the session is when it is not looking back: entry 0, kept aside
     /// while the history is walked, and `None` when there is no walk going on.
     ///
@@ -195,8 +108,7 @@ pub struct Session {
     /// [`Session::save`].
     entry_zero: Option<Snapshot>,
     history: History,
-    // todo need to be able to update the model as input progresses
-    model: Model,
+    pub model: Model,
     commands: Dispatcher,
     /// The renderings already made from the model and a state, so that walking
     /// the history back and forth does not redraw each one from scratch.
@@ -205,6 +117,16 @@ pub struct Session {
     /// which is not saved at all -- one started without `-s`, or with
     /// `--no-persist`; see [`Options::out_session_file`].
     out_file: Option<PathBuf>,
+    /// What watches the input files and rereads them as they change, or
+    /// `None` for a session whose input is not watched at all -- one started
+    /// with `--no-watch`, or with a view which cannot be woken.
+    reloader: Option<Reloader>,
+    /// How many times the input has been switched by `open` or `close`.
+    ///
+    /// A thread rereading the files is told the count as it starts, and a
+    /// reread which finds it has moved on is of files which are no longer
+    /// being read; see `reload::reload`.
+    input_generation: usize,
 }
 
 impl Session {
@@ -220,6 +142,8 @@ impl Session {
             commands: Dispatcher {},
             render_cache,
             out_file,
+            reloader: None,
+            input_generation: 0,
         }
     }
 
@@ -227,7 +151,7 @@ impl Session {
     ///
     /// The input does not come back with it: what the session reads is
     /// whatever has already been opened for it, which is the saved input only
-    /// when the user named none -- see [`Runtime::init`]. The frames keep
+    /// when the user named none -- see [`Session::init`]. The frames keep
     /// theirs pointed at what is really being read, since that is what the
     /// status bar names and what the file is saved as next time.
     ///
@@ -279,7 +203,73 @@ impl Session {
             commands: Dispatcher {},
             render_cache,
             out_file,
+            reloader: None,
+            input_generation: 0,
         }
+    }
+
+    /// The session `opts` asks for, and the view to show it in, without
+    /// showing it yet.
+    pub(crate) fn init(opts: Options) -> Result<(Arc<Mutex<Session>>, Box<dyn Input>), Error> {
+        let session_file = opts.in_session_file();
+        Session::init_from(opts, session_file)
+    }
+
+    /// `session_file` is where to look for a saved session, and whether it is
+    /// a file the user named rather than the guessed one.
+    ///
+    /// Taken as an argument rather than read from `opts`, which is where
+    /// [`Session::init`] gets it: the guessed name is relative to the working
+    /// directory, and a test which means to find nothing there cannot empty
+    /// the working directory -- it points this at a directory of its own
+    /// instead.
+    fn init_from(
+        opts: Options,
+        (path, named): (PathBuf, bool),
+    ) -> Result<(Arc<Mutex<Session>>, Box<dyn Input>), Error> {
+        // A session file which cannot be read is only worth complaining about
+        // if this one was asked for: the default name is a guess at what might
+        // be lying in the working directory, and a guess which comes to
+        // nothing is how a session usually starts.
+        let (saved, error) = match persist::read(&path) {
+            Ok(saved) => (Some(saved), None),
+            // A file which is not there yet is not a failure to read one:
+            // `-s` on a session which has never been saved is naming where to
+            // save it, which is the usual way to start one.
+            Err(_) if !path.exists() => (None, None),
+            Err(e) => (None, named.then_some(e)),
+        };
+
+        // Whatever the user named wins over what the session was saved from:
+        // a line naming an input is a line asking to look at that input, and
+        // the saved one is only what to fall back on.
+        let source = match (opts.input(), &saved) {
+            (InputSource::None, Some(saved)) => saved.history.input.clone(),
+            (source, _) => source,
+        };
+
+        let mut input = source.clone().open()?;
+
+        let model = parse_input(&mut input);
+        // A file the user named and which could not be read is left alone
+        // rather than written over: whatever is in it is theirs, and the first
+        // command would otherwise throw it away without even a backup.
+        let out_file = if error.is_some() {
+            None
+        } else {
+            opts.out_session_file()
+        };
+        let mut session = match saved {
+            Some(saved) => Session::from_file(source, model, out_file, saved),
+            None => Session::new(source, model, out_file),
+        };
+        if let Some(error) = error {
+            session.view_state.status.message = StatusMessage::Error(format!(
+                "The session file could not be read; this session will not be saved: {error}"
+            ));
+        }
+
+        Ok((Arc::new(Mutex::new(session)), input))
     }
 
     pub fn exit(&mut self) {
@@ -360,6 +350,15 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_input_message(&mut self, message: &str) {
         self.view_state.input_message = message.to_owned();
+    }
+
+    /// Say whether the input is being watched, for tests in other modules.
+    ///
+    /// Only a session with a view to wake watches anything, so a test of what
+    /// the view draws for a watched input has to say so here.
+    #[cfg(test)]
+    pub(crate) fn set_watching(&mut self, watching: bool) {
+        self.view_state.status.watching = watching;
     }
 
     /// Where the session is now, to keep or to put back.
@@ -454,10 +453,81 @@ impl Session {
         true
     }
 
+    /// Read `source` in place of whatever the session was reading, for `open`
+    /// and `close`.
+    ///
+    /// Anything the command has to say goes in the status bar before this is
+    /// called, so that a problem reading the files is said over it.
+    ///
+    /// Files which cannot be read, and lines in them which are not events, are
+    /// said in the status bar and otherwise carried on from, as a reread does:
+    /// `open` has already checked that the files it was given are there, so
+    /// what is left is what is in them.
+    pub(crate) fn switch_input(&mut self, source: InputSource) {
+        // Before anything is read: a reread of the old input which is under
+        // way as this runs is of files the session is leaving, and must not
+        // land on the model built here.
+        self.input_generation += 1;
+        let paths = match &source {
+            InputSource::Files(paths) => paths.clone(),
+            // `open` switches to files, and `close` leaves files or nothing;
+            // a command line is never switched to.
+            InputSource::None | InputSource::CommandLine(_) => Vec::new(),
+        };
+
+        let mut errors = Vec::new();
+        // Started before the files are read, as at startup, so that a change
+        // made while they are being read is not missed in the gap.
+        let changes = match &mut self.reloader {
+            Some(reloader) if !paths.is_empty() => match reloader.watch(&paths) {
+                Ok(changes) => Some(changes),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            },
+            Some(reloader) => {
+                reloader.stop();
+                None
+            }
+            None => None,
+        };
+
+        let (mut input, read_errors) = FileInput::new_lossy(paths);
+        errors.extend(read_errors);
+        self.model = parse_input(&mut input);
+        if let (Some(reloader), Some(changes)) = (&self.reloader, changes) {
+            reloader.start(Box::new(input), changes, self.input_generation);
+        }
+
+        self.history.input = source.clone();
+        self.view_state.status.set_source(source);
+        self.view_state.status.watching = self.is_watching();
+        if !errors.is_empty() {
+            self.view_state.status.message = StatusMessage::Error(
+                errors
+                    .iter()
+                    .map(Error::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+        }
+    }
+
+    /// What the session is reading.
+    pub(crate) fn input(&self) -> &InputSource {
+        &self.history.input
+    }
+
+    /// Whether the input is being reread as it changes.
+    fn is_watching(&self) -> bool {
+        self.reloader.as_ref().is_some_and(Reloader::is_watching)
+    }
+
     /// Tell everything which follows the session that it has moved: the file
     /// it is saved in, the side bar, and the view.
     fn changed(&mut self, view: &dyn View) {
-        self.save(false);
+        self.save();
         self.refresh_sidebar(view);
         view.invalidate(self.view_state());
     }
@@ -493,6 +563,33 @@ impl Session {
         }
     }
 
+    /// Throw the history away, for `clear`, moving the session file aside
+    /// first -- the file holds everything being thrown away, and the save which
+    /// follows the line would otherwise write the work out of existence.
+    ///
+    /// A backup which cannot be made is an error, and nothing is thrown away:
+    /// better to leave the session as it is than to clear it with nothing
+    /// kept.
+    pub(crate) fn clear_history(&mut self) -> Result<(), UserError> {
+        if let Some(path) = &self.out_file {
+            let backed_up = persist::back_up(path).map_err(|e| {
+                UserError::Other(format!(
+                    "The session file could not be backed up, so nothing has been cleared: {e}"
+                ))
+            })?;
+            // Said only when a file was really moved: there is nothing to
+            // tell the user about a session which had not been saved yet.
+            if let Some(backed_up) = backed_up {
+                self.view_state
+                    .status
+                    .set_message(format!("Session backed up to {}", backed_up.display()));
+            }
+        }
+        self.history.clear();
+        self.entry_zero = None;
+        Ok(())
+    }
+
     /// Walk the history to the entry the side bar lists as `number`: 0 for
     /// where the session is now, 1 for the frame the last command ran from.
     ///
@@ -500,7 +597,10 @@ impl Session {
     /// in the side bar, so it may name nothing at all -- which is the error,
     /// worded for whoever typed it, since that is who one of the two callers
     /// shows it to.
-    fn goto_entry(&mut self, number: usize) -> Result<(), UserError> {
+    ///
+    /// Nothing is saved or redrawn: a command calling this is followed by
+    /// both once its line has run.
+    pub(crate) fn goto_entry(&mut self, number: usize) -> Result<(), UserError> {
         // 0 is not a frame but the state the walk started from, which is what
         // ending the walk puts back.
         if number == 0 {
@@ -610,34 +710,11 @@ impl Session {
     /// on, and there is nothing else to do about a file which cannot be
     /// written.
     ///
-    /// `back_up` moves the existing file aside first, for `clear` -- which
-    /// throws away everything the file holds, and would otherwise write the
-    /// work out of existence.
-    fn save(&mut self, back_up: bool) {
+    fn save(&mut self) {
         // Cloned so that the status bar can be written to below, which the
         // borrow of the path would otherwise be in the way of.
         let Some(path) = self.out_file.clone() else {
             return;
-        };
-
-        // Taken before the file is written, since a backup which fails stops
-        // the write and has something of its own to say in the status bar --
-        // which the borrows the write is made from would be in the way of.
-        let backed_up = if back_up {
-            match persist::back_up(&path) {
-                Ok(backed_up) => backed_up,
-                // The backup is the whole point of taking one here, so a
-                // failed one stops the write: better to leave the old session
-                // in place than to clear it away with nothing kept.
-                Err(e) => {
-                    self.view_state.status.message = StatusMessage::Error(format!(
-                        "The session file could not be backed up, so this session has not been saved: {e}"
-                    ));
-                    return;
-                }
-            }
-        } else {
-            None
         };
 
         // Entry 0 rather than what is on the screen: a walk through the
@@ -663,14 +740,6 @@ impl Session {
         if let Err(e) = written {
             self.view_state.status.message =
                 StatusMessage::Error(format!("This session could not be saved: {e}"));
-            return;
-        }
-
-        // Said only when a file was really moved: there is nothing to tell
-        // the user about a session which had not been saved yet.
-        if let Some(backed_up) = backed_up {
-            self.view_state.status.message =
-                StatusMessage::Text(format!("Session backed up to {}", backed_up.display()));
         }
     }
 
@@ -725,23 +794,17 @@ impl Session {
         let side_bar = self.view_state.side_bar.take();
         self.view_state.status.message = StatusMessage::None;
 
-        // Taken out before the model is borrowed: the command is handed the
-        // state and the view state to keep, and the model only to read.
-        let state = take(&mut self.state);
-        let view_state = take(&mut self.view_state);
-        match (cmd.exec())(&self.model, state, view_state, command.args) {
-            Ok((state, view_state)) => {
-                self.view_state = view_state;
+        match (cmd.exec())(self, command.args) {
+            Ok(()) => {
                 // Unless the command has put up a side bar of its own or
                 // closed this one, which is either way the user moving on
                 // from it.
                 if self.view_state.side_bar.is_none() && !self.view_state.sidebar_hidden {
                     self.view_state.side_bar = side_bar;
                 }
-                self.view_state.status.update_from_state(&state);
+                self.view_state.status.update_from_state(&self.state);
                 self.view_state
-                    .set_content(self.render_cache.render(&self.model, &state));
-                self.state = state;
+                    .set_content(self.render_cache.render(&self.model, &self.state));
                 // The frame goes in now that the line has run, rather than
                 // before it: pushing one throws away the frames in front of a
                 // walk, and taking it away again would not bring them back.
@@ -749,29 +812,10 @@ impl Session {
                     self.history.push_frame(before, line);
                     self.entry_zero = None;
                 }
-                // `clear` throws the frames away, which it cannot do itself
-                // for the same reason: they are the session's.
-                let cleared = take(&mut self.view_state.clear_history);
-                if cleared {
-                    self.history.clear();
-                    self.entry_zero = None;
-                }
-                // A command can ask for the history to be walked to a frame --
-                // `history 3` does -- which it cannot do itself: the frames
-                // are the session's, and the command is handed neither them
-                // nor a way to reach them.
-                if let Some(number) = take(&mut self.view_state.history_goto)
-                    && let Err(e) = self.goto_entry(number)
-                {
-                    // Reported here rather than through `fail`: the command
-                    // itself ran, and what it did is on the screen, so the
-                    // line is not put back and the history is not reset.
-                    self.view_state.status.message = StatusMessage::Error(e.message().to_owned());
-                }
                 // Before the side bar is refreshed and the view invalidated,
                 // so that anything the save has to say is on the screen with
                 // what the command did rather than a draw later.
-                self.save(cleared);
+                self.save();
                 // After the state is put back, and after the command has had
                 // its say: a side bar it has just opened is filled in here
                 // rather than by the command, which cannot see the session.
@@ -781,8 +825,8 @@ impl Session {
             Err(e) => {
                 // A line which did not run leaves no frame and changes
                 // nothing: the session is put back from the copy taken before
-                // it, side bar and all -- the view state it was handed went
-                // down with it.
+                // it, side bar and all, whatever the command had done to the
+                // state and the view state before it gave up.
                 self.state = before.state;
                 self.view_state = ViewState::from_persisted(
                     &mut self.render_cache,
@@ -792,6 +836,7 @@ impl Session {
                     before.view,
                 );
                 self.view_state.side_bar = side_bar;
+                self.view_state.status.watching = self.is_watching();
                 self.fail(e, view);
             }
         }
@@ -877,8 +922,24 @@ impl Session {
             }
         };
 
-        command.completions(&self.model, &parsed, input)
+        command.completions(&self.model, &self.history.input, &parsed, input)
     }
+}
+
+/// Read everything the input has for us into a fresh [`Model`].
+///
+/// Neither input blocks: files have been read whole by the time they get here,
+/// while a command which has only just started often has nothing to give yet.
+/// Either way this is only the model as it stands at startup -- events which
+/// arrive later come in through [`Input::refresh`].
+fn parse_input(input: &mut dyn Input) -> Model {
+    let mut model = Model::new();
+    for event in input.events() {
+        model.push(&event);
+    }
+    model.finish();
+
+    model
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1065,7 +1126,7 @@ pub trait SidebarController: Send {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, fmt, path::Path};
+    use std::{cell::RefCell, fmt, fs, path::Path};
 
     use super::*;
     use crate::{
@@ -2050,7 +2111,7 @@ mod tests {
         assert_eq!(session.view_state.status.message, StatusMessage::None);
     }
 
-    /// The options a `Runtime` starts from. Nothing is saved back: a test
+    /// The options a session starts from. Nothing is saved back: a test
     /// which has written a session file is looking at what comes out of it,
     /// not at it being written over.
     fn opts(session_file: Option<PathBuf>, input_files: Vec<PathBuf>) -> Options {
@@ -2063,18 +2124,22 @@ mod tests {
         }
     }
 
-    /// The session a `Runtime` has just been built with.
+    /// The session [`Session::init`] starts.
     fn started(opts: Options) -> Session {
-        let session_file = opts.in_session_file();
-        started_from(opts, session_file)
+        let (session, _) = Session::init(opts).unwrap();
+        into_session(session)
     }
 
     /// The same, for the tests which say where the session file is rather
-    /// than leaving it to the options -- see [`Runtime::init_from`].
+    /// than leaving it to the options -- see [`Session::init_from`].
     fn started_from(opts: Options, session_file: (PathBuf, bool)) -> Session {
-        let runtime = Runtime::init_from(opts, session_file).unwrap();
-        let session = Arc::clone(&runtime.session);
-        drop(runtime);
+        let (session, _) = Session::init_from(opts, session_file).unwrap();
+        into_session(session)
+    }
+
+    /// The session out from behind its lock, once the view holding the other
+    /// handle on it has gone.
+    fn into_session(session: Arc<Mutex<Session>>) -> Session {
         Mutex::into_inner(Arc::into_inner(session).unwrap()).unwrap()
     }
 
@@ -2377,5 +2442,222 @@ mod tests {
             ..opts(None, Vec::new())
         });
         assert!(session.out_file.is_some());
+    }
+
+    /// A log of one event per message, for `open` to read.
+    fn log(messages: &[&str]) -> String {
+        messages
+            .iter()
+            .map(|m| format!("{{\"level\":\"INFO\",\"fields\":{{\"message\":\"{m}\"}}}}\n"))
+            .collect()
+    }
+
+    /// A path as `open` and `close` have to be given it: quoted, since a `/`
+    /// does not parse bare.
+    fn quoted(path: &Path) -> String {
+        format!("'{}'", path.display())
+    }
+
+    #[test]
+    fn open_reads_the_files_into_the_session() {
+        let dir = persist::TempDir::new();
+        let (a, b) = (dir.path("a.log"), dir.path("b.log"));
+        fs::write(&a, log(&["one"])).unwrap();
+        fs::write(&b, log(&["two", "three"])).unwrap();
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        let view = Recorder::default();
+
+        session.handle_input(&format!("open {}", quoted(&a)), &view);
+        assert_eq!(session.model.event_count(), 1);
+        session.handle_input(&format!("open {}", quoted(&b)), &view);
+        assert_eq!(session.model.event_count(), 3);
+        assert_eq!(rows(&session), 3, "the new events are drawn");
+
+        // The input is what the status bar names and what the session file is
+        // saved with, so both of them move with it.
+        let files = InputSource::Files(vec![a, b.clone()]);
+        assert_eq!(session.history.input, files);
+        assert_eq!(session.view_state.status.input(), files.to_string());
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Text(format!("Opened {}", b.display()))
+        );
+        // Neither is something to walk back to.
+        assert!(session.history.frames().is_empty());
+    }
+
+    #[test]
+    fn close_takes_the_files_events_out_of_the_session() {
+        let dir = persist::TempDir::new();
+        let (a, b) = (dir.path("a.log"), dir.path("b.log"));
+        fs::write(&a, log(&["one"])).unwrap();
+        fs::write(&b, log(&["two", "three"])).unwrap();
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        let view = Recorder::default();
+        session.handle_input(&format!("open {} {}", quoted(&a), quoted(&b)), &view);
+
+        session.handle_input(&format!("close {}", quoted(&b)), &view);
+        assert_eq!(session.model.event_count(), 1);
+        assert_eq!(session.history.input, InputSource::Files(vec![a]));
+
+        session.handle_input("close all", &view);
+        assert_eq!(session.model.event_count(), 0);
+        assert_eq!(session.history.input, InputSource::None);
+        // An empty model draws nothing rather than an empty table, so what
+        // the command said is left standing rather than replaced by "no
+        // events found".
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Text(format!("Closed {}", dir.path("a.log").display()))
+        );
+    }
+
+    #[test]
+    fn a_line_which_closes_nothing_leaves_the_input_alone() {
+        let dir = persist::TempDir::new();
+        let a = dir.path("a.log");
+        fs::write(&a, log(&["one"])).unwrap();
+        let mut session = Session::new(InputSource::Files(vec![a.clone()]), Model::new(), None);
+        let view = Recorder::default();
+
+        session.handle_input("close b.log", &view);
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Error("`b.log` is not open".to_owned())
+        );
+        assert_eq!(session.history.input, InputSource::Files(vec![a]));
+    }
+
+    #[test]
+    fn open_stops_reading_a_command_line() {
+        let dir = persist::TempDir::new();
+        let a = dir.path("a.log");
+        fs::write(&a, log(&["one"])).unwrap();
+        let mut session = Session::new(
+            InputSource::CommandLine("cargo run".to_owned()),
+            model_of(&["from the command"]),
+            None,
+        );
+        let view = Recorder::default();
+
+        session.handle_input(&format!("open {}", quoted(&a)), &view);
+        // The command's events go with it: the model is the files' alone.
+        assert_eq!(session.model.event_count(), 1);
+        assert_eq!(session.history.input, InputSource::Files(vec![a]));
+    }
+
+    #[test]
+    fn a_line_in_an_opened_file_which_is_no_event_is_reported() {
+        // The file is there, so it is opened; what is wrong inside it is said
+        // in the status bar, as a reread says it, and the rest of it is read.
+        let dir = persist::TempDir::new();
+        let a = dir.path("a.log");
+        fs::write(&a, format!("{}not json\n", log(&["one"]))).unwrap();
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+
+        session.handle_input(&format!("open {}", quoted(&a)), &Recorder::default());
+        assert_eq!(session.model.event_count(), 1);
+        let StatusMessage::Error(message) = &session.view_state.status.message else {
+            panic!("{:?}", session.view_state.status.message);
+        };
+        assert!(message.contains(":2:"), "{message}");
+    }
+
+    #[test]
+    fn the_input_a_session_was_switched_to_is_saved() {
+        let dir = persist::TempDir::new();
+        let a = dir.path("a.log");
+        fs::write(&a, log(&["one"])).unwrap();
+        let (mut session, path) = saving_session(&dir);
+
+        session.handle_input(&format!("open {}", quoted(&a)), &Recorder::default());
+        assert_eq!(saved(&path).history.input, InputSource::Files(vec![a]));
+    }
+
+    #[test]
+    fn close_is_completed_with_the_files_the_session_has_open() {
+        let mut session = Session::new(
+            InputSource::Files(vec![PathBuf::from("a.log"), PathBuf::from("b.log")]),
+            Model::new(),
+            None,
+        );
+        assert_eq!(
+            session.complete("close a").suggestions(),
+            ["close a", "close a.log "]
+        );
+    }
+
+    /// A [`ViewWaker`] for a session which is watched, which nothing here
+    /// needs to hear from.
+    struct Deaf;
+
+    impl ViewWaker for Deaf {
+        fn wake(&self) {}
+    }
+
+    /// Wait for `done` to come true, and say whether it did. The watch is on
+    /// the operating system's schedule rather than ours.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        done()
+    }
+
+    #[test]
+    fn the_files_open_switches_to_are_watched_and_the_ones_it_left_are_not() {
+        let dir = persist::TempDir::new();
+        let (a, b) = (dir.path("a.log"), dir.path("b.log"));
+        fs::write(&a, log(&["one"])).unwrap();
+        fs::write(&b, log(&["two"])).unwrap();
+        // Started on a command line, which is not watched, as `run_tui`
+        // would start it with the watch on.
+        let session = Arc::new(Mutex::new(Session::new(
+            InputSource::CommandLine("cargo run".to_owned()),
+            Model::new(),
+            None,
+        )));
+        session.lock().unwrap().reloader =
+            Some(Reloader::new(Arc::downgrade(&session), Arc::new(Deaf)));
+        let events = || session.lock().unwrap().model.event_count();
+
+        session
+            .lock()
+            .unwrap()
+            .handle_input(&format!("open {}", quoted(&a)), &Recorder::default());
+        assert!(session.lock().unwrap().view_state.status.watching);
+        fs::write(&a, log(&["one", "more"])).unwrap();
+        assert!(eventually(|| events() == 2), "the opened file is watched");
+
+        // Switched from `a` to `b`: a change to `a` is a change to a file the
+        // session no longer reads, and must not bring its events back.
+        session
+            .lock()
+            .unwrap()
+            .handle_input(&format!("open {}", quoted(&b)), &Recorder::default());
+        session
+            .lock()
+            .unwrap()
+            .handle_input(&format!("close {}", quoted(&a)), &Recorder::default());
+        assert_eq!(events(), 1);
+        fs::write(&a, log(&["one", "more", "again"])).unwrap();
+        fs::write(&b, log(&["two", "more"])).unwrap();
+        assert!(
+            eventually(|| events() == 2),
+            "the file left open is watched"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(events(), 2, "the closed file is not read again");
+
+        // Nothing open is nothing to watch.
+        session
+            .lock()
+            .unwrap()
+            .handle_input("close all", &Recorder::default());
+        assert!(!session.lock().unwrap().view_state.status.watching);
     }
 }

@@ -201,8 +201,11 @@ pub struct Tui {
     side_extent: Cell<(usize, u16)>,
     /// What the session last said to draw; see [`Shown`].
     shown: RefCell<Shown>,
-    /// Whether the input is being reread as it changes, which the status bar
-    /// says and the event loop waits differently for.
+    /// Whether the input may be reread as it changes, which the event loop
+    /// waits differently for.
+    ///
+    /// Whether it is being reread now is the status bar's to say, and comes
+    /// from the session: `open` and `close` can start and stop the watch.
     watching: bool,
     /// Set by whatever is rereading the input to say the session has moved
     /// under us; see [`Woken`].
@@ -370,9 +373,8 @@ enum Scroll {
 }
 
 impl Tui {
-    /// `watching` says whether something is rereading the input as it changes,
-    /// which is both what the status bar says and why the loop cannot simply
-    /// wait for a key.
+    /// `watching` says whether something may reread the input as it changes,
+    /// which is why the loop cannot simply wait for a key.
     pub fn new(session: Arc<Mutex<Session>>, watching: bool) -> Tui {
         // Taken now rather than left empty until the first command: the first
         // frame is drawn before any event arrives, and the session already has
@@ -529,7 +531,7 @@ impl Tui {
     /// work out for themselves.
     fn input_line(&self, status: &Status, width: u16) -> String {
         let line = format!("{INPUT_PREFIX}{}", status.input());
-        if !self.watching {
+        if !status.watching {
             // Nothing to keep on the screen, so the panel's edge may as well
             // do the cutting, as it does for the other two lines.
             return line;
@@ -2624,11 +2626,13 @@ mod tests {
     /// A [`Tui`] over a session started on a file it is watching, and that
     /// session.
     fn watching(input: &str) -> (Tui, Arc<Mutex<Session>>) {
-        let session = Arc::new(Mutex::new(Session::new(
+        let mut session = Session::new(
             InputSource::Files(vec![PathBuf::from(input)]),
             Model::new(),
             None,
-        )));
+        );
+        session.set_watching(true);
+        let session = Arc::new(Mutex::new(session));
         (Tui::new(Arc::clone(&session), true), session)
     }
 
@@ -2652,14 +2656,16 @@ mod tests {
         assert!(!drawn.contains("for changes"), "{drawn}");
     }
 
-    /// The status bar's middle line, as the bar of `width` columns draws it.
-    fn input_line(tui: &Tui, input: &str, width: u16) -> String {
-        let session = Session::new(
+    /// The status bar's middle line, as the bar of `width` columns draws it
+    /// for an input which is or is not being watched.
+    fn input_line(watching: bool, input: &str, width: u16) -> String {
+        let mut session = Session::new(
             InputSource::Files(vec![PathBuf::from(input)]),
             Model::new(),
             None,
         );
-        tui.input_line(&session.view_state().status, width)
+        session.set_watching(watching);
+        tui().input_line(&session.view_state().status, width)
     }
 
     #[test]
@@ -2677,33 +2683,30 @@ mod tests {
 
     #[test]
     fn the_input_line_carries_the_watching_mark() {
-        let (watching, _session) = watching("a.log");
         assert_eq!(
-            input_line(&watching, "a.log", 80),
+            input_line(true, "a.log", 80),
             "  <- a.log (watching for changes)"
         );
-        assert_eq!(input_line(&tui(), "a.log", 80), "  <- a.log");
+        assert_eq!(input_line(false, "a.log", 80), "  <- a.log");
     }
 
     #[test]
     fn an_input_line_which_just_fits_is_not_cut() {
         // Exactly the width, which is the case an off-by-one would cut.
-        let (watching, _session) = watching("a.log");
         let full = "  <- a.log (watching for changes)";
         let width = u16::try_from(full.chars().count()).unwrap();
-        assert_eq!(input_line(&watching, "a.log", width), full);
+        assert_eq!(input_line(true, "a.log", width), full);
         // One column short of it: the long mark goes, and what is left is the
         // whole name with the short one -- there was room for that all along.
         assert_eq!(
-            input_line(&watching, "a.log", width - 1),
+            input_line(true, "a.log", width - 1),
             "  <- a.log (watching)"
         );
     }
 
     #[test]
     fn a_narrow_input_line_gives_up_the_name_rather_than_the_mark() {
-        let (watching, _session) = watching("a.log");
-        let line = input_line(&watching, "a.log", 20);
+        let line = input_line(true, "a.log", 20);
         assert_eq!(line, "  <- ... (watching)");
         assert!(line.chars().count() <= 20, "{line}");
     }
@@ -2714,8 +2717,7 @@ mod tests {
         // it; what matters is that it comes to a string rather than a panic.
         // The name is cut away to the three dots saying so, the mark is kept
         // whatever it costs, and the panel's edge clips what is left.
-        let (watching, _session) = watching("a.log");
-        assert_eq!(input_line(&watching, "a.log", 4), "... (watching)");
+        assert_eq!(input_line(true, "a.log", 4), "... (watching)");
     }
 
     #[test]
@@ -2723,7 +2725,7 @@ mod tests {
         // No mark to keep on the screen, so nothing is gained by cutting the
         // name here rather than letting the edge of the bar do it.
         assert_eq!(
-            input_line(&tui(), "a-very-long-file-name.log", 10),
+            input_line(false, "a-very-long-file-name.log", 10),
             "  <- a-very-long-file-name.log"
         );
     }

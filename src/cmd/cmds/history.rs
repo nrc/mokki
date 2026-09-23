@@ -8,9 +8,10 @@ use crate::{
         cmds::placeholder_arg,
     },
     data::model::Model,
+    input::InputSource,
     session::{
         Completion, History, Key, KeyPress, Selection, Session, SidebarController, SidebarOverflow,
-        State, View, ViewState,
+        State, View,
     },
 };
 
@@ -36,37 +37,46 @@ FRAME: jump to this frame in history",
     }
 }
 
-fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(
+    _model: &Model,
+    _input: &InputSource,
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
     placeholder_arg(index, arg, "<FRAME>")
 }
 
-fn show_history(
-    _model: &Model,
-    state: State,
-    mut view: ViewState,
-    args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError> {
-    // The frame is walked to by the session rather than here: the frames are
-    // its own, and a command is handed the state and the view state alone.
-    // Whether there is such a frame is the session's to say too.
-    match args.as_slice() {
-        [] => {}
+fn show_history(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+    let number = match args.as_slice() {
+        [] => None,
         [
             arg @ ParsedArg {
                 kind: ParsedArgKind::Atom(Atom { text, .. }),
                 ..
             },
         ] => match text.parse::<usize>() {
-            Ok(number) => view.history_goto = Some(number),
+            Ok(number) => Some(number),
             Err(_) => return Err(arg.error(format!("Expected a frame number: found `{text}`"))),
         },
         [arg, ..] => {
             return Err(arg.error(format!("Expected a single frame number: found {arg}")));
         }
-    }
-    view.show_sidebar(Box::new(HistorySidebar::new()));
+    };
 
-    Ok((state, view))
+    session
+        .view_state
+        .show_sidebar(Box::new(HistorySidebar::new()));
+    // A number with no frame is said in the status bar rather than failing
+    // the line: the side bar still opens, and shows which numbers there are.
+    // After the side bar, so that the error is said over the hint it puts in
+    // the status bar as it first opens.
+    if let Some(number) = number
+        && let Err(e) = session.goto_entry(number)
+    {
+        session.view_state.status.set_error(e.message().to_owned());
+    }
+
+    Ok(())
 }
 
 /// The side bar `history` opens: the states the session has been in, oldest
@@ -222,7 +232,9 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::{Error, data::display::Data, data::model::Model, input::InputSource};
+    use crate::{
+        Error, cmd::cmds::exec_args, data::model::Model, input::InputSource, session::ViewState,
+    };
 
     /// A view which draws nothing but keeps the selection it is told about, so
     /// that a session can be driven by hand and what the side bar says about
@@ -265,10 +277,7 @@ mod tests {
 
     #[test]
     fn history_opens_a_side_bar_which_names_itself() {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        let (_, view) =
-            (Command::history().exec)(&Model::new(), State::default(), view_state, Vec::new())
-                .unwrap();
+        let view = exec_args(&Command::history(), "").unwrap().view_state;
         let sidebar = view.side_bar.as_ref().expect("the side bar it opens");
         assert_eq!(sidebar.title(), "History");
         // It is the side bar the keys go to as it opens, unlike `help`, and
@@ -589,10 +598,27 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_which_is_not_there_is_reported_over_an_empty_table() {
+        // A table the search has emptied has a message of its own, saying why
+        // there is nothing in it -- but the table is there to be seen, and the
+        // mistake in the line is not, unless it is said.
+        let event = serde_json::from_str(r#"{"level":"INFO","fields":{"message":"a"}}"#).unwrap();
+        let model = std::iter::once::<crate::data::json::Event>(event).collect();
+        let mut session = Session::new(InputSource::None, model, None);
+        let view = Blind::default();
+        session.handle_input("search nothing", &view);
+        session.handle_input("history 7", &view);
+
+        assert!(
+            showing(&session).contains("no frame 7 in the history"),
+            "{}",
+            showing(&session)
+        );
+    }
+
+    #[test]
     fn a_word_which_is_no_frame_number_is_pointed_at() {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        let args = crate::cmd::args::parse_args("zzz").unwrap();
-        let Err(error) = show_history(&Model::new(), State::default(), view_state, args) else {
+        let Err(error) = exec_args(&Command::history(), "zzz") else {
             panic!("`zzz` is no frame number");
         };
         let UserError::InputError(e) = &error else {

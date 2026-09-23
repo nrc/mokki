@@ -34,10 +34,10 @@ input (files, or a command's stdout+stderr)
 ```
 
 A typed line goes the other way: the TUI hands it to the `Session`, which parses it,
-finds its `Command`, and runs it. A command is given the `State` and the `ViewState`
-and gives them back; it never sees the `Session`, so anything it needs done to the
-session itself -- walking the history, clearing it -- it asks for by leaving a mark on
-the `ViewState` for `handle_input` to act on.
+finds its `Command`, and runs it. A command is handed the `Session` and changes it in
+place; a failing one has its `State` and `ViewState` put back by `handle_input`, so
+anything else it touches -- the history, the input -- it must leave alone until the
+line is sure to run.
 
 | module | what it holds |
 | --- | --- |
@@ -103,14 +103,14 @@ Worth knowing before touching the side panel:
 ## Current state
 
 The line is read, parsed, dispatched and drawn: `filter`, `search`, `sort`, `columns`,
-`history`, `clear`, `help` and `exit` do something, and `show`, `reset`, `run`, `open`,
-`close`, `stdout`, `highlight`, `target`, `dirs` and `spans` are named but empty --
+`history`, `clear`, `open`, `close`, `help` and `exit` do something, and `show`, `reset`,
+`run`, `stdout`, `highlight`, `target`, `dirs` and `spans` are named but empty --
 each is a file in `cmd/cmds/` waiting to be written, and `cmds::assert_does_nothing`
 is the test they share until then.
 
 `cargo build` prints about 8 dead-code warnings, for the parts not yet reached:
-reloading the input as it grows (`Runtime`'s own fields, `Input::refresh`) and the
-session file. **This is expected -- do not "fix" them by deleting code.**
+reloading the input as it grows (`Input::refresh`) and the session file.
+**This is expected -- do not "fix" them by deleting code.**
 
 ## Conventions
 

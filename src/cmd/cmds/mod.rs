@@ -1,10 +1,14 @@
+use std::path::{Path, PathBuf};
+
 use crate::{
+    UserError,
     cmd::{
         Column, Command, FIELD_CALL,
         args::{Atom, ParsedArg, ParsedArgKind},
-        column_text,
+        column_text, quote,
     },
     data::model::Model,
+    input::InputSource,
     session::{Completion, Key, KeyPress, Session, SidebarController, SidebarScroll, View},
 };
 
@@ -110,6 +114,62 @@ impl SidebarController for TextSidebar {
     }
 }
 
+/// A session with nothing read into it and nothing shown, for a command's
+/// tests to run it in.
+#[cfg(test)]
+fn session() -> Session {
+    Session::new(InputSource::None, Model::new(), None)
+}
+
+/// Run `command` in `session` with the arguments a typed line would have
+/// carried it.
+#[cfg(test)]
+fn exec(session: &mut Session, command: &Command, args: &str) -> Result<(), UserError> {
+    let args = crate::cmd::args::parse_args(args).expect("the arguments parse");
+    (command.exec)(session, args)
+}
+
+/// Run `command` in a fresh [`session`]: the session it leaves behind.
+#[cfg(test)]
+fn exec_args(command: &Command, args: &str) -> Result<Session, UserError> {
+    let mut session = session();
+    exec(&mut session, command, args)?;
+    Ok(session)
+}
+
+/// A directory of a test's own, removed when it goes out of scope, for the
+/// commands which read files.
+#[cfg(test)]
+struct TempDir(PathBuf);
+
+#[cfg(test)]
+impl TempDir {
+    fn new() -> TempDir {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("sawmill-cmd-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    /// An empty file in the directory.
+    fn file(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Run a command which is not written yet, and check that it really does
 /// nothing: a name which is taken but blows up when it is typed would be worse
 /// than no name at all.
@@ -118,16 +178,12 @@ impl SidebarController for TextSidebar {
 /// the same way -- and it goes when the last of them is written.
 #[cfg(test)]
 fn assert_does_nothing(command: &Command) {
-    use crate::{
-        data::display::Data,
-        input::InputSource,
-        session::{State, ViewState},
-    };
+    use crate::session::State;
 
     let name = command.name;
-    let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-    let (state, view) =
-        (command.exec)(&Model::new(), State::default(), view_state, Vec::new()).unwrap();
+    let mut session = session();
+    exec(&mut session, command, "").unwrap();
+    let (state, view) = (session.state, session.view_state);
 
     // `State` is not `PartialEq` -- a whole session's worth of state is not a
     // value -- so what is checked is each part of it.
@@ -141,7 +197,12 @@ fn assert_does_nothing(command: &Command) {
     assert!(!view.terminate, "{name}");
 }
 
-fn no_args_complete(_model: &Model, _index: usize, _arg: Option<&ParsedArg>) -> Completion {
+fn no_args_complete(
+    _model: &Model,
+    _input: &InputSource,
+    _index: usize,
+    _arg: Option<&ParsedArg>,
+) -> Completion {
     Completion::None
 }
 
@@ -328,10 +389,70 @@ fn writable(field: &str) -> Option<String> {
     }
 }
 
+/// The files a line names, for `open` and `close`: every argument is one, and
+/// there has to be at least one of them.
+///
+/// Quoted or not, since a path with anything but a word in it -- a `/` above
+/// all -- has to be quoted to be typed at all.
+fn file_args(args: &[ParsedArg], verb: &str) -> Result<Vec<PathBuf>, UserError> {
+    if args.is_empty() {
+        return Err(UserError::Other(format!(
+            "Expected one or more files to {verb}"
+        )));
+    }
+
+    args.iter()
+        .map(|arg| match &arg.kind {
+            ParsedArgKind::Atom(a) if !a.text.is_empty() => Ok(PathBuf::from(&a.text)),
+            // Said without the argument: a group or a pair prints as what it
+            // is made of, which is no help to someone who typed a path.
+            _ => Err(UserError::Other(format!(
+                "Expected the name of a file to {verb}"
+            ))),
+        })
+        .collect()
+}
+
+/// Whether two paths name the same file: spelled the same, or leading to the
+/// same place -- `a.log` and `./a.log` are one file, and opening it twice
+/// would show every event in it twice.
+///
+/// A file which is not there cannot be followed anywhere, so it is only ever
+/// the same as a path spelled like it: a file which has been deleted since it
+/// was opened is still closed by the name it was opened under.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The files a message names, as the status bar lists the input.
+fn file_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A path as it has to be typed to be one argument: bare when it is a plain
+/// word, which reads back as itself, and quoted when it holds anything else.
+fn typed_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // `.` carries a word on but does not start one.
+    let bare = text.starts_with(word) && text.chars().all(|c| word(c) || c == '.');
+    // `all` is a word `close` reads as every file, so a file of that name has
+    // to be quoted to be told apart from it.
+    if bare && text != close::ALL {
+        text
+    } else {
+        quote(&text, '\'')
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{UserError, cmd::args::parse_args, data::json};
+    use crate::{cmd::args::parse_args, data::json};
 
     /// A model over one event carrying three fields, two of which share a
     /// first letter.

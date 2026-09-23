@@ -6,14 +6,15 @@
 //! model in. A reread of a large file must not hold the session while the user
 //! is typing into it.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
 use crate::Error;
 use crate::data::model::Model;
-use crate::input::Input;
+use crate::input::{Input, Watcher};
 use crate::session::{Reloaded, Session, view::ViewWaker};
 
 /// How long to wait for a burst of changes to finish before reading.
@@ -23,17 +24,89 @@ use crate::session::{Reloaded, Session, view::ViewWaker};
 /// anything is done.
 const DEBOUNCE: Duration = Duration::from_millis(50);
 
+/// What a session whose input is watched needs to watch another one: the way
+/// back to the session for a thread rereading it, the view to wake, and the
+/// watch on the files being read now.
+///
+/// Kept by the session rather than by whatever started it, since `open` and
+/// `close` change which files there are to watch.
+pub(crate) struct Reloader {
+    /// Weak, as the threads' own handles on the session are: the session
+    /// holds this, and a strong handle here would keep it alive for ever.
+    session: Weak<Mutex<Session>>,
+    waker: Arc<dyn ViewWaker>,
+    /// The watch on the files being read, or `None` while there are none --
+    /// a command's output, or nothing at all, is not watched.
+    watcher: Option<Watcher>,
+}
+
+impl Reloader {
+    pub(crate) fn new(session: Weak<Mutex<Session>>, waker: Arc<dyn ViewWaker>) -> Reloader {
+        Reloader {
+            session,
+            waker,
+            watcher: None,
+        }
+    }
+
+    /// Start a watch on `paths`, before they are read -- so that a file which
+    /// changes while it is being read is not missed in the gap -- and stop
+    /// whatever was watched before.
+    ///
+    /// The thread which rereads them is not started until [`Reloader::start`]
+    /// is handed the input they were read into.
+    pub(crate) fn watch(&mut self, paths: &[PathBuf]) -> Result<Receiver<()>, Error> {
+        self.stop();
+        let (watcher, changes) = Watcher::new(paths)?;
+        self.watcher = Some(watcher);
+        Ok(changes)
+    }
+
+    /// Take over a watch started before there was a session to hand it to:
+    /// the one on the files named on the command line, which has to be
+    /// running before they are read.
+    pub(crate) fn keep(&mut self, watcher: Watcher) {
+        self.watcher = Some(watcher);
+    }
+
+    /// Reread `input` into the session each time `changes` says it has
+    /// changed, until the watch is stopped or replaced.
+    ///
+    /// `generation` is the session's count of inputs at the time: a reread
+    /// which lands after the input has been switched is of files the session
+    /// is no longer reading, and is turned away; see [`reload`].
+    pub(crate) fn start(&self, input: Box<dyn Input>, changes: Receiver<()>, generation: usize) {
+        spawn(
+            Weak::clone(&self.session),
+            input,
+            changes,
+            Arc::clone(&self.waker),
+            generation,
+        );
+    }
+
+    /// Stop watching, which ends the thread rereading what was watched.
+    pub(crate) fn stop(&mut self) {
+        self.watcher = None;
+    }
+
+    pub(crate) fn is_watching(&self) -> bool {
+        self.watcher.is_some()
+    }
+}
+
 /// Read `input` into `session` each time `changes` says it has changed, until
 /// the watch at the other end of `changes` is dropped.
 ///
 /// The thread is left to run rather than joined: the watch is dropped when the
-/// program is on its way out, which is what ends this, and there is nothing
-/// left by then for anyone to wait for.
-pub(crate) fn spawn(
-    session: Arc<Mutex<Session>>,
+/// program is on its way out or the input is switched, which is what ends
+/// this, and there is nothing left by then for anyone to wait for.
+fn spawn(
+    session: Weak<Mutex<Session>>,
     mut input: Box<dyn Input>,
     changes: Receiver<()>,
     waker: Arc<dyn ViewWaker>,
+    generation: usize,
 ) {
     thread::spawn(move || {
         while changes.recv().is_ok() {
@@ -42,7 +115,10 @@ pub(crate) fn spawn(
             thread::sleep(DEBOUNCE);
             while changes.try_recv().is_ok() {}
 
-            if reload(&session, input.as_mut()) {
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            if reload(&session, input.as_mut(), generation) {
                 waker.wake();
             }
         }
@@ -53,7 +129,7 @@ pub(crate) fn spawn(
 ///
 /// Returns whether anything on the screen moved, which is what says whether
 /// the view is worth waking.
-fn reload(session: &Mutex<Session>, input: &mut dyn Input) -> bool {
+fn reload(session: &Mutex<Session>, input: &mut dyn Input, generation: usize) -> bool {
     // Every problem is worth reporting, and none of them stops the read: a
     // line half-written when we looked is an error now and an event next time.
     let errors = match input.refresh() {
@@ -82,10 +158,15 @@ fn reload(session: &Mutex<Session>, input: &mut dyn Input) -> bool {
         None => Reloaded::Added(std::iter::from_fn(|| input.next_event()).collect()),
     };
 
-    session
-        .lock()
-        .expect("session lock poisoned")
-        .input_changed(reloaded, errors)
+    let mut session = session.lock().expect("session lock poisoned");
+    // The watch on these files has been stopped since the reread began --
+    // `open` or `close` has switched the input -- and what was read is of
+    // files the session no longer shows. The model it was switched to is
+    // already there, and must not be written over with this one.
+    if session.input_generation != generation {
+        return false;
+    }
+    session.input_changed(reloaded, errors)
 }
 
 #[cfg(test)]
@@ -192,10 +273,11 @@ mod tests {
         let waker = Arc::new(Counter::default());
         let (sender, changes) = mpsc::channel();
         spawn(
-            Arc::clone(&session),
+            Arc::downgrade(&session),
             Box::new(input),
             changes,
             Arc::clone(&waker) as Arc<dyn ViewWaker>,
+            0,
         );
 
         (session, sender, waker)
@@ -280,6 +362,27 @@ mod tests {
         file.write(LINE);
         changes.send(()).unwrap();
         assert!(until(|| events(&session) == 1));
+    }
+
+    #[test]
+    fn a_reread_of_an_input_the_session_has_switched_from_is_turned_away() {
+        // The race `open` and `close` leave behind: a reread of the old files
+        // already under way when the input is switched lands after it, and
+        // would put the old files' events back over the new ones.
+        let file = TempFile::new(LINE);
+        let session = Mutex::new(Session::new(
+            InputSource::Files(vec![file.0.clone()]),
+            Model::new(),
+            None,
+        ));
+        session.lock().unwrap().input_generation = 1;
+        let mut input = FileInput::new(vec![file.0.clone()]).unwrap();
+
+        assert!(!reload(&session, &mut input, 0), "woken for a stale read");
+        assert_eq!(events(&session), 0);
+        // The same read of the input the session is on now does land.
+        assert!(reload(&session, &mut input, 1));
+        assert_eq!(events(&session), 1);
     }
 
     #[test]

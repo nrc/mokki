@@ -7,17 +7,14 @@ use crate::{
         predicate::Predicate,
     },
     data::model::Model,
-    session::{Completion, State, ViewState},
+    input::InputSource,
+    session::{Completion, Session},
 };
 
 impl Command {
     pub const fn filter() -> Self {
-        fn filter(
-            _model: &Model,
-            mut state: State,
-            view: ViewState,
-            args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), UserError> {
+        fn filter(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+            let state = &mut session.state;
             let clear = match args.as_slice() {
                 [] => true,
                 [
@@ -35,7 +32,7 @@ impl Command {
                 state.filter = Some(Predicate::parse(&args)?);
             }
 
-            Ok((state, view))
+            Ok(())
         }
 
         Command {
@@ -83,7 +80,12 @@ Available columns:
 }
 
 // todo completions for predicates
-fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(
+    _model: &Model,
+    _input: &InputSource,
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
     placeholder_arg(index, arg, "<PREDICATE>")
 }
 
@@ -91,24 +93,14 @@ fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Comple
 mod tests {
     use super::*;
     use crate::cmd::args::parse_args;
-    use crate::{data::display::Data, input::InputSource};
-
-    /// Run a command with the arguments a typed line would have carried it.
-    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        (command.exec)(
-            &Model::new(),
-            State::default(),
-            view_state,
-            parse_args(args).expect("the arguments parse"),
-        )
-    }
+    use crate::cmd::cmds::{exec, exec_args};
+    use crate::session::State;
 
     /// The filter a line leaves behind.
     fn filter(args: &str) -> Option<Predicate> {
         exec_args(&Command::filter(), args)
             .unwrap_or_else(|e| panic!("`filter {args}` failed: {e}"))
-            .0
+            .state
             .filter
     }
 
@@ -130,8 +122,9 @@ mod tests {
         // There is no empty predicate to set, so a line with nothing to filter
         // by is how to drop the filter -- unlike `columns` and `sort`, which
         // report what they hold.
-        let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
-        let (state, _) = (Command::filter().exec)(&Model::new(), state, view, Vec::new()).unwrap();
+        let mut session = exec_args(&Command::filter(), "level >= warn").unwrap();
+        exec(&mut session, &Command::filter(), "").unwrap();
+        let state = session.state;
         assert_eq!(state.filter, None);
     }
 
@@ -139,10 +132,9 @@ mod tests {
     fn empty_parens_say_the_same_as_nothing_at_all() {
         // `sort ()` is how a sort order is cleared, so `filter ()` clears a
         // filter rather than failing to be a predicate.
-        let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
-        let (state, _) =
-            (Command::filter().exec)(&Model::new(), state, view, parse_args("()").unwrap())
-                .unwrap();
+        let mut session = exec_args(&Command::filter(), "level >= warn").unwrap();
+        exec(&mut session, &Command::filter(), "()").unwrap();
+        let state = session.state;
         assert_eq!(state.filter, None);
 
         // Parens with a predicate in them are still that predicate, and parens
@@ -153,9 +145,9 @@ mod tests {
 
     #[test]
     fn a_filter_replaces_the_one_before_it() {
-        let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
-        let args = parse_args("message >> x").unwrap();
-        let (state, _) = (Command::filter().exec)(&Model::new(), state, view, args).unwrap();
+        let mut session = exec_args(&Command::filter(), "level >= warn").unwrap();
+        exec(&mut session, &Command::filter(), "message >> x").unwrap();
+        let state = session.state;
         assert_eq!(
             state.filter,
             Some(Predicate::parse(&parse_args("message >> x").unwrap()).unwrap())
@@ -176,7 +168,9 @@ mod tests {
 
     #[test]
     fn filter_leaves_the_columns_and_the_sort_order_alone() {
-        let (state, _) = exec_args(&Command::filter(), "level >= warn").unwrap();
+        let state = exec_args(&Command::filter(), "level >= warn")
+            .unwrap()
+            .state;
         assert_eq!(state.columns, State::default().columns);
         assert_eq!(state.sort, State::default().sort);
     }

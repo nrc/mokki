@@ -7,7 +7,8 @@ use crate::{
         predicate::{Atom as PredicateAtom, Predicate},
     },
     data::model::Model,
-    session::{Completion, Order, State, ViewState},
+    input::InputSource,
+    session::{Completion, Order, Session, State},
 };
 
 impl Command {
@@ -49,7 +50,12 @@ Available columns:
     }
 }
 
-fn complete_arg(model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(
+    model: &Model,
+    _input: &InputSource,
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
     if index > 0 {
         return Completion::None;
     }
@@ -120,12 +126,9 @@ fn column_candidates(typed: &str) -> Vec<String> {
         .collect()
 }
 
-fn sort(
-    _model: &Model,
-    mut state: State,
-    mut view: ViewState,
-    args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError> {
+fn sort(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+    let state = &mut session.state;
+    let view = &mut session.view_state;
     match args.first().map(|a| &a.kind) {
         None if state.sort.is_empty() => {
             view.status.set_message("No sort order.".to_owned());
@@ -157,7 +160,7 @@ fn sort(
             // of the filter the user asked for.
             state.sort_filters.clear();
             if required {
-                require_column(&mut state, column.0.clone());
+                require_column(state, column.0.clone());
             }
             state.sort = vec![column];
         }
@@ -192,7 +195,7 @@ fn sort(
             state.sort_filters.clear();
             for ((col, _), required, _) in &cols {
                 if *required {
-                    require_column(&mut state, col.clone());
+                    require_column(state, col.clone());
                 }
             }
             state.sort = cols.into_iter().map(|(col, _, _)| col).collect();
@@ -202,7 +205,7 @@ fn sort(
         }
     }
 
-    Ok((state, view))
+    Ok(())
 }
 
 /// One sort column, read from `COL`, `+COL` or `-COL`.
@@ -288,29 +291,22 @@ fn sort_list(columns: &[(Column, Order)]) -> String {
 mod tests {
     use super::*;
     use crate::cmd::args::parse_args;
-    use crate::{data::display::Data, input::InputSource};
-
-    /// Run a command with the arguments a typed line would have carried it.
-    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        (command.exec)(
-            &Model::new(),
-            State::default(),
-            view_state,
-            parse_args(args).expect("the arguments parse"),
-        )
-    }
+    use crate::cmd::cmds::{exec, exec_args, session};
 
     /// The message a line puts in the status bar.
     fn message(command: &Command, args: &str) -> String {
-        exec_args(command, args).unwrap().1.status.message()
+        exec_args(command, args)
+            .unwrap()
+            .view_state
+            .status
+            .message()
     }
 
     /// The sort order a line leaves behind.
     fn sorted(args: &str) -> Vec<(Column, Order)> {
         exec_args(&Command::sort(), args)
             .unwrap_or_else(|e| panic!("`sort {args}` failed: {e}"))
-            .0
+            .state
             .sort
     }
 
@@ -387,10 +383,9 @@ mod tests {
     fn sort_on_its_own_says_so_when_there_is_no_order() {
         // "Current sort order: ." would read as a bug rather than as an
         // answer, and the empty order is reachable -- `sort ()` sets it.
-        let (state, view) = exec_args(&Command::sort(), "()").unwrap();
-        let view = (Command::sort().exec)(&Model::new(), state, view, Vec::new())
-            .unwrap()
-            .1;
+        let mut session = exec_args(&Command::sort(), "()").unwrap();
+        exec(&mut session, &Command::sort(), "").unwrap();
+        let view = session.view_state;
         assert!(
             view.status.message().contains("No sort order"),
             "{}",
@@ -469,7 +464,7 @@ mod tests {
     fn sorting_by_a_column_does_not_display_it() {
         // The two sets are independent -- the events can be put in order by
         // something the table does not show.
-        let (state, _) = exec_args(&Command::sort(), "date").unwrap();
+        let state = exec_args(&Command::sort(), "date").unwrap().state;
         assert_eq!(state.sort, [(Column::Date, Order::Ascending)]);
         assert_eq!(state.columns, State::default().columns);
     }
@@ -498,10 +493,9 @@ mod tests {
     fn an_order_is_reported_the_way_it_is_typed() {
         // What is reported has to be what would set the same order again, so
         // the descending column keeps its `-` and the ascending one has none.
-        let (state, view) = exec_args(&Command::sort(), "(-level time)").unwrap();
-        let view = (Command::sort().exec)(&Model::new(), state, view, Vec::new())
-            .unwrap()
-            .1;
+        let mut session = exec_args(&Command::sort(), "(-level time)").unwrap();
+        exec(&mut session, &Command::sort(), "").unwrap();
+        let view = session.view_state;
         assert!(
             view.status
                 .message()
@@ -527,7 +521,7 @@ mod tests {
     fn filter(args: &str) -> Option<String> {
         exec_args(&Command::sort(), args)
             .unwrap_or_else(|e| panic!("`sort {args}` failed: {e}"))
-            .0
+            .state
             .filter_predicate()
             .map(|p| p.to_string())
     }
@@ -537,7 +531,7 @@ mod tests {
     fn sort_filters(args: &str) -> Vec<Column> {
         exec_args(&Command::sort(), args)
             .unwrap_or_else(|e| panic!("`sort {args}` failed: {e}"))
-            .0
+            .state
             .sort_filters
     }
 
@@ -578,17 +572,12 @@ mod tests {
         );
     }
 
-    /// Run `sort` against a state whose filter is `filter`.
-    fn exec_filtered(filter: &str, args: &str) -> State {
-        let state = State {
-            filter: Some(Predicate::parse(&parse_args(filter).unwrap()).unwrap()),
-            ..State::default()
-        };
-        let view_state = ViewState::new(&InputSource::None, Data::None, &state);
-        let args = parse_args(args).unwrap();
-        (Command::sort().exec)(&Model::new(), state, view_state, args)
-            .unwrap()
-            .0
+    /// Run `sort` in a session whose filter is `filter`.
+    fn exec_filtered(filter: &str, args: &str) -> Session {
+        let mut session = session();
+        session.state.filter = Some(Predicate::parse(&parse_args(filter).unwrap()).unwrap());
+        exec(&mut session, &Command::sort(), args).unwrap();
+        session
     }
 
     #[test]
@@ -596,7 +585,7 @@ mod tests {
         // `sort` says what to sort by, so what `filter` was asked for is
         // still being asked for -- and is still what `filter` holds, so the
         // next `sort` line can take away its own half alone.
-        let state = exec_filtered("level >= warn", "span!");
+        let state = exec_filtered("level >= warn", "span!").state;
         assert_eq!(state.sort_filters, [Column::Span]);
         assert_eq!(
             state.filter.as_ref().map(|p| p.to_string()),
@@ -612,7 +601,7 @@ mod tests {
     fn a_column_the_filter_already_requires_is_not_required_twice_over() {
         // The table would be no different, and the summary would say it
         // twice.
-        let state = exec_filtered("span & (level >= warn)", "span!");
+        let state = exec_filtered("span & (level >= warn)", "span!").state;
         assert_eq!(state.sort_filters, []);
         assert_eq!(
             state.filter_predicate().map(|p| p.to_string()),
@@ -621,7 +610,7 @@ mod tests {
 
         // Only what the filter asks of every event it keeps: a column named
         // in one branch of an `|` may go untested, so it is still required.
-        let state = exec_filtered("span | (level >= warn)", "span!");
+        let state = exec_filtered("span | (level >= warn)", "span!").state;
         assert_eq!(state.sort_filters, [Column::Span]);
     }
 
@@ -629,10 +618,9 @@ mod tests {
     fn a_new_sort_order_takes_away_the_columns_the_last_one_required() {
         // The requirement came with the order, so it goes with it -- and
         // what `filter` was asked for stays.
-        let state = exec_filtered("level >= warn", "span!");
-        let view_state = ViewState::new(&InputSource::None, Data::None, &state);
-        let args = parse_args("(time target)").unwrap();
-        let (state, _) = (Command::sort().exec)(&Model::new(), state, view_state, args).unwrap();
+        let mut session = exec_filtered("level >= warn", "span!");
+        exec(&mut session, &Command::sort(), "(time target)").unwrap();
+        let state = session.state;
         assert_eq!(state.sort_filters, []);
         assert_eq!(
             state.filter_predicate().map(|p| p.to_string()),
@@ -644,10 +632,9 @@ mod tests {
     fn sort_on_its_own_leaves_the_required_columns_alone() {
         // It reports the order rather than setting one, so there is no order
         // for the requirements to have come with.
-        let state = exec_filtered("level >= warn", "span!");
-        let view_state = ViewState::new(&InputSource::None, Data::None, &state);
-        let (state, _) =
-            (Command::sort().exec)(&Model::new(), state, view_state, Vec::new()).unwrap();
+        let mut session = exec_filtered("level >= warn", "span!");
+        exec(&mut session, &Command::sort(), "").unwrap();
+        let state = session.state;
         assert_eq!(state.sort_filters, [Column::Span]);
     }
 

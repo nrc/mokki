@@ -1,8 +1,7 @@
 use crate::{
     UserError,
     cmd::{Command, args::ParsedArg},
-    data::model::Model,
-    session::{State, ViewState},
+    session::{Session, State},
 };
 
 impl Command {
@@ -20,56 +19,56 @@ impl Command {
     }
 }
 
-fn clear(
-    _model: &Model,
-    _state: State,
-    mut view: ViewState,
-    args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError> {
+fn clear(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     if let Some(arg) = args.first() {
         return Err(arg.error(format!("Unexpected argument: {arg}")));
     }
 
-    view.clear_history = true;
+    session.clear_history()?;
+    session.state = State::default();
 
-    Ok((State::default(), view))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        cmd::{Column, args::parse_args},
-        data::display::Data,
-        input::InputSource,
+        cmd::{
+            Column,
+            cmds::{exec, session},
+        },
         session::Order,
     };
 
-    /// Run `clear` against a state which has been moved away from its default.
-    fn exec(args: Vec<ParsedArg>) -> Result<(State, ViewState), UserError> {
-        let state = State {
+    /// Run `clear` in a session whose state has been moved away from its
+    /// default.
+    fn cleared(args: &str) -> Result<Session, UserError> {
+        let mut session = session();
+        session.state = State {
             columns: vec![Column::Message],
             sort: vec![(Column::Level, Order::Descending)],
             filter: None,
             sort_filters: vec![Column::Span],
             search: Some("warn".to_owned()),
         };
-        let view_state = ViewState::new(&InputSource::None, Data::None, &state);
-
-        clear(&Model::new(), state, view_state, args)
+        exec(&mut session, &Command::clear(), args)?;
+        Ok(session)
     }
 
     #[test]
     fn clear_gives_back_the_state_a_session_starts_in() {
-        let (state, view) = exec(Vec::new()).unwrap();
+        let Session {
+            state,
+            view_state: view,
+            ..
+        } = cleared("").unwrap();
         let default = State::default();
         assert_eq!(state.columns, default.columns);
         assert_eq!(state.sort, default.sort);
         assert_eq!(state.filter, default.filter);
         assert_eq!(state.sort_filters, default.sort_filters);
         assert_eq!(state.search, default.search);
-        // And asks the session for the half it cannot reach itself.
-        assert!(view.clear_history);
         assert!(!view.terminate);
     }
 
@@ -78,8 +77,7 @@ mod tests {
         // A word after it is a line which means something else -- `clear
         // filter`, say -- and clearing everything would be the wrong answer to
         // it.
-        let args = parse_args("filter").unwrap();
-        let Err(error) = exec(args) else {
+        let Err(error) = cleared("filter") else {
             panic!("`clear` takes nothing");
         };
         assert_eq!(

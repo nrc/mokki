@@ -1,8 +1,7 @@
 use crate::{
     UserError,
     cmd::{Command, args::ParsedArg},
-    data::model::Model,
-    session::{State, ViewState},
+    session::Session,
 };
 
 impl Command {
@@ -22,13 +21,8 @@ impl Command {
     }
 }
 
-fn reset(
-    _model: &Model,
-    state: State,
-    view: ViewState,
-    _args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError> {
-    Ok((state, view))
+fn reset(_session: &mut Session, _args: Vec<ParsedArg>) -> Result<(), UserError> {
+    Ok(())
 }
 
 #[cfg(test)]

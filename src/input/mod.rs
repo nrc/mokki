@@ -62,8 +62,9 @@ impl Input for NoInput {
 /// An opened [`Input`] cannot say what it came from, and a session which has
 /// had its state restored has no input at all until this opens one again, so
 /// the source is what the status bar names and what a reload goes back to.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum InputSource {
+    #[default]
     None,
     Files(Vec<PathBuf>),
     CommandLine(String),

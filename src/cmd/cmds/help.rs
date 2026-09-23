@@ -9,7 +9,8 @@ use crate::{
         lookup_cmd,
     },
     data::model::Model,
-    session::{Completion, State, ViewState},
+    input::InputSource,
+    session::{Completion, Session},
 };
 
 impl Command {
@@ -29,7 +30,12 @@ COMMAND: a command to provide detailed help for",
     }
 }
 
-fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(
+    _model: &Model,
+    _input: &InputSource,
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
     if index > 0 {
         return Completion::None;
     }
@@ -55,12 +61,8 @@ fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Comple
     )
 }
 
-fn show_help(
-    _model: &Model,
-    state: State,
-    mut view: ViewState,
-    args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError> {
+fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+    let view = &mut session.view_state;
     let sidebar = match args.first() {
         Some(
             arg @ ParsedArg {
@@ -92,7 +94,7 @@ fn show_help(
     };
     view.show_sidebar(Box::new(sidebar));
 
-    Ok((state, view))
+    Ok(())
 }
 
 /// The help text, rendered by the first side bar to ask for it and kept for
@@ -135,10 +137,10 @@ mod tests {
     use super::*;
     use crate::{
         Error,
-        data::display::Data,
+        cmd::cmds::exec_args,
         data::model::Model,
         input::InputSource,
-        session::{Key, KeyPress, Session, SidebarController, SidebarScroll, View},
+        session::{Key, KeyPress, Session, SidebarController, SidebarScroll, View, ViewState},
     };
 
     /// A view which records what the side bar asks it to scroll, so that a
@@ -176,20 +178,11 @@ mod tests {
         view.0.into_inner()
     }
 
-    /// Run a command against the state of a session which has read nothing, as
-    /// the dispatcher will.
-    fn exec(command: &Command) -> (State, ViewState) {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        (command.exec)(&Model::new(), State::default(), view_state, Vec::new()).unwrap()
-    }
-
     #[test]
     fn a_word_which_names_no_command_is_pointed_at() {
         // `help` is handed the name as an argument rather than as the command
         // word, so the position is the argument's own.
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        let args = crate::cmd::args::parse_args("zzz").unwrap();
-        let Err(error) = show_help(&Model::new(), State::default(), view_state, args) else {
+        let Err(error) = exec_args(&Command::help(), "zzz") else {
             panic!("`zzz` names no command");
         };
         let UserError::InputError(e) = &error else {
@@ -206,12 +199,12 @@ mod tests {
         // rather than as the name it reaches.
         let args = crate::cmd::args::parse_args("q").unwrap();
         assert_eq!(
-            complete_arg(&Model::new(), 0, args.first()).suggestions(),
+            complete_arg(&Model::new(), &InputSource::None, 0, args.first()).suggestions(),
             ["quit "]
         );
         let args = crate::cmd::args::parse_args("e").unwrap();
         assert_eq!(
-            complete_arg(&Model::new(), 0, args.first()).suggestions(),
+            complete_arg(&Model::new(), &InputSource::None, 0, args.first()).suggestions(),
             ["exit "]
         );
         // A word which starts both a name and that command's own alias is
@@ -220,20 +213,23 @@ mod tests {
         // between nothing.
         let args = crate::cmd::args::parse_args("col").unwrap();
         assert_eq!(
-            complete_arg(&Model::new(), 0, args.first()).suggestions(),
+            complete_arg(&Model::new(), &InputSource::None, 0, args.first()).suggestions(),
             ["columns "]
         );
         // Every command when there is nothing to narrow them down, which is
         // the list `help ` on its own offers -- each under its name, by the
         // same rule: the empty word starts every alias as well.
-        let all = complete_arg(&Model::new(), 0, None);
+        let all = complete_arg(&Model::new(), &InputSource::None, 0, None);
         let all = all.suggestions();
         assert_eq!(all.len(), COMMANDS.len(), "{all:?}");
         assert!(all.contains(&"exit ".to_owned()), "{all:?}");
         assert!(all.contains(&"columns ".to_owned()), "{all:?}");
         // Only the first argument is completed: `help` takes one command,
         // and nothing to offer is `None` rather than an empty list.
-        assert_eq!(complete_arg(&Model::new(), 1, None), Completion::None);
+        assert_eq!(
+            complete_arg(&Model::new(), &InputSource::None, 1, None),
+            Completion::None
+        );
     }
 
     #[test]
@@ -257,7 +253,7 @@ mod tests {
     fn the_help_side_bar_leaves_the_keys_with_the_command_input() {
         // It is most often open to find out what to type next, so taking the
         // keys would put an esc between reading the help and using it.
-        let (_, view) = exec(&Command::help());
+        let view = exec_args(&Command::help(), "").unwrap().view_state;
         let sidebar = view.side_bar.as_ref().expect("the side bar it opens");
         assert!(!sidebar.takes_focus());
     }

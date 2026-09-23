@@ -6,7 +6,8 @@ use crate::{
         column_text,
     },
     data::model::Model,
-    session::{Completion, State, ViewState},
+    input::InputSource,
+    session::{Completion, Session},
 };
 
 impl Command {
@@ -47,7 +48,12 @@ Available columns:
     }
 }
 
-fn complete_arg(model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(
+    model: &Model,
+    _input: &InputSource,
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
     if index > 0 {
         return Completion::None;
     }
@@ -103,12 +109,9 @@ fn complete_arg(model: &Model, index: usize, arg: Option<&ParsedArg>) -> Complet
 }
 
 // todo non-fatal errors should still render
-fn columns(
-    _model: &Model,
-    mut state: State,
-    mut view: ViewState,
-    args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError> {
+fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+    let state = &mut session.state;
+    let view = &mut session.view_state;
     match args.first() {
         None => {
             view.status.set_message(format!(
@@ -175,7 +178,7 @@ fn columns(
         },
     }
 
-    Ok((state, view))
+    Ok(())
 }
 
 /// One column name, with the span it was typed over kept on the error so it
@@ -203,23 +206,15 @@ fn column_list(columns: &[Column]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::args::parse_args;
-    use crate::{data::display::Data, input::InputSource};
-
-    /// Run a command with the arguments a typed line would have carried it.
-    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        (command.exec)(
-            &Model::new(),
-            State::default(),
-            view_state,
-            parse_args(args).expect("the arguments parse"),
-        )
-    }
+    use crate::cmd::cmds::{exec, exec_args};
 
     /// The message a line puts in the status bar.
     fn message(command: &Command, args: &str) -> String {
-        exec_args(command, args).unwrap().1.status.message()
+        exec_args(command, args)
+            .unwrap()
+            .view_state
+            .status
+            .message()
     }
 
     /// The span an error points at, for the errors which point at one.
@@ -279,10 +274,14 @@ mod tests {
     fn the_columns_outside_the_default_set_can_be_added() {
         // None of the four are displayed to begin with, so each is reached by
         // asking for it -- and `thread_name` has to survive being tokenised.
-        let state = exec_args(&Command::columns(), "+thread_name").unwrap().0;
+        let state = exec_args(&Command::columns(), "+thread_name")
+            .unwrap()
+            .state;
         assert_eq!(state.columns.last(), Some(&Column::ThreadName));
 
-        let state = exec_args(&Command::columns(), "(filename line)").unwrap().0;
+        let state = exec_args(&Command::columns(), "(filename line)")
+            .unwrap()
+            .state;
         assert_eq!(state.columns, [Column::Filename, Column::Line]);
     }
 
@@ -290,28 +289,26 @@ mod tests {
     fn a_field_column_is_added_and_taken_away_by_name() {
         // `field(count)` is one argument, the sign included, so the sign is
         // read off it the way it is off a word.
-        let state = exec_args(&Command::columns(), "+field(count)").unwrap().0;
+        let mut session = exec_args(&Command::columns(), "+field(count)").unwrap();
         assert_eq!(
-            state.columns.last(),
+            session.state.columns.last(),
             Some(&Column::Field("count".to_owned()))
         );
 
         // Taking it away again needs the same name, since that is the only
         // name it has.
-        let view_state = ViewState::new(&InputSource::None, Data::None, &state);
-        let (state, _) = (Command::columns().exec)(
-            &Model::new(),
-            state,
-            view_state,
-            parse_args("-field(count)").unwrap(),
-        )
-        .unwrap();
-        assert!(!state.columns.contains(&Column::Field("count".to_owned())));
+        exec(&mut session, &Command::columns(), "-field(count)").unwrap();
+        assert!(
+            !session
+                .state
+                .columns
+                .contains(&Column::Field("count".to_owned()))
+        );
 
         // And a set can be given as a group of them.
         let state = exec_args(&Command::columns(), "(message f(count))")
             .unwrap()
-            .0;
+            .state;
         assert_eq!(
             state.columns,
             [Column::Message, Column::Field("count".to_owned())]

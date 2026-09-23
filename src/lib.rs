@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
-use crate::input::InputSource;
+use crate::{input::InputSource, session::View, tui::Tui};
 
 mod cmd;
 mod data;
@@ -20,8 +20,14 @@ pub fn run_tui(opts: Options) -> Result<(), Error> {
     // screen (and, in raw mode, would not even start on a new line).
     opts.validate()?;
 
-    let runtime = session::Runtime::init(opts)?;
-    runtime.run()
+    let watch = opts.watch;
+    let (session, input) = session::Session::init(opts)?;
+    let mut view = Tui::new(Arc::clone(&session), watch);
+    if watch {
+        session::start_reloader(&session, &view, input);
+    }
+
+    view.run()
 }
 
 pub struct Options {
@@ -139,12 +145,12 @@ mod tests {
     }
 
     #[test]
-    fn a_runtime_is_built_from_options_with_no_input() {
+    fn a_session_is_started_from_options_with_no_input() {
         // The whole startup path, stopping just short of taking the terminal:
         // nothing to read is not an error anywhere along it.
         let opts = options(&[], None);
         opts.validate().unwrap();
-        assert!(session::Runtime::init(opts).is_ok());
+        assert!(session::Session::init(opts).is_ok());
     }
 
     #[test]

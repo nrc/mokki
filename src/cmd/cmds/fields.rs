@@ -6,7 +6,8 @@ use crate::{
         cmds::{TextSidebar, placeholder_arg},
     },
     data::model::Model,
-    session::{Completion, State, ViewState},
+    input::InputSource,
+    session::{Completion, Session},
 };
 
 impl Command {
@@ -31,16 +32,18 @@ The displayed list of names are the legal inputs to the `field` helper.
 
 /// Nothing to offer: the argument is a piece of a name rather than a name, so
 /// there is no list of them to pick from.
-fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(
+    _model: &Model,
+    _input: &InputSource,
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
     placeholder_arg(index, arg, "<FILTER?>")
 }
 
-fn fields(
-    model: &Model,
-    state: State,
-    mut view: ViewState,
-    args: Vec<ParsedArg>,
-) -> Result<(State, ViewState), UserError> {
+fn fields(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+    let model = &session.model;
+    let view = &mut session.view_state;
     let filter = match args.first() {
         None => None,
         Some(arg) => match &arg.kind {
@@ -71,7 +74,7 @@ fn fields(
     };
     view.show_sidebar(Box::new(TextSidebar::new(title, text)));
 
-    Ok((state, view))
+    Ok(())
 }
 
 /// The field names which hold `filter`, in the order the model keeps them --
@@ -88,7 +91,11 @@ fn matching<'a>(model: &'a Model, filter: &'a str) -> impl Iterator<Item = &'a s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cmd::args::parse_args, data::display::Data, data::json, input::InputSource};
+    use crate::{
+        cmd::{args::parse_args, cmds::exec},
+        data::json,
+        input::InputSource,
+    };
 
     /// A model over three events carrying four fields between them, one of
     /// which two of them share.
@@ -103,17 +110,20 @@ mod tests {
         .collect()
     }
 
+    /// Run `fields` with `args` in a session which has read `model`.
+    fn run(model: Model, args: &str) -> Result<Session, UserError> {
+        let mut session = Session::new(InputSource::None, model, None);
+        exec(&mut session, &Command::fields(), args)?;
+        Ok(session)
+    }
+
     /// The side bar a line puts up, as `(title, text)`.
-    fn listed(model: &Model, args: &str) -> (String, String) {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        let (_, view) = fields(
-            model,
-            State::default(),
-            view_state,
-            parse_args(args).expect("the arguments parse"),
-        )
-        .expect("`fields` ran");
-        let sidebar = view.side_bar.expect("`fields` shows a side bar");
+    fn listed(model: Model, args: &str) -> (String, String) {
+        let session = run(model, args).expect("`fields` ran");
+        let sidebar = session
+            .view_state
+            .side_bar
+            .expect("`fields` shows a side bar");
         (sidebar.title(), sidebar.display())
     }
 
@@ -122,7 +132,7 @@ mod tests {
         // Alphabetical however the events arrived, and once each however many
         // events carry the same field.
         assert_eq!(
-            listed(&model(), ""),
+            listed(model(), ""),
             (
                 "Fields".to_owned(),
                 "count\nelapsed_ms\nmessage\nroute".to_owned()
@@ -135,11 +145,11 @@ mod tests {
         // Which is what an input still starting up looks like, so it has to
         // read as an answer and not as a panel which failed to fill.
         assert_eq!(
-            listed(&Model::new(), ""),
+            listed(Model::new(), ""),
             ("Fields".to_owned(), "No fields.".to_owned())
         );
         assert_eq!(
-            listed(&Model::new(), "oo"),
+            listed(Model::new(), "oo"),
             (
                 "Fields >> `oo`".to_owned(),
                 "No fields containing `oo`.".to_owned()
@@ -152,22 +162,22 @@ mod tests {
         // Held anywhere in the name, not only at the front: the argument is
         // for finding a field whose name is half remembered.
         assert_eq!(
-            listed(&model(), "ut"),
+            listed(model(), "ut"),
             ("Fields >> `ut`".to_owned(), "route".to_owned())
         );
         assert_eq!(
-            listed(&model(), "e").1,
+            listed(model(), "e").1,
             "elapsed_ms\nmessage\nroute".to_owned()
         );
         // A name nothing holds is an answer of its own rather than an empty
         // panel.
         assert_eq!(
-            listed(&model(), "nonesuch").1,
+            listed(model(), "nonesuch").1,
             "No fields containing `nonesuch`."
         );
         // Quoting is how to ask about a name with a space in it, so the
         // quotes are all that is left of the quoting.
-        assert_eq!(listed(&model(), "'elapsed_ms'").1, "elapsed_ms");
+        assert_eq!(listed(model(), "'elapsed_ms'").1, "elapsed_ms");
     }
 
     #[test]
@@ -175,7 +185,7 @@ mod tests {
         // The panel is a list with one field to a line, so a newline in the
         // filter would put a line in it which is not a field.
         assert_eq!(
-            listed(&model(), r"'a\nb'"),
+            listed(model(), r"'a\nb'"),
             (
                 r"Fields >> `a\nb`".to_owned(),
                 r"No fields containing `a\nb`.".to_owned()
@@ -185,24 +195,12 @@ mod tests {
 
     #[test]
     fn anything_but_one_atom_is_an_error() {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        let Err(error) = fields(
-            &model(),
-            State::default(),
-            view_state,
-            parse_args("(a b)").unwrap(),
-        ) else {
+        let Err(error) = run(model(), "(a b)") else {
             panic!("a group is no filter");
         };
         assert!(error.message().starts_with("Unexpected argument"));
 
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        let Err(error) = fields(
-            &model(),
-            State::default(),
-            view_state,
-            parse_args("a b").unwrap(),
-        ) else {
+        let Err(error) = run(model(), "a b") else {
             panic!("`fields` takes one filter");
         };
         assert_eq!(error.message(), "Unexpected argument: atomic argument: `b`");
@@ -213,11 +211,17 @@ mod tests {
         // A piece of a name is not a name, so there is nothing to offer: what
         // comes back is the shape of what belongs there.
         assert_eq!(
-            complete_arg(&model(), 0, None),
+            complete_arg(&model(), &InputSource::None, 0, None),
             Completion::Placeholder("<FILTER?>".to_owned(), 9)
         );
         let args = parse_args("ut").unwrap();
-        assert_eq!(complete_arg(&model(), 0, args.first()), Completion::None);
-        assert_eq!(complete_arg(&model(), 1, None), Completion::None);
+        assert_eq!(
+            complete_arg(&model(), &InputSource::None, 0, args.first()),
+            Completion::None
+        );
+        assert_eq!(
+            complete_arg(&model(), &InputSource::None, 1, None),
+            Completion::None
+        );
     }
 }

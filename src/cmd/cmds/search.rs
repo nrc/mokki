@@ -6,17 +6,14 @@ use crate::{
         cmds::placeholder_arg,
     },
     data::model::Model,
-    session::{Completion, State, ViewState},
+    input::InputSource,
+    session::{Completion, Session},
 };
 
 impl Command {
     pub const fn search() -> Self {
-        fn search(
-            _model: &Model,
-            mut state: State,
-            view: ViewState,
-            args: Vec<ParsedArg>,
-        ) -> Result<(State, ViewState), UserError> {
+        fn search(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+            let state = &mut session.state;
             state.search = match args.as_slice() {
                 [] => None,
                 [
@@ -37,7 +34,7 @@ impl Command {
                 }
             };
 
-            Ok((state, view))
+            Ok(())
         }
 
         Command {
@@ -64,32 +61,26 @@ Backtick (`) is a shorthand for search. The rest of the input is treated as the 
     }
 }
 
-fn complete_arg(_model: &Model, index: usize, arg: Option<&ParsedArg>) -> Completion {
+fn complete_arg(
+    _model: &Model,
+    _input: &InputSource,
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
     placeholder_arg(index, arg, "<TERM?>")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::args::parse_args;
-    use crate::{data::display::Data, input::InputSource};
-
-    /// Run a command with the arguments a typed line would have carried it.
-    fn exec_args(command: &Command, args: &str) -> Result<(State, ViewState), UserError> {
-        let view_state = ViewState::new(&InputSource::None, Data::None, &State::default());
-        (command.exec)(
-            &Model::new(),
-            State::default(),
-            view_state,
-            parse_args(args).expect("the arguments parse"),
-        )
-    }
+    use crate::cmd::cmds::{exec, exec_args};
+    use crate::session::State;
 
     /// The search term a line leaves behind.
     fn search(args: &str) -> Option<String> {
         exec_args(&Command::search(), args)
             .unwrap_or_else(|e| panic!("`search {args}` failed: {e}"))
-            .0
+            .state
             .search
     }
 
@@ -117,16 +108,17 @@ mod tests {
     fn search_on_its_own_shows_every_event_again() {
         // There is no empty term to search for, so a line with nothing to look
         // for drops the search rather than reporting it.
-        let (state, view) = exec_args(&Command::search(), "query").unwrap();
-        let (state, _) = (Command::search().exec)(&Model::new(), state, view, Vec::new()).unwrap();
+        let mut session = exec_args(&Command::search(), "query").unwrap();
+        exec(&mut session, &Command::search(), "").unwrap();
+        let state = session.state;
         assert_eq!(state.search, None);
     }
 
     #[test]
     fn a_search_replaces_the_one_before_it() {
-        let (state, view) = exec_args(&Command::search(), "query").unwrap();
-        let args = parse_args("failed").unwrap();
-        let (state, _) = (Command::search().exec)(&Model::new(), state, view, args).unwrap();
+        let mut session = exec_args(&Command::search(), "query").unwrap();
+        exec(&mut session, &Command::search(), "failed").unwrap();
+        let state = session.state;
         assert_eq!(state.search, Some("failed".to_owned()));
     }
 
@@ -159,10 +151,9 @@ mod tests {
     fn search_leaves_the_rest_of_the_state_alone() {
         // The filter especially: the two narrow the table together, so setting
         // one must not drop the other.
-        let (state, view) = exec_args(&Command::filter(), "level >= warn").unwrap();
-        let (state, _) =
-            (Command::search().exec)(&Model::new(), state, view, parse_args("query").unwrap())
-                .unwrap();
+        let mut session = exec_args(&Command::filter(), "level >= warn").unwrap();
+        exec(&mut session, &Command::search(), "query").unwrap();
+        let state = session.state;
         assert_eq!(state.search, Some("query".to_owned()));
         assert!(state.filter.is_some());
         assert_eq!(state.columns, State::default().columns);

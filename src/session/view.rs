@@ -33,21 +33,6 @@ pub struct ViewState {
     /// be told once rather than on every frame, so asking takes the flag; see
     /// [`Session::take_sidebar_opened`](crate::session::Session::take_sidebar_opened).
     pub(crate) sidebar_opened: bool,
-    /// A history frame a command has asked the session to walk to, by the
-    /// number the history side bar lists it under.
-    ///
-    /// `history 3` is the one command which asks. The frames are the session's
-    /// rather than the view state's, and a command is handed neither, so what
-    /// it can do is leave the number here for the session to act on; see
-    /// [`Session::handle_input`](crate::session::Session::handle_input).
-    pub(crate) history_goto: Option<usize>,
-    /// Whether a command has asked the session to throw its history away.
-    ///
-    /// `clear` is the one command which asks, for the same reason
-    /// [`history_goto`](Self::history_goto) is here: the frames are the
-    /// session's, and a command is handed neither them nor a way to reach
-    /// them.
-    pub(crate) clear_history: bool,
     shown_init_sidebar_msg: bool,
     pub terminate: bool,
 }
@@ -153,16 +138,25 @@ impl ViewState {
 /// The message which goes with what is being shown: a command's own answer,
 /// unless what it left is an empty table, which has nothing on the screen to
 /// explain it; see [`ViewState::set_content`].
+///
+/// An error is kept even then: the empty table is there to be seen, and the
+/// mistake is not unless it is said -- `history 7` over a search which
+/// matches nothing is told there is no frame 7.
 fn message_for(content: &display::Data, message: StatusMessage) -> StatusMessage {
-    match content.is_empty_table() {
-        true => StatusMessage::NoEvents,
-        false => message,
+    match (content.is_empty_table(), &message) {
+        (true, StatusMessage::Error(_)) | (false, _) => message,
+        (true, _) => StatusMessage::NoEvents,
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Status {
-    input: String,
+    source: InputSource,
+    /// Whether the input is being reread as it changes, which the bar says.
+    ///
+    /// The session's to keep up to date rather than the view's: an input
+    /// switched by `open` or `close` can start or stop being watched.
+    pub(crate) watching: bool,
     summary: String,
     pub(crate) message: StatusMessage,
 }
@@ -172,7 +166,8 @@ impl Status {
     /// input it is showing it from.
     fn new(input: &InputSource, state: &State, message: StatusMessage) -> Status {
         Status {
-            input: input.to_string(),
+            source: input.clone(),
+            watching: false,
             summary: state.summary(),
             message,
         }
@@ -189,8 +184,12 @@ impl Status {
 
     /// What is being read, which is the bar's second line -- bare, without
     /// whatever the view puts around it.
-    pub fn input(&self) -> &str {
-        &self.input
+    pub fn input(&self) -> String {
+        self.source.to_string()
+    }
+
+    pub(crate) fn set_source(&mut self, source: InputSource) {
+        self.source = source;
     }
 
     /// What the session has to say for itself, which is the bar's third line.
@@ -200,6 +199,12 @@ impl Status {
 
     pub fn set_message(&mut self, msg: String) {
         self.message = StatusMessage::Text(msg);
+    }
+
+    /// Say something has gone wrong, for a command which has run but has a
+    /// problem to report rather than failing.
+    pub(crate) fn set_error(&mut self, msg: String) {
+        self.message = StatusMessage::Error(msg);
     }
 
     pub(crate) fn update_from_state(&mut self, state: &State) {
@@ -222,6 +227,12 @@ pub(crate) enum StatusMessage {
         added: usize,
         total: usize,
     },
+}
+
+impl StatusMessage {
+    pub fn is_err(&self) -> bool {
+        matches!(self, StatusMessage::Error(_))
+    }
 }
 
 impl fmt::Display for StatusMessage {
