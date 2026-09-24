@@ -57,11 +57,9 @@ impl Model {
         self.hash = hasher.finish();
     }
 
-    /// The model's hash on its own.
+    /// The model's hash on its own, as [`Model::finish`] last worked it out.
     pub fn get_hash(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
-        hasher.finish()
+        self.hash
     }
 
     /// Everything the model holds, for [`Model::finish`].
@@ -136,12 +134,7 @@ impl Event {
     }
 
     pub(super) fn message(&self) -> Option<String> {
-        self.fields
-            .as_ref()
-            .ok()?
-            .iter()
-            .find(|(f, _)| f == "message")
-            .and_then(|(_, v)| Some(v.string()?.to_owned()))
+        Some(self.field("message")?.string()?.to_owned())
     }
 }
 

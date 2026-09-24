@@ -1,7 +1,5 @@
 use std::cmp::Ordering;
 
-use jiff::Timestamp;
-
 use crate::{
     cmd::{
         Column,
@@ -11,7 +9,7 @@ use crate::{
     data::{
         display::{ColumnValue, field_value},
         json::Level,
-        model::{Event, Model, Thread, parse_timestamp},
+        model::{Event, Model, parse_timestamp},
     },
     session::State,
 };
@@ -195,11 +193,11 @@ fn matches(model: &Model, event: &Event, predicate: &Predicate) -> bool {
 
 /// What an operand is worth for an event: what the column holds, or what
 /// the literal says.
-fn atom_value(model: &Model, atom: &Atom, event: &Event) -> Option<Operand> {
+fn atom_value(model: &Model, atom: &Atom, event: &Event) -> Option<ColumnValue> {
     match atom {
-        Atom::Column(column) => column.value(event, model).map(Operand::from),
-        Atom::Number(number) => Some(Operand::Number(*number)),
-        Atom::String(string) => Some(Operand::String(string.clone())),
+        Atom::Column(column) => column.value(event, model),
+        Atom::Number(number) => Some(ColumnValue::Number(*number)),
+        Atom::String(string) => Some(ColumnValue::String(string.clone())),
     }
 }
 
@@ -214,30 +212,9 @@ fn atom_text(model: &Model, atom: &Atom, event: &Event) -> Option<String> {
     }
 }
 
-/// One side of a comparison in a filter: what a column holds for an event, or
-/// what a literal says. Not [`Value`], which is what a field holds.
-#[derive(Debug, Clone, PartialEq)]
-enum Operand {
-    Timestamp(Timestamp),
-    String(String),
-    Level(Level),
-    Number(f64),
-    Thread(Thread),
-}
-
-impl From<ColumnValue> for Operand {
-    fn from(value: ColumnValue) -> Operand {
-        match value {
-            ColumnValue::Timestamp(timestamp) => Operand::Timestamp(timestamp),
-            ColumnValue::String(string) => Operand::String(string),
-            ColumnValue::Level(level) => Operand::Level(level),
-            ColumnValue::Number(number) => Operand::Number(number),
-            ColumnValue::Thread(thread) => Operand::Thread(thread),
-        }
-    }
-}
-
-impl Operand {
+/// A column value as one side of a comparison in a filter, where it is also
+/// what a literal says.
+impl ColumnValue {
     /// How two values compare, or `None` when they do not compare at all.
     ///
     /// A filter is typed as text, so the text is read as whatever it is being
@@ -245,29 +222,17 @@ impl Operand {
     /// the useful shapes, and both would be false if a string only ever
     /// compared with a string. A number and a string are left apart, so that
     /// quoting a number means something.
-    fn compare(&self, other: &Operand) -> Option<Ordering> {
+    fn compare(&self, other: &ColumnValue) -> Option<Ordering> {
         match (self, other) {
-            (Operand::Timestamp(lhs), Operand::Timestamp(rhs)) => lhs.partial_cmp(rhs),
-            (Operand::String(lhs), Operand::String(rhs)) => lhs.partial_cmp(rhs),
-            (Operand::Level(lhs), Operand::Level(rhs)) => lhs.partial_cmp(rhs),
-            (Operand::Number(lhs), Operand::Number(rhs)) => lhs.partial_cmp(rhs),
-            (Operand::Level(level), Operand::String(text))
-            | (Operand::String(text), Operand::Level(level)) => {
-                let read = text.parse::<Level>().ok()?;
-                // The text is on whichever side it was typed, so which way
-                // round the comparison reads depends on that.
-                match self {
-                    Operand::Level(_) => level.partial_cmp(&read),
-                    _ => read.partial_cmp(level),
-                }
+            (ColumnValue::Timestamp(lhs), ColumnValue::Timestamp(rhs)) => lhs.partial_cmp(rhs),
+            (ColumnValue::String(lhs), ColumnValue::String(rhs)) => lhs.partial_cmp(rhs),
+            (ColumnValue::Level(lhs), ColumnValue::Level(rhs)) => lhs.partial_cmp(rhs),
+            (ColumnValue::Number(lhs), ColumnValue::Number(rhs)) => lhs.partial_cmp(rhs),
+            (ColumnValue::Level(level), ColumnValue::String(text)) => {
+                level.partial_cmp(&text.parse::<Level>().ok()?)
             }
-            (Operand::Timestamp(timestamp), Operand::String(text))
-            | (Operand::String(text), Operand::Timestamp(timestamp)) => {
-                let read = parse_timestamp(text)?;
-                match self {
-                    Operand::Timestamp(_) => timestamp.partial_cmp(&read),
-                    _ => read.partial_cmp(timestamp),
-                }
+            (ColumnValue::Timestamp(timestamp), ColumnValue::String(text)) => {
+                timestamp.partial_cmp(&parse_timestamp(text)?)
             }
             // `thread` is whichever half of the thread it is asked about: a
             // number is compared with the id and text with the name, so
@@ -275,25 +240,21 @@ impl Operand {
             // like. A thread missing the half being asked about compares with
             // nothing, and so fails the test the way an empty column does --
             // `thread == 2` is not true of the thread named `2`.
-            (Operand::Thread(thread), Operand::Number(number))
-            | (Operand::Number(number), Operand::Thread(thread)) => {
-                let id = thread.id? as f64;
-                match self {
-                    Operand::Thread(_) => id.partial_cmp(number),
-                    _ => number.partial_cmp(&id),
-                }
+            (ColumnValue::Thread(thread), ColumnValue::Number(number)) => {
+                (thread.id? as f64).partial_cmp(number)
             }
-            (Operand::Thread(thread), Operand::String(text))
-            | (Operand::String(text), Operand::Thread(thread)) => {
-                let name = thread.name.as_deref()?;
-                match self {
-                    Operand::Thread(_) => Some(Ord::cmp(name, text.as_str())),
-                    _ => Some(Ord::cmp(text.as_str(), name)),
-                }
+            (ColumnValue::Thread(thread), ColumnValue::String(text)) => {
+                Some(Ord::cmp(thread.name.as_deref()?, text.as_str()))
             }
             // Two threads compare as the model orders them, by id and then by
             // name.
-            (Operand::Thread(lhs), Operand::Thread(rhs)) => lhs.partial_cmp(rhs),
+            (ColumnValue::Thread(lhs), ColumnValue::Thread(rhs)) => lhs.partial_cmp(rhs),
+            // The same comparisons with the text or the number typed on the
+            // left, which read the other way round.
+            (
+                ColumnValue::String(_) | ColumnValue::Number(_),
+                ColumnValue::Level(_) | ColumnValue::Timestamp(_) | ColumnValue::Thread(_),
+            ) => other.compare(self).map(Ordering::reverse),
             _ => None,
         }
     }

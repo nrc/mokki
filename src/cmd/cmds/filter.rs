@@ -38,7 +38,8 @@ impl Command {
         Command {
             name: "filter",
             aliases: &[],
-            help: "Filter the displayed events.
+            help: concat!(
+                "Filter the displayed events.
 
 PREDICATE: logical predicate for filtering events. If the predicate evaluates to true, the event is retained.
 
@@ -55,26 +56,14 @@ Where COL is the name of a column -- or `field(NAME)`, which is the field called
 
 An atomic COL is true if there is any value in that column for an event.
 
-Available columns:
-  - `date`
-  - `time`
-  - `message`
-  - `span`
-  - `level`
-  - `target`
-  - `filename`
-  - `line`
-  - `thread_name`
-  - `thread_id`
-  - `location` - `filename:line`
-  - `thread` - either `thread_name` or `thread_id`.
-  - `field(NAME)` - a custom field called NAME.
 ",
+                available_columns!()
+            ),
             signature: "filter [PREDICATE]",
             historic: true,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &filter,
-            complete_arg: &complete_arg,
+            exec: filter,
+            complete_arg,
         }
     }
 }

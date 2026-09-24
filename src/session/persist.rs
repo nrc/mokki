@@ -154,40 +154,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// A directory of its own for a test which writes files, thrown away with the
-/// test which made it.
-#[cfg(test)]
-pub(crate) struct TempDir(PathBuf);
-
-#[cfg(test)]
-impl TempDir {
-    pub(crate) fn new() -> TempDir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // Named for the process and counted within it, since tests run
-        // alongside each other and two sharing a directory would race.
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sawmill-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
-    }
-
-    pub(crate) fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-#[cfg(test)]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Serialize something by the way it prints, for the types whose `Display`
 /// impl is their spelling on a command line.
 fn serialize_display<T: fmt::Display, S: Serializer>(value: &T, s: S) -> Result<S::Ok, S::Error> {
@@ -251,6 +217,7 @@ mod tests {
     use super::*;
 
     use crate::{
+        TempDir,
         cmd::predicate::{Atom, Predicate},
         input::InputSource,
         session::{History, State, view::PersistedViewState, view::StatusMessage},

@@ -3,7 +3,7 @@ use std::{fmt, str::FromStr};
 use crate::{
     InputError, UserError,
     cmd::{
-        args::{ParsedArg, ParsedArgKind, escape_char, shown},
+        args::{ParsedArg, ParsedArgKind, push_escaped, shown},
         cmds::COMMANDS,
         parse::ParsedCmd,
     },
@@ -300,15 +300,7 @@ pub(crate) fn quote(text: &str, preferred: char) -> String {
 
     let mut result = String::with_capacity(text.len() + 2);
     result.push(quote);
-    for c in text.chars() {
-        match escape_char(c, Some(quote)) {
-            Some(e) => {
-                result.push('\\');
-                result.push(e);
-            }
-            None => result.push(c),
-        }
-    }
+    push_escaped(&mut result, text, Some(quote));
     result.push(quote);
 
     result
@@ -374,12 +366,11 @@ fn squeeze(text: &str) -> String {
 /// A command which fails need not undo what it did to the state or the view
 /// state, which the session puts back as they were before the line; anything
 /// else it must leave alone until it knows the line will run.
-pub type CmdFn = &'static dyn Fn(&mut Session, Vec<ParsedArg>) -> Result<(), UserError>;
+pub type CmdFn = fn(&mut Session, Vec<ParsedArg>) -> Result<(), UserError>;
 
 /// What a command offers for an argument being typed: given the model and the
 /// input, which argument it is, and what has been typed of it.
-pub type CompleteFn =
-    &'static dyn Fn(&Model, &InputSource, usize, Option<&ParsedArg>) -> Completion;
+pub type CompleteFn = fn(&Model, &InputSource, usize, Option<&ParsedArg>) -> Completion;
 
 pub struct Command {
     name: &'static str,

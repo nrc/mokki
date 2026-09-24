@@ -15,8 +15,8 @@ impl Command {
             signature: "stdout",
             historic: true,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &stdout,
-            complete_arg: &super::no_args_complete,
+            exec: stdout,
+            complete_arg: super::no_args_complete,
         }
     }
 }

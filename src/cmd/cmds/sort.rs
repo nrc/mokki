@@ -16,7 +16,8 @@ impl Command {
         Command {
             name: "sort",
             aliases: &[],
-            help: "Define the sort order of events.
+            help: concat!(
+                "Define the sort order of events.
 
 COL: the name of a column.
 
@@ -26,26 +27,14 @@ Use `+` to indicate ascending order (the default) and `-` to indicate descending
 
 Use `!` after a column name to filter out rows where the column is missing.
 
-Available columns:
-  - `date`
-  - `time`
-  - `message`
-  - `span`
-  - `level`
-  - `target`
-  - `filename`
-  - `line`
-  - `thread_name`
-  - `thread_id`
-  - `location` - `filename:line`
-  - `thread` - either `thread_name` or `thread_id`.
-  - `field(NAME)` - a custom field called NAME.
-  ",
+",
+                available_columns!()
+            ),
             signature: "sort [[+|-]?COL[!]? | ([+|-]?COL[!]?,*)]",
             historic: true,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &sort,
-            complete_arg: &complete_arg,
+            exec: sort,
+            complete_arg,
         }
     }
 }
@@ -72,17 +61,13 @@ fn complete_arg(
         // A call reaches here while its `(` is still open, the same way a
         // group does: `sort -f(co` is a field name being typed.
         Some(ParsedArgKind::Call(name, args)) => {
-            let names = super::complete_field_call(model, name, args);
-            return match names.is_empty() {
-                true => Completion::None,
-                false => Completion::Suggestions(names),
-            };
+            return super::complete_field_call(model, name, args).into();
         }
         None => "",
         _ => return Completion::None,
     };
 
-    let candidates = if arg.is_empty() {
+    let candidates: Vec<String> = if arg.is_empty() {
         // The forms an argument can take, as well as the names: `(` opens a
         // set and a sign turns one column around, and neither is reachable
         // from a bare name.
@@ -94,11 +79,7 @@ fn complete_arg(
         column_candidates(arg)
     };
 
-    if candidates.is_empty() {
-        Completion::None
-    } else {
-        Completion::Suggestions(candidates)
-    }
+    candidates.into()
 }
 
 /// The column names a word could be finished as, with its sign carried along:

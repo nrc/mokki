@@ -46,8 +46,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::data::display::{self, Data};
 use crate::session::{
-    Key, KeyPress, Selection, Session, SidebarOverflow, SidebarScroll, Status, View, ViewState,
-    ViewWaker,
+    Key, KeyPress, Scroll, Selection, Session, SidebarOverflow, Status, View, ViewState, ViewWaker,
 };
 
 mod prompt;
@@ -231,8 +230,6 @@ pub struct Tui {
 struct Shown {
     /// The main panel's text.
     content: display::Data,
-    /// The status bar's border label.
-    status_title: String,
     /// The status bar's text, as the status itself rather than as lines.
     /// Always there, unlike the side bar's: the bar is drawn whether or not it
     /// has anything to say. Kept as the status because only `draw` knows how
@@ -261,7 +258,6 @@ impl Shown {
     fn new(state: &ViewState) -> Shown {
         Shown {
             content: state.content.clone(),
-            status_title: state.status.title(),
             status: state.status.clone(),
             side_bar: state.side_bar.as_deref().map(|side_bar| SideBar {
                 title: side_bar.title(),
@@ -358,18 +354,6 @@ impl Focus {
             &[Focus::Main, Focus::Input]
         }
     }
-}
-
-/// How far one press of a scrolling key moves the main panel.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Scroll {
-    Up,
-    Down,
-    /// A whole panel's worth of rows, so that the row after the last one on
-    /// show becomes the first: nothing is stepped over, and nothing is read
-    /// twice.
-    PageUp,
-    PageDown,
 }
 
 impl Tui {
@@ -559,7 +543,7 @@ impl Tui {
         // three lines the bar is tall, so wrapping a long one would push the
         // lines below it off the bar altogether. A line too wide for the
         // screen is truncated instead.
-        let block = panel_block().title(shown.status_title.as_str());
+        let block = panel_block().title(shown.status.title());
         let text = self.status_text(&shown.status, block.inner(screen.status_bar).width);
         frame.render_widget(Paragraph::new(text).block(block), screen.status_bar);
         self.draw_main(frame, screen.main_panel, &shown.content);
@@ -713,28 +697,8 @@ impl Tui {
 
     /// Move the main panel up or down, as far as the table allows.
     fn scroll_main(&mut self, by: Scroll) {
-        // A page is what the last frame had room for; a panel too short for
-        // even one row still moves by one, or the keys would do nothing at all.
-        let visible = usize::from(self.body_height.get()).max(1);
-        let (down, step) = match by {
-            Scroll::Up => (false, 1),
-            Scroll::Down => (true, 1),
-            Scroll::PageUp => (false, visible),
-            Scroll::PageDown => (true, visible),
-        };
-
-        if !down {
-            self.scroll = self.scroll.saturating_sub(step);
-            return;
-        }
-
-        // Down stops with the last row at the foot of the panel: scrolling on
-        // into rows which are not there would only empty the panel.
         let rows = self.shown.borrow().rows();
-        self.scroll = self
-            .scroll
-            .saturating_add(step)
-            .min(rows.saturating_sub(visible));
+        self.scroll = scrolled(self.scroll, by, self.body_height.get(), rows);
     }
 
     /// Move the side panel by one step of whatever the side bar's controller
@@ -743,33 +707,10 @@ impl Tui {
     /// The controller says which way and how far in its own terms; how far
     /// that is in lines, and whether there are any to move through, is known
     /// only here -- the text is wrapped and the panel measured while drawing.
-    fn scroll_side(&self, by: SidebarScroll) {
+    fn scroll_side(&self, by: Scroll) {
         let (lines, height) = self.side_extent.get();
-        // A page is what the last frame had room for; a panel too short for
-        // even one line still moves by one, or the key would do nothing at all.
-        let page = usize::from(height).max(1);
-        let (down, step) = match by {
-            SidebarScroll::Up => (false, 1),
-            SidebarScroll::Down => (true, 1),
-            SidebarScroll::PageUp => (false, page),
-            SidebarScroll::PageDown => (true, page),
-        };
-
-        if !down {
-            self.scroll_side
-                .set(self.scroll_side.get().saturating_sub(step));
-            return;
-        }
-
-        // Down stops with the last line at the foot of the panel, as the main
-        // panel's does: scrolling on into lines which are not there would only
-        // empty the panel.
-        self.scroll_side.set(
-            self.scroll_side
-                .get()
-                .saturating_add(step)
-                .min(lines.saturating_sub(usize::from(height))),
-        );
+        self.scroll_side
+            .set(scrolled(self.scroll_side.get(), by, height, lines));
     }
 
     fn handle_event(&mut self, event: Event) {
@@ -901,6 +842,23 @@ impl Tui {
     }
 }
 
+/// Where a panel's first row is after one step of `by`, from `offset`.
+///
+/// `height` is how many rows the last frame had room for, which is what a page
+/// is; a panel too short for even one row still moves by one, or the keys
+/// would do nothing at all. Down stops with the last of the `total` rows at the
+/// foot of the panel: scrolling on into rows which are not there would only
+/// empty it.
+fn scrolled(offset: usize, by: Scroll, height: u16, total: usize) -> usize {
+    let page = usize::from(height).max(1);
+    match by {
+        Scroll::Up => offset.saturating_sub(1),
+        Scroll::PageUp => offset.saturating_sub(page),
+        Scroll::Down => offset.saturating_add(1).min(total.saturating_sub(page)),
+        Scroll::PageDown => offset.saturating_add(page).min(total.saturating_sub(page)),
+    }
+}
+
 /// The side panel's text as lines, with the selected row's columns picked out.
 ///
 /// The columns are counted in characters of the line as the side bar wrote it,
@@ -947,7 +905,7 @@ impl View for Tui {
         Some(Arc::clone(&self.woken) as Arc<dyn ViewWaker>)
     }
 
-    fn scroll_sidebar(&self, by: SidebarScroll) {
+    fn scroll_sidebar(&self, by: Scroll) {
         self.scroll_side(by);
     }
 
@@ -1151,10 +1109,10 @@ mod tests {
         fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
             self.keys.lock().unwrap().push(key);
             let by = match key.key {
-                Key::Up => SidebarScroll::Up,
-                Key::Down => SidebarScroll::Down,
-                Key::PageUp => SidebarScroll::PageUp,
-                Key::PageDown => SidebarScroll::PageDown,
+                Key::Up => Scroll::Up,
+                Key::Down => Scroll::Down,
+                Key::PageUp => Scroll::PageUp,
+                Key::PageDown => Scroll::PageDown,
                 _ => return,
             };
             view.scroll_sidebar(by);

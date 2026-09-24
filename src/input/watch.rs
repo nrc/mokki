@@ -108,10 +108,10 @@ fn is_watched(path: &Path, names: &HashSet<OsString>) -> bool {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::*;
+    use crate::TempDir;
 
     /// How long a test waits for a change to arrive.
     ///
@@ -123,32 +123,6 @@ mod tests {
     /// How long a test waits before deciding nothing is coming. Shorter than
     /// [`PATIENCE`] on purpose: every such test spends the whole of it.
     const IMPATIENCE: Duration = Duration::from_millis(500);
-
-    /// A directory of this test's own, removed when it goes out of scope.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> TempDir {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("sawmill-watch-test-{}-{n}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            TempDir(path)
-        }
-
-        fn write(&self, name: &str, contents: &str) -> PathBuf {
-            let path = self.0.join(name);
-            fs::write(&path, contents).unwrap();
-            path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn a_file_which_is_written_to_is_reported() {

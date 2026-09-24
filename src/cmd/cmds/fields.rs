@@ -24,8 +24,8 @@ The displayed list of names are the legal inputs to the `field` helper.
             signature: "fields [FILTER]?",
             historic: false,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &fields,
-            complete_arg: &complete_arg,
+            exec: fields,
+            complete_arg,
         }
     }
 }

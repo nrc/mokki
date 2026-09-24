@@ -24,8 +24,8 @@ COMMAND: a command to provide detailed help for",
             signature: "help [COMMAND]",
             historic: false,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &show_help,
-            complete_arg: &complete_arg,
+            exec: show_help,
+            complete_arg,
         }
     }
 }
@@ -140,13 +140,13 @@ mod tests {
         cmd::cmds::exec_args,
         data::model::Model,
         input::InputSource,
-        session::{Key, KeyPress, Session, SidebarController, SidebarScroll, View, ViewState},
+        session::{Key, KeyPress, Scroll, Session, SidebarController, View, ViewState},
     };
 
     /// A view which records what the side bar asks it to scroll, so that a
     /// controller can be pressed without a terminal.
     #[derive(Default)]
-    struct Recorder(RefCell<Vec<SidebarScroll>>);
+    struct Recorder(RefCell<Vec<Scroll>>);
 
     impl View for Recorder {
         fn invalidate(&self, _state: &ViewState) {}
@@ -155,14 +155,14 @@ mod tests {
             Ok(())
         }
 
-        fn scroll_sidebar(&self, by: SidebarScroll) {
+        fn scroll_sidebar(&self, by: Scroll) {
             self.0.borrow_mut().push(by);
         }
     }
 
     /// Press a key on a help side bar, and give back what it asked the view
     /// for.
-    fn press(key: Key) -> Vec<SidebarScroll> {
+    fn press(key: Key) -> Vec<Scroll> {
         let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Recorder::default();
         help_sidebar(HELP_TEXT.clone()).on_press(
@@ -234,10 +234,10 @@ mod tests {
 
     #[test]
     fn the_keys_which_move_a_page_move_the_help_text() {
-        assert_eq!(press(Key::Up), [SidebarScroll::Up]);
-        assert_eq!(press(Key::Down), [SidebarScroll::Down]);
-        assert_eq!(press(Key::PageUp), [SidebarScroll::PageUp]);
-        assert_eq!(press(Key::PageDown), [SidebarScroll::PageDown]);
+        assert_eq!(press(Key::Up), [Scroll::Up]);
+        assert_eq!(press(Key::Down), [Scroll::Down]);
+        assert_eq!(press(Key::PageUp), [Scroll::PageUp]);
+        assert_eq!(press(Key::PageDown), [Scroll::PageDown]);
     }
 
     #[test]

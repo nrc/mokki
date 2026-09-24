@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::cmd::args::{ParsedArg, shift_positions};
+use crate::cmd::args::{ParsedArg, narrow, shift_positions};
 
 #[derive(Debug, errare::Error)]
 pub enum Error {
@@ -179,15 +179,6 @@ impl InputError {
         self.position = self.position.saturating_add(narrow(offset));
         self
     }
-}
-
-/// A position or a length as the error stores it.
-///
-/// Saturating rather than wrapping: a line which overflows this has no caret
-/// worth drawing anyway, and the last column is a better wrong answer than the
-/// first one.
-fn narrow(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// Only the span and the message: the suggestions are a line of their own

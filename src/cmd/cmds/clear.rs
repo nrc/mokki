@@ -13,8 +13,8 @@ impl Command {
             signature: "clear",
             historic: false,
             shorthand: crate::cmd::Shorthand::None,
-            exec: &clear,
-            complete_arg: &super::no_args_complete,
+            exec: clear,
+            complete_arg: super::no_args_complete,
         }
     }
 }

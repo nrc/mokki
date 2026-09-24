@@ -31,12 +31,12 @@ pub enum ParsedArgKind {
     Call(Atom, Vec<ParsedArg>),
 }
 
-/// A position or an offset in the line, as an argument stores it.
+/// A position or an offset in the line, as an argument or an error stores it.
 ///
 /// Saturating rather than wrapping: a line long enough to overflow this is a
 /// line nobody typed, and the last character is a better wrong answer than the
 /// first.
-fn narrow(index: usize) -> u32 {
+pub(crate) fn narrow(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
@@ -355,7 +355,7 @@ pub(super) fn unescape(c: char) -> Option<char> {
 /// typed. The quote which is not in use stands for itself, which is what lets
 /// `"it's"` be written without an escape; `None` is for text which is not
 /// being quoted at all, where neither kind needs one.
-pub(super) fn escape_char(c: char, quote: Option<char>) -> Option<char> {
+fn escape_char(c: char, quote: Option<char>) -> Option<char> {
     match c {
         '\\' => Some('\\'),
         '\n' => Some('n'),
@@ -376,17 +376,22 @@ pub(super) fn escape_char(c: char, quote: Option<char>) -> Option<char> {
 /// put half the sentence somewhere the user is not looking.
 pub(super) fn shown(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
+    push_escaped(&mut result, text, None);
+    result
+}
+
+/// Write `text` onto the end of `out`, with a backslash in front of each
+/// character which needs one inside `quote`; see [`escape_char`].
+pub(super) fn push_escaped(out: &mut String, text: &str, quote: Option<char>) {
     for c in text.chars() {
-        match escape_char(c, None) {
+        match escape_char(c, quote) {
             Some(e) => {
-                result.push('\\');
-                result.push(e);
+                out.push('\\');
+                out.push(e);
             }
-            None => result.push(c),
+            None => out.push(c),
         }
     }
-
-    result
 }
 
 /// The characters a word is spelled with. `_` is one of them so that a name

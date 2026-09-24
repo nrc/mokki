@@ -13,8 +13,8 @@ impl Command {
             signature: "exit",
             historic: false,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &exit,
-            complete_arg: &super::no_args_complete,
+            exec: exit,
+            complete_arg: super::no_args_complete,
         }
     }
 }

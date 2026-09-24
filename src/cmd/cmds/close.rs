@@ -29,8 +29,8 @@ FILE: a file which is open; uses quotes for a path with a `/` in it.
             signature: "close [FILE+ | all]",
             historic: false,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &close,
-            complete_arg: &complete_arg,
+            exec: close,
+            complete_arg,
         }
     }
 }
@@ -130,16 +130,12 @@ fn complete_arg(
         Some(_) => return Completion::None,
     };
 
-    let suggestions: Vec<String> = files
+    files
         .iter()
         .filter(|f| f.display().to_string().starts_with(typed))
         .map(|f| format!("{} ", typed_path(f)))
-        .collect();
-    if suggestions.is_empty() {
-        Completion::None
-    } else {
-        Completion::Suggestions(suggestions)
-    }
+        .collect::<Vec<_>>()
+        .into()
 }
 
 #[cfg(test)]
@@ -147,10 +143,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::cmd::{
-        args::parse_args,
-        cmds::{TempDir, exec},
-    };
+    use crate::TempDir;
+    use crate::cmd::{args::parse_args, cmds::exec};
 
     /// Files named but not made: what is open is what the session was told
     /// to read, whether or not there was anything there to read.
@@ -174,7 +168,11 @@ mod tests {
         // Files which are there, since the ones left open are read again, and
         // one which could not be read would be said over what `close` says.
         let dir = TempDir::new();
-        let (a, b, c) = (dir.file("a.log"), dir.file("b.log"), dir.file("c.log"));
+        let (a, b, c) = (
+            dir.write("a.log", ""),
+            dir.write("b.log", ""),
+            dir.write("c.log", ""),
+        );
         let source = InputSource::Files(vec![a.clone(), b.clone(), c.clone()]);
 
         let args = format!("'{}' '{}'", a.display(), c.display());

@@ -133,6 +133,15 @@ impl ViewState {
         self.sidebar_hidden = true;
         self.status.message = StatusMessage::None;
     }
+
+    /// Put back a side bar which was taken out of here while something ran --
+    /// unless that something has shown another side bar or hidden this one,
+    /// which is either way the user moving on from it.
+    pub(crate) fn put_back_sidebar(&mut self, side_bar: Option<Box<dyn SidebarController>>) {
+        if self.side_bar.is_none() && !self.sidebar_hidden {
+            self.side_bar = side_bar;
+        }
+    }
 }
 
 /// The message which goes with what is being shown: a command's own answer,
@@ -324,7 +333,7 @@ pub trait View {
     /// holding.
     ///
     /// Does nothing by default, for the views with nowhere to show a side bar.
-    fn scroll_sidebar(&self, by: SidebarScroll) {
+    fn scroll_sidebar(&self, by: Scroll) {
         let _ = by;
     }
 
@@ -352,14 +361,18 @@ pub trait ViewWaker: Send + Sync {
     fn wake(&self);
 }
 
-/// One step of the side bar's scroll, in the units the view moves it by.
+/// One step of a panel's scroll, in the units the view moves it by: the main
+/// panel's under its own keys, and the side bar's when its controller asks.
 ///
 /// A page is however much the view has room for, which the controller asking
 /// for one does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarScroll {
+pub enum Scroll {
     Up,
     Down,
+    /// A whole panel's worth of rows, so that the row after the last one on
+    /// show becomes the first: nothing is stepped over, and nothing is read
+    /// twice.
     PageUp,
     PageDown,
 }

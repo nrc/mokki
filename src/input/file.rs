@@ -107,9 +107,9 @@ impl Input for FileInput {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::TempDir;
 
     const LINES: &str = concat!(
         r#"{"timestamp":"2026-08-24T07:04:38.360761Z","level":"INFO","fields":{"message":"one"}}"#,
@@ -127,32 +127,6 @@ mod tests {
             panic!("a refresh reports its problems together: {error:?}");
         };
         errors.iter().map(Error::to_string).collect()
-    }
-
-    /// A directory of this test's own, removed when it goes out of scope.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> TempDir {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("sawmill-file-test-{}-{n}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            TempDir(path)
-        }
-
-        fn write(&self, name: &str, contents: &str) -> PathBuf {
-            let path = self.0.join(name);
-            fs::write(&path, contents).unwrap();
-            path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 
     #[test]

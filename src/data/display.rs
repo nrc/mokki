@@ -46,15 +46,6 @@ struct CachedData {
     hash: u64,
 }
 
-impl CachedData {
-    fn new(data: Data, model: &Model, state: &State) -> Self {
-        CachedData {
-            data,
-            hash: hash(model, state),
-        }
-    }
-}
-
 /// How many renderings are kept. Small enough that walking the whole of it is
 /// nothing beside rendering even once, so the cache is a list and no more.
 const CACHE_SIZE: usize = 32;
@@ -113,7 +104,10 @@ impl Cache {
         }
 
         let data = render(model, state);
-        self.insert(CachedData::new(data.clone(), model, state));
+        self.insert(CachedData {
+            data: data.clone(),
+            hash,
+        });
         data
     }
 }
@@ -296,7 +290,7 @@ impl Column {
                 })
             }),
             // The thread itself, for the comparisons which read whichever
-            // half of it they are asked about; see `Operand::compare`. An
+            // half of it they are asked about; see `ColumnValue::compare`. An
             // event whose thread has neither half -- an id the formatter
             // spelled in a way `parse_thread_id` does not read, and no name
             // -- has nothing here, so `thread` is true exactly when one of

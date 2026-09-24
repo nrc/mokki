@@ -15,8 +15,8 @@ impl Command {
             signature: "target",
             historic: true,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &target,
-            complete_arg: &super::no_args_complete,
+            exec: target,
+            complete_arg: super::no_args_complete,
         }
     }
 }

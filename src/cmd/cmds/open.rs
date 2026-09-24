@@ -28,10 +28,10 @@ instead.",
             // session is reading now.
             historic: false,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &open,
+            exec: open,
             // Nothing to offer: the files which could be opened are every file
             // there is.
-            complete_arg: &super::no_args_complete,
+            complete_arg: super::no_args_complete,
         }
     }
 }
@@ -87,10 +87,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::{
-        cmd::cmds::{TempDir, exec},
-        data::model::Model,
-    };
+    use crate::TempDir;
+    use crate::{cmd::cmds::exec, data::model::Model};
 
     /// `open` with `args` in a session reading `source`: what the session is
     /// reading afterwards, and what the line says in the status bar.
@@ -115,7 +113,11 @@ mod tests {
     #[test]
     fn open_adds_the_files_to_those_already_open() {
         let dir = TempDir::new();
-        let (a, b, c) = (dir.file("a.log"), dir.file("b.log"), dir.file("c.log"));
+        let (a, b, c) = (
+            dir.write("a.log", ""),
+            dir.write("b.log", ""),
+            dir.write("c.log", ""),
+        );
 
         let (input, message) = open(InputSource::Files(vec![a.clone()]), &line(&[&b, &c])).unwrap();
         assert_eq!(input, InputSource::Files(vec![a, b.clone(), c.clone()]));
@@ -125,7 +127,7 @@ mod tests {
     #[test]
     fn open_with_nothing_read_yet_reads_the_files() {
         let dir = TempDir::new();
-        let a = dir.file("a.log");
+        let a = dir.write("a.log", "");
 
         let (input, message) = open(InputSource::None, &line(&[&a])).unwrap();
         assert_eq!(input, InputSource::Files(vec![a.clone()]));
@@ -138,7 +140,7 @@ mod tests {
         // the command goes -- and the message says so, since the user did not
         // ask for it by name.
         let dir = TempDir::new();
-        let a = dir.file("a.log");
+        let a = dir.write("a.log", "");
 
         let (input, message) = open(
             InputSource::CommandLine("cargo run".to_owned()),
@@ -166,7 +168,7 @@ mod tests {
         // Nothing is opened, not even the file which is there: a line which
         // does not run changes nothing.
         let dir = TempDir::new();
-        let a = dir.file("a.log");
+        let a = dir.write("a.log", "");
         let missing = dir.0.join("missing.log");
 
         let e = open(InputSource::None, &line(&[&a, &missing])).unwrap_err();
@@ -198,7 +200,7 @@ mod tests {
     fn a_file_which_is_already_open_is_an_error() {
         // It would be read twice, and every event in it shown twice.
         let dir = TempDir::new();
-        let a = dir.file("a.log");
+        let a = dir.write("a.log", "");
 
         let e = open(InputSource::Files(vec![a.clone()]), &line(&[&a])).unwrap_err();
         assert_eq!(e.message(), format!("`{}` is already open", a.display()));
@@ -213,7 +215,7 @@ mod tests {
     #[test]
     fn a_file_named_twice_in_one_line_is_an_error() {
         let dir = TempDir::new();
-        let a = dir.file("a.log");
+        let a = dir.write("a.log", "");
 
         let e = open(InputSource::None, &line(&[&a, &a])).unwrap_err();
         assert_eq!(e.message(), format!("`{}` is already open", a.display()));

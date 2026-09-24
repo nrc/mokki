@@ -37,7 +37,7 @@ mod view;
 
 pub use history::History;
 pub use view::{
-    Key, KeyPress, Selection, SidebarOverflow, SidebarScroll, Status, View, ViewState, ViewWaker,
+    Key, KeyPress, Scroll, Selection, SidebarOverflow, Status, View, ViewState, ViewWaker,
 };
 
 use view::StatusMessage;
@@ -293,11 +293,7 @@ impl Session {
         };
         self.view_state.sidebar_hidden = false;
         controller.on_press(key, self, view);
-        // Back it goes, unless the press has shown another side bar or closed
-        // this one: either way the user has moved on from it.
-        if self.view_state.side_bar.is_none() && !self.view_state.sidebar_hidden {
-            self.view_state.side_bar = Some(controller);
-        }
+        self.view_state.put_back_sidebar(Some(controller));
         // The press may have changed the session under it, and a side bar put
         // up by one is filled in for the first time here.
         self.refresh_sidebar(view);
@@ -410,9 +406,7 @@ impl Session {
         match reloaded {
             Reloaded::Whole(model) => self.model = model,
             Reloaded::Added(events) => {
-                for event in &events {
-                    self.model.push(event);
-                }
+                self.model.extend(events);
                 // Nothing else keeps the model's stored hash up to date, and
                 // the render cache is read against it; see [`Model::finish`].
                 self.model.finish();
@@ -433,13 +427,7 @@ impl Session {
                 total,
             }
         } else {
-            StatusMessage::Error(
-                errors
-                    .iter()
-                    .map(Error::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            )
+            StatusMessage::Error(joined(&errors))
         };
         // After the message, which `set_content` keeps unless the table has
         // come out empty -- in which case saying so wins. The state is
@@ -504,13 +492,7 @@ impl Session {
         self.view_state.status.set_source(source);
         self.view_state.status.watching = self.is_watching();
         if !errors.is_empty() {
-            self.view_state.status.message = StatusMessage::Error(
-                errors
-                    .iter()
-                    .map(Error::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            );
+            self.view_state.status.message = StatusMessage::Error(joined(&errors));
         }
     }
 
@@ -604,10 +586,7 @@ impl Session {
         // 0 is not a frame but the state the walk started from, which is what
         // ending the walk puts back.
         if number == 0 {
-            self.history.reset();
-            if let Some(snapshot) = self.entry_zero.take() {
-                self.show(snapshot);
-            }
+            self.end_walk();
             return Ok(());
         }
 
@@ -634,10 +613,23 @@ impl Session {
     }
 
     pub fn history_reset(&mut self, view: &dyn View) {
-        self.history.reset();
-        if let Some(snapshot) = self.entry_zero.take() {
-            self.show(snapshot);
+        if self.end_walk() {
             self.changed(view);
+        }
+    }
+
+    /// Stop walking the history, putting back entry 0 if a walk was going on.
+    ///
+    /// Returns whether there was a walk to end, which is whether anything on
+    /// the screen has moved. Nothing is saved or redrawn.
+    fn end_walk(&mut self) -> bool {
+        self.history.reset();
+        match self.entry_zero.take() {
+            Some(snapshot) => {
+                self.show(snapshot);
+                true
+            }
+            None => false,
         }
     }
 
@@ -796,12 +788,7 @@ impl Session {
 
         match (cmd.exec())(self, command.args) {
             Ok(()) => {
-                // Unless the command has put up a side bar of its own or
-                // closed this one, which is either way the user moving on
-                // from it.
-                if self.view_state.side_bar.is_none() && !self.view_state.sidebar_hidden {
-                    self.view_state.side_bar = side_bar;
-                }
+                self.view_state.put_back_sidebar(side_bar);
                 self.view_state.status.update_from_state(&self.state);
                 self.view_state
                     .set_content(self.render_cache.render(&self.model, &self.state));
@@ -926,6 +913,15 @@ impl Session {
     }
 }
 
+/// Several problems as the one message the status bar has room for.
+fn joined(errors: &[Error]) -> String {
+    errors
+        .iter()
+        .map(Error::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Read everything the input has for us into a fresh [`Model`].
 ///
 /// Neither input blocks: files have been read whole by the time they get here,
@@ -933,13 +929,7 @@ impl Session {
 /// Either way this is only the model as it stands at startup -- events which
 /// arrive later come in through [`Input::refresh`].
 fn parse_input(input: &mut dyn Input) -> Model {
-    let mut model = Model::new();
-    for event in input.events() {
-        model.push(&event);
-    }
-    model.finish();
-
-    model
+    input.events().collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -947,6 +937,18 @@ pub enum Completion {
     None,
     Suggestions(Vec<String>),
     Placeholder(String, usize),
+}
+
+/// A list of suggestions, or [`Completion::None`] when the list is empty: a
+/// `Suggestions` with nothing in it would be a cycle through nothing.
+impl From<Vec<String>> for Completion {
+    fn from(suggestions: Vec<String>) -> Completion {
+        if suggestions.is_empty() {
+            Completion::None
+        } else {
+            Completion::Suggestions(suggestions)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1349,7 +1351,7 @@ mod tests {
 
     /// A session which saves, and the directory it saves into -- which has to
     /// outlive it, since it takes its files with it when it is dropped.
-    fn saving_session(dir: &persist::TempDir) -> (Session, PathBuf) {
+    fn saving_session(dir: &crate::TempDir) -> (Session, PathBuf) {
         let path = dir.path("session.json");
         let session = Session::new(InputSource::None, Model::new(), Some(path.clone()));
         (session, path)
@@ -1922,7 +1924,7 @@ mod tests {
     /// so a session which never exits cleanly still has its work in it.
     #[test]
     fn a_command_writes_the_state_and_the_history() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (mut session, path) = saving_session(&dir);
         let view = Recorder::default();
 
@@ -1950,7 +1952,7 @@ mod tests {
     /// looking.
     #[test]
     fn a_walk_through_the_history_writes_entry_zero() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (mut session, path) = saving_session(&dir);
         let view = Recorder::default();
         session.handle_input("search one", &view);
@@ -1974,7 +1976,7 @@ mod tests {
     /// write: the frame it was given has already been taken back.
     #[test]
     fn a_failed_command_leaves_the_file_as_it_was() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (mut session, path) = saving_session(&dir);
         let view = Recorder::default();
         session.handle_input("search one", &view);
@@ -2005,7 +2007,7 @@ mod tests {
     /// doing, rather than the words a startup failure is printed in.
     #[test]
     fn a_session_which_cannot_be_saved_says_so_and_carries_on() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         // A directory where the session file should be: nothing else fails a
         // write as reliably on every platform the tests run on.
         let path = dir.path("session.json");
@@ -2037,7 +2039,7 @@ mod tests {
     /// knows about is no better than none.
     #[test]
     fn clear_backs_the_file_up_and_says_where() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (mut session, path) = saving_session(&dir);
         let view = Recorder::default();
         session.handle_input("search one", &view);
@@ -2069,7 +2071,7 @@ mod tests {
     /// one holding the work, since each `clear` starts again from nothing.
     #[test]
     fn a_second_clear_is_backed_up_beside_the_first() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (mut session, path) = saving_session(&dir);
         let view = Recorder::default();
         session.handle_input("search one", &view);
@@ -2100,7 +2102,7 @@ mod tests {
     /// nothing: a message naming a file which was not written would be a lie.
     #[test]
     fn clearing_an_unsaved_session_says_nothing_about_a_backup() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (mut session, path) = saving_session(&dir);
         let view = Recorder::default();
 
@@ -2162,7 +2164,7 @@ mod tests {
 
     #[test]
     fn a_saved_session_is_started_from_where_it_was_left() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let path = dir.path("session.json");
         let state = State {
             search: Some("one".to_owned()),
@@ -2191,7 +2193,7 @@ mod tests {
     /// only place left to tell them -- the TUI is about to take the terminal.
     #[test]
     fn a_named_session_file_which_cannot_be_read_is_reported() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let path = dir.path("session.json");
         std::fs::write(&path, "not a session").unwrap();
 
@@ -2216,7 +2218,7 @@ mod tests {
     /// so it is not something to say anything about.
     #[test]
     fn a_missing_session_file_nobody_named_is_not_reported() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         // The guessed name, in a directory with nothing in it: the options
         // hold no session file, and the working directory the guess would
         // otherwise point at may well hold a session of the user's own.
@@ -2236,7 +2238,7 @@ mod tests {
     /// saved one is only what to fall back on.
     #[test]
     fn the_input_the_user_named_wins_over_the_saved_one() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let path = dir.path("session.json");
         let log = dir.path("b.log");
         std::fs::write(&log, "").unwrap();
@@ -2254,7 +2256,7 @@ mod tests {
 
     #[test]
     fn the_saved_input_is_used_when_the_user_names_none() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let path = dir.path("session.json");
         let log = dir.path("a.log");
         std::fs::write(&log, "").unwrap();
@@ -2275,7 +2277,7 @@ mod tests {
     /// so the frame has to be read back out of the history.
     #[test]
     fn a_session_saved_mid_walk_comes_back_mid_walk() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let path = dir.path("session.json");
         let mut history = History::new(InputSource::None);
         // The state `search one` ran from, which is where the walk is looking.
@@ -2315,7 +2317,7 @@ mod tests {
     /// not being walked rather than turned down.
     #[test]
     fn a_walk_pointing_at_no_frame_is_read_as_no_walk() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let path = dir.path("session.json");
         let json = std::fs::read_to_string({
             save(&path, State::default(), InputSource::None, &["search one"]);
@@ -2336,7 +2338,7 @@ mod tests {
     /// even the backup `clear` takes, since nothing here counts as clearing.
     #[test]
     fn a_session_file_which_could_not_be_read_is_not_written_over() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let path = dir.path("session.json");
         std::fs::write(&path, "not a session").unwrap();
 
@@ -2366,7 +2368,7 @@ mod tests {
     /// the way of saving to it.
     #[test]
     fn a_named_session_file_which_is_not_there_yet_is_saved_to() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let path = dir.path("session.json");
 
         let mut session = started(Options {
@@ -2460,7 +2462,7 @@ mod tests {
 
     #[test]
     fn open_reads_the_files_into_the_session() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (a, b) = (dir.path("a.log"), dir.path("b.log"));
         fs::write(&a, log(&["one"])).unwrap();
         fs::write(&b, log(&["two", "three"])).unwrap();
@@ -2488,7 +2490,7 @@ mod tests {
 
     #[test]
     fn close_takes_the_files_events_out_of_the_session() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (a, b) = (dir.path("a.log"), dir.path("b.log"));
         fs::write(&a, log(&["one"])).unwrap();
         fs::write(&b, log(&["two", "three"])).unwrap();
@@ -2514,7 +2516,7 @@ mod tests {
 
     #[test]
     fn a_line_which_closes_nothing_leaves_the_input_alone() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let a = dir.path("a.log");
         fs::write(&a, log(&["one"])).unwrap();
         let mut session = Session::new(InputSource::Files(vec![a.clone()]), Model::new(), None);
@@ -2530,7 +2532,7 @@ mod tests {
 
     #[test]
     fn open_stops_reading_a_command_line() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let a = dir.path("a.log");
         fs::write(&a, log(&["one"])).unwrap();
         let mut session = Session::new(
@@ -2550,7 +2552,7 @@ mod tests {
     fn a_line_in_an_opened_file_which_is_no_event_is_reported() {
         // The file is there, so it is opened; what is wrong inside it is said
         // in the status bar, as a reread says it, and the rest of it is read.
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let a = dir.path("a.log");
         fs::write(&a, format!("{}not json\n", log(&["one"]))).unwrap();
         let mut session = Session::new(InputSource::None, Model::new(), None);
@@ -2565,7 +2567,7 @@ mod tests {
 
     #[test]
     fn the_input_a_session_was_switched_to_is_saved() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let a = dir.path("a.log");
         fs::write(&a, log(&["one"])).unwrap();
         let (mut session, path) = saving_session(&dir);
@@ -2610,7 +2612,7 @@ mod tests {
 
     #[test]
     fn the_files_open_switches_to_are_watched_and_the_ones_it_left_are_not() {
-        let dir = persist::TempDir::new();
+        let dir = crate::TempDir::new();
         let (a, b) = (dir.path("a.log"), dir.path("b.log"));
         fs::write(&a, log(&["one"])).unwrap();
         fs::write(&b, log(&["two"])).unwrap();

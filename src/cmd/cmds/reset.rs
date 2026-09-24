@@ -15,8 +15,8 @@ impl Command {
             signature: "reset",
             historic: true,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &reset,
-            complete_arg: &super::no_args_complete,
+            exec: reset,
+            complete_arg: super::no_args_complete,
         }
     }
 }

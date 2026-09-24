@@ -13,7 +13,6 @@ use std::thread;
 use std::time::Duration;
 
 use crate::Error;
-use crate::data::model::Model;
 use crate::input::{Input, Watcher};
 use crate::session::{Reloaded, Session, view::ViewWaker};
 
@@ -144,14 +143,7 @@ fn reload(session: &Mutex<Session>, input: &mut dyn Input, generation: usize) ->
         // which are no longer there to show, and only a model built again
         // from scratch leaves them out. Built here rather than under the
         // lock, which is the point of doing this on a thread at all.
-        Some(events) => {
-            let mut model = Model::new();
-            for event in events {
-                model.push(event);
-            }
-            model.finish();
-            Reloaded::Whole(model)
-        }
+        Some(events) => Reloaded::Whole(events.iter().collect()),
         // A source whose events are gone once they have been handed out -- a
         // command's output -- can only be added to. Nothing wakes this path
         // yet; see [`Input::all_events`].

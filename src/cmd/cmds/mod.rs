@@ -9,8 +9,30 @@ use crate::{
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Key, KeyPress, Session, SidebarController, SidebarScroll, View},
+    session::{Completion, Key, KeyPress, Scroll, Session, SidebarController, View},
 };
+
+/// The list of columns at the foot of the help of every command which takes a
+/// column name, as a literal so that `concat!` can put it there.
+macro_rules! available_columns {
+    () => {
+        "Available columns:
+  - `date`
+  - `time`
+  - `message`
+  - `span`
+  - `level`
+  - `target`
+  - `filename`
+  - `line`
+  - `thread_name`
+  - `thread_id`
+  - `location` - `filename:line`
+  - `thread` - either `thread_name` or `thread_id`.
+  - `field(NAME)` - a custom field called NAME.
+"
+    };
+}
 
 mod clear;
 mod close;
@@ -87,10 +109,6 @@ impl TextSidebar {
 }
 
 impl SidebarController for TextSidebar {
-    fn takes_focus(&self) -> bool {
-        false
-    }
-
     fn title(&self) -> String {
         self.title.clone()
     }
@@ -101,10 +119,10 @@ impl SidebarController for TextSidebar {
 
     fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
         let by = match key.key {
-            Key::Up => SidebarScroll::Up,
-            Key::Down => SidebarScroll::Down,
-            Key::PageUp => SidebarScroll::PageUp,
-            Key::PageDown => SidebarScroll::PageDown,
+            Key::Up => Scroll::Up,
+            Key::Down => Scroll::Down,
+            Key::PageUp => Scroll::PageUp,
+            Key::PageDown => Scroll::PageDown,
             // Everything else is nothing to do with reading a page: the keys
             // which run commands are the command input's, and the user is one
             // esc away from them.
@@ -135,39 +153,6 @@ fn exec_args(command: &Command, args: &str) -> Result<Session, UserError> {
     let mut session = session();
     exec(&mut session, command, args)?;
     Ok(session)
-}
-
-/// A directory of a test's own, removed when it goes out of scope, for the
-/// commands which read files.
-#[cfg(test)]
-struct TempDir(PathBuf);
-
-#[cfg(test)]
-impl TempDir {
-    fn new() -> TempDir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("sawmill-cmd-test-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir(path)
-    }
-
-    /// An empty file in the directory.
-    fn file(&self, name: &str) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::write(&path, "").unwrap();
-        path
-    }
-}
-
-#[cfg(test)]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// Run a command which is not written yet, and check that it really does
@@ -294,15 +279,11 @@ fn complete_column_group(
         }
     };
 
-    let suggestions: Vec<String> = finishing
+    finishing
         .into_iter()
         .map(|c| format!("{prefix}{c}"))
-        .collect();
-    if suggestions.is_empty() {
-        Completion::None
-    } else {
-        Completion::Suggestions(suggestions)
-    }
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// The text of a column name which is finished, for putting back in front of

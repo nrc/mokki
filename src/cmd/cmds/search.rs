@@ -55,8 +55,8 @@ Backtick (`) is a shorthand for search. The rest of the input is treated as the 
             signature: "search [TERM]?",
             historic: true,
             shorthand: crate::cmd::Shorthand::SingleQuotedArg('`'),
-            exec: &search,
-            complete_arg: &complete_arg,
+            exec: search,
+            complete_arg,
         }
     }
 }

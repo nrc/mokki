@@ -15,7 +15,8 @@ impl Command {
         Command {
             name: "columns",
             aliases: &["cols"],
-            help: "Manage the columns displayed in tables of events.
+            help: concat!(
+                "Manage the columns displayed in tables of events.
 
 COL: the name of a column.
 
@@ -24,26 +25,14 @@ COL: the name of a column.
 (COL,*): sets the displayed columns.
 If used with no arguments, displays the current set of displayed columns.
 
-Available columns:
-  - `date`
-  - `time`
-  - `message`
-  - `span`
-  - `level`
-  - `target`
-  - `filename`
-  - `line`
-  - `thread_name`
-  - `thread_id`
-  - `location` - `filename:line`
-  - `thread` - either `thread_name` or `thread_id`.
-  - `field(NAME)` - a custom field called NAME.
 ",
+                available_columns!()
+            ),
             signature: "columns [+COL | -COL | (COL,*)]",
             historic: true,
             shorthand: crate::cmd::Shorthand::default(),
-            exec: &columns,
-            complete_arg: &complete_arg,
+            exec: columns,
+            complete_arg,
         }
     }
 }
@@ -78,11 +67,7 @@ fn complete_arg(
         // A call reaches here while its `(` is still open, the same way a
         // group does: `columns +f(co` is a field name being typed.
         Some(ParsedArgKind::Call(name, args)) => {
-            let names = super::complete_field_call(model, name, args);
-            return match names.is_empty() {
-                true => Completion::None,
-                false => Completion::Suggestions(names),
-            };
+            return super::complete_field_call(model, name, args).into();
         }
         None => "",
         _ => return Completion::None,
