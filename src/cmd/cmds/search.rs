@@ -1,9 +1,10 @@
 use crate::{
     UserError,
     cmd::{
-        Command,
+        CmdState, Command,
         args::{Atom, ParsedArg, ParsedArgKind},
         cmds::placeholder_arg,
+        quote,
     },
     data::model::Model,
     input::InputSource,
@@ -54,6 +55,15 @@ Backtick (`) is a shorthand for search. The rest of the input is treated as the 
 ",
             signature: "search [TERM]?",
             historic: true,
+            state: Some(CmdState {
+                // Quoted as the summary quotes it, so a term holding a quote
+                // or a newline is still one line of text.
+                show: |state| match &state.search {
+                    None => "Search: none".to_owned(),
+                    Some(term) => format!("Search: {}", quote(term, '"')),
+                },
+                reset: |state| state.search = None,
+            }),
             shorthand: crate::cmd::Shorthand::SingleQuotedArg('`'),
             exec: search,
             complete_arg,

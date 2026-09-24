@@ -504,7 +504,7 @@ impl Tui {
             "{}\n{}\n{}",
             status.summary(),
             self.input_line(status, width),
-            status.message()
+            message_line(status, width)
         )
     }
 
@@ -845,6 +845,24 @@ impl Tui {
     }
 }
 
+/// The status bar's last line: the message, cut short to fit and followed by
+/// where to read the rest of it if it is one which says so, and otherwise left
+/// for the panel's edge to clip; see [`Status::message_continued`].
+fn message_line(status: &Status, width: u16) -> String {
+    let line = status.message();
+    let Some(continued) = status.message_continued() else {
+        return line;
+    };
+    if line.chars().count() <= usize::from(width) {
+        return line;
+    }
+    let room = usize::from(width).saturating_sub(continued.chars().count());
+    // As in `input_line`: at least a column, since `truncate` leaves a line
+    // alone at a width of nothing, and the pointer is kept whatever it costs.
+    let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
+    format!("{}{continued}", truncate(&line, room))
+}
+
 /// Where a panel's first row is after one step of `by`, from `offset`.
 ///
 /// `height` is how many rows the last frame had room for, which is what a page
@@ -1091,6 +1109,10 @@ mod tests {
     }
 
     impl SidebarController for FakeSidebar {
+        fn command(&self) -> &'static str {
+            "fake"
+        }
+
         fn overflow(&self) -> SidebarOverflow {
             if self.listing.is_some() {
                 SidebarOverflow::Truncate
@@ -1139,6 +1161,10 @@ mod tests {
     struct DeafSidebar;
 
     impl SidebarController for DeafSidebar {
+        fn command(&self) -> &'static str {
+            "deaf"
+        }
+
         fn title(&self) -> String {
             "deaf".to_owned()
         }
@@ -2712,6 +2738,42 @@ mod tests {
         // The name is cut away to the three dots saying so, the mark is kept
         // whatever it costs, and the panel's edge clips what is left.
         assert_eq!(input_line(true, "a.log", 4), "... (watching)");
+    }
+
+    /// The status bar's last line for a message `show` put there.
+    fn shown_line(message: &str, width: u16) -> String {
+        let mut status = Session::new(InputSource::None, Model::new(), None)
+            .view_state()
+            .status
+            .clone();
+        status.set_shown(message.to_owned());
+        message_line(&status, width)
+    }
+
+    #[test]
+    fn a_long_show_message_is_cut_short_and_says_where_the_rest_is() {
+        let message = "Filter: level >= \"warn\" & target >>> app";
+        // Exactly the width is the case an off-by-one would cut.
+        let width = u16::try_from(message.chars().count()).unwrap();
+        assert_eq!(shown_line(message, width), message);
+
+        let line = shown_line(message, 30);
+        assert_eq!(line, "Filter: level... (use `show`)");
+        assert!(line.chars().count() <= 30, "{line}");
+    }
+
+    #[test]
+    fn any_other_long_message_is_left_to_the_panel_to_clip() {
+        // Only `show` has somewhere else the whole of it can be read.
+        let mut status = Session::new(InputSource::None, Model::new(), None)
+            .view_state()
+            .status
+            .clone();
+        status.set_message("a message much too long for the bar".to_owned());
+        assert_eq!(
+            message_line(&status, 10),
+            "a message much too long for the bar"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::{
     InputError, UserError,
     cmd::{
-        Column, Command,
+        CmdState, Column, Command,
         args::{Atom, ParsedArg, ParsedArgKind, Symbol},
         column_text,
         predicate::{Atom as PredicateAtom, Predicate},
@@ -32,6 +32,10 @@ Use `!` after a column name to filter out rows where the column is missing.
             ),
             signature: "sort [[+|-]?COL[!]? | ([+|-]?COL[!]?,*)]",
             historic: true,
+            state: Some(CmdState {
+                show: show_state,
+                reset: reset_state,
+            }),
             shorthand: crate::cmd::Shorthand::default(),
             exec: sort,
             complete_arg,
@@ -256,6 +260,35 @@ fn is_conjunct(predicate: &Predicate, needle: &Predicate) -> bool {
         }
         p => p == needle,
     }
+}
+
+/// The sort order, for `show`, with a `!` after each column the order leaves
+/// the events without a value in out for -- as the line which set it wrote
+/// them.
+fn show_state(state: &State) -> String {
+    if state.sort.is_empty() {
+        return "Sort order: none".to_owned();
+    }
+    let columns = state
+        .sort
+        .iter()
+        .map(|(c, o)| {
+            let required = if state.sort_filters.contains(c) {
+                "!"
+            } else {
+                ""
+            };
+            format!("{}{c}{required}", o.prefix())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Sort order: {columns}")
+}
+
+/// The `!` columns go with the order: they were asked for by a `sort` line.
+fn reset_state(state: &mut State) {
+    state.sort = State::default().sort;
+    state.sort_filters.clear();
 }
 
 /// Sort columns as a comma-separated list, written the way `sort` reads them

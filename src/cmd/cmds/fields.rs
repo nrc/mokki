@@ -23,6 +23,7 @@ The displayed list of names are the legal inputs to the `field` helper.
 ",
             signature: "fields [FILTER]?",
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: fields,
             complete_arg,
@@ -72,7 +73,7 @@ fn fields(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> 
         (true, None) => "No fields.".to_owned(),
         (true, Some(filter)) => format!("No fields containing `{}`.", shown(filter)),
     };
-    view.show_sidebar(Box::new(TextSidebar::new(title, text)));
+    view.show_sidebar(Box::new(TextSidebar::new("fields", title, text)));
 
     Ok(())
 }

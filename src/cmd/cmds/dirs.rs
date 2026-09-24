@@ -25,6 +25,7 @@ The files are drawn as a tree of directories, with every directory above a file 
             // Opening the side bar changes nothing to walk back to; a file
             // picked in it is a `filter` line, which is.
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: dirs,
             complete_arg,
@@ -62,6 +63,7 @@ fn dirs(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
                 separator: "/",
                 none: None,
             },
+            "dirs",
             "Files",
             "files",
             |model| tree_of(&model.filenames(), "/"),

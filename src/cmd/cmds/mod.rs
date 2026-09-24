@@ -5,7 +5,7 @@ use crate::{
     cmd::{
         Column, Command, FIELD_CALL,
         args::{Atom, ParsedArg, ParsedArgKind},
-        column_text, quote,
+        column_text, lookup_cmd, quote,
     },
     data::model::Model,
     input::InputSource,
@@ -101,17 +101,26 @@ pub const CMD_HELP_BREAKS: [bool; 20] = [
 /// the scroll keys reach it after a ctrl-tab. How far each of them moves it is
 /// the view's to say: only the view knows how much of the text is on screen.
 pub struct TextSidebar {
+    command: &'static str,
     title: String,
     text: String,
 }
 
 impl TextSidebar {
-    pub(super) fn new(title: String, text: String) -> TextSidebar {
-        TextSidebar { title, text }
+    pub(super) fn new(command: &'static str, title: String, text: String) -> TextSidebar {
+        TextSidebar {
+            command,
+            title,
+            text,
+        }
     }
 }
 
 impl SidebarController for TextSidebar {
+    fn command(&self) -> &'static str {
+        self.command
+    }
+
     fn title(&self) -> String {
         self.title.clone()
     }
@@ -121,18 +130,78 @@ impl SidebarController for TextSidebar {
     }
 
     fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
-        let by = match key.key {
-            Key::Up => Scroll::Up,
-            Key::Down => Scroll::Down,
-            Key::PageUp => Scroll::PageUp,
-            Key::PageDown => Scroll::PageDown,
-            // Everything else is nothing to do with reading a page: the keys
-            // which run commands are the command input's, and the user is one
-            // esc away from them.
-            _ => return,
-        };
-        view.scroll_sidebar(by);
+        scroll_page(key, view);
     }
+}
+
+/// Move a side bar which is a page to read by the key pressed on it, for
+/// [`TextSidebar`] and the side bar `show` opens.
+fn scroll_page(key: KeyPress, view: &dyn View) {
+    let by = match key.key {
+        Key::Up => Scroll::Up,
+        Key::Down => Scroll::Down,
+        Key::PageUp => Scroll::PageUp,
+        Key::PageDown => Scroll::PageDown,
+        // Everything else is nothing to do with reading a page: the keys
+        // which run commands are the command input's, and the user is one
+        // esc away from them.
+        _ => return,
+    };
+    view.scroll_sidebar(by);
+}
+
+/// The word `show` and `reset` read as every command there is, as `close`
+/// reads it as every file.
+const ALL: &str = "all";
+
+/// What `show` and `reset` are asked about.
+enum StateOf<'a> {
+    /// `all`, or nothing at all to `show`.
+    All,
+    Command(&'a Command),
+}
+
+/// The command an argument of `show` or `reset` names, the way the command
+/// word of a line names one -- by a prefix, or an alias -- or `all`.
+fn state_of(arg: &ParsedArg) -> Result<StateOf<'_>, UserError> {
+    match &arg.kind {
+        ParsedArgKind::Atom(a) if a.text == ALL => Ok(StateOf::All),
+        // The lookup counts from the start of the word it is given, so what it
+        // says is moved along to where the word was typed.
+        ParsedArgKind::Atom(a) => lookup_cmd(&a.text)
+            .map(StateOf::Command)
+            .map_err(|e| e.shift(a.position as usize)),
+        _ => Err(arg.error(format!("Expected a command name: found {arg}"))),
+    }
+}
+
+/// The names an argument which names a command could be finished as, for
+/// `help`, `show` and `reset`, with `extra` -- the other words the argument
+/// can be -- offered after them.
+fn complete_command_name(index: usize, arg: Option<&ParsedArg>, extra: &[&str]) -> Completion {
+    if index > 0 {
+        return Completion::None;
+    }
+
+    let arg = match arg.map(|a| &a.kind) {
+        Some(ParsedArgKind::Atom(a)) if !a.quoted => a.text.as_str(),
+        None => "",
+        _ => return Completion::None,
+    };
+
+    // A finished name is followed by a space: the word is done, and whatever
+    // the user types next is the next thing rather than more of it.
+    //
+    // The words come from the commands themselves, so a word which starts both
+    // a name and one of that command's aliases is offered once, as the name --
+    // the argument names a command, and both spellings reach the same one.
+    COMMANDS
+        .iter()
+        .flat_map(|c| c.completion_names(arg))
+        .chain(extra.iter().copied().filter(|w| w.starts_with(arg)))
+        .map(|c| format!("{c} "))
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// A session with nothing read into it and nothing shown, for a command's

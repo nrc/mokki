@@ -26,6 +26,7 @@ The targets are drawn as a tree of modules, with every module above a target in 
             // Opening the side bar changes nothing to walk back to; a target
             // picked in it is a `filter` line, which is.
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: targets,
             complete_arg,
@@ -98,6 +99,7 @@ fn targets(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
                 separator: "::",
                 none: None,
             },
+            "targets",
             "Targets",
             "targets",
             |model| tree_of(model.targets(), "::"),

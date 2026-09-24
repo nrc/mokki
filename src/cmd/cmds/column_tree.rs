@@ -30,6 +30,8 @@ pub(super) struct Axis {
 /// side bar opens, since the input can grow a new value under it.
 pub(super) struct ColumnTree {
     axis: Axis,
+    /// The command which opened the side bar: `targets`.
+    command: &'static str,
     /// What the panel is called: `Targets`.
     title: &'static str,
     /// What the values are, in the plural and lower case: `targets`.
@@ -45,6 +47,7 @@ pub(super) struct ColumnTree {
 impl ColumnTree {
     pub(super) fn new(
         axis: Axis,
+        command: &'static str,
         title: &'static str,
         noun: &'static str,
         paths: fn(&Model) -> Vec<String>,
@@ -52,6 +55,7 @@ impl ColumnTree {
     ) -> Self {
         ColumnTree {
             axis,
+            command,
             title,
             noun,
             paths,
@@ -110,6 +114,10 @@ pub(super) fn typed(value: &str) -> String {
 impl TreeSource for ColumnTree {
     fn separator(&self) -> &str {
         self.axis.separator
+    }
+
+    fn command(&self) -> &'static str {
+        self.command
     }
 
     fn title(&self) -> String {

@@ -28,6 +28,7 @@ The spans are drawn as a tree, each inside the span it was opened in, in alphabe
             // Opening the side bar changes nothing to walk back to; a span
             // picked in it is a `filter` line, which is.
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: spans,
             complete_arg,
@@ -75,6 +76,7 @@ fn spans(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
                 separator: SPAN_SEPARATOR,
                 none: Some(NO_SPAN),
             },
+            "spans",
             "Spans",
             "spans",
             paths,

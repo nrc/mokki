@@ -9,7 +9,7 @@ use crate::{
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session},
+    session::{Completion, Session, State},
 };
 
 pub(crate) mod args;
@@ -390,6 +390,9 @@ pub struct Command {
     /// of the history altogether: it neither adds a frame nor moves a walk
     /// through the frames already there.
     historic: bool,
+    /// The part of the session's [`State`] the command sets, for `show` and
+    /// `reset`; `None` for a command which sets none of it.
+    state: Option<CmdState>,
     shorthand: Shorthand,
     exec: CmdFn,
     /// Takes the model for the same reason [`CmdFn`] does: what can be typed
@@ -409,6 +412,11 @@ impl Command {
     /// [`Command::historic`].
     pub fn historic(&self) -> bool {
         self.historic
+    }
+
+    /// The part of the state the command sets; see [`Command::state`].
+    pub(crate) fn state(&self) -> Option<CmdState> {
+        self.state
     }
 
     /// The line as the history keeps it: this command under its own name,
@@ -616,6 +624,19 @@ impl Command {
             Completion::Placeholder(s, l) => Completion::Placeholder(format!("{prefix}{s}"), l),
         }
     }
+}
+
+/// What `show` and `reset` do with the part of the [`State`] a command sets.
+///
+/// Each part belongs to one command: `sort`'s `!` columns narrow the table the
+/// way the filter does, but they are `sort`'s, so resetting `filter` leaves
+/// them where they are.
+#[derive(Clone, Copy)]
+pub(crate) struct CmdState {
+    /// That part of a state, as one line which says what it is.
+    pub(crate) show: fn(&State) -> String,
+    /// Put that part of a state back as a new session has it.
+    pub(crate) reset: fn(&mut State),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

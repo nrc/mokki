@@ -13,6 +13,7 @@ impl Command {
             help: "Re-read all inputs and rebuild all internal data.",
             signature: "refresh",
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: refresh,
             complete_arg: super::no_args_complete,

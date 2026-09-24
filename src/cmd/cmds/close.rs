@@ -28,6 +28,7 @@ FILE: a file which is open; uses quotes for a path with a `/` in it.
 `close all` closes every file.",
             signature: "close [FILE+ | all]",
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: close,
             complete_arg,

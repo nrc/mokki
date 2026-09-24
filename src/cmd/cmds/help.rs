@@ -5,7 +5,7 @@ use crate::{
     cmd::{
         Command,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::{COMMANDS, TextSidebar},
+        cmds::{COMMANDS, TextSidebar, complete_command_name},
         lookup_cmd,
     },
     data::model::Model,
@@ -23,6 +23,7 @@ impl Command {
 COMMAND: a command to provide detailed help for",
             signature: "help [COMMAND]",
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: show_help,
             complete_arg,
@@ -36,29 +37,7 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    if index > 0 {
-        return Completion::None;
-    }
-
-    let arg = match arg.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a)) if !a.quoted => &a.text,
-        None => "",
-        _ => return Completion::None,
-    };
-
-    // A finished name is followed by a space: the word is done, and whatever
-    // the user types next is the next thing rather than more of it.
-    //
-    // The words come from the commands themselves, so a word which starts both
-    // a name and one of that command's aliases is offered once, as the name --
-    // the argument names a command, and both spellings reach the same one.
-    Completion::Suggestions(
-        COMMANDS
-            .iter()
-            .flat_map(|c| c.completion_names(arg))
-            .map(|c| format!("{c} "))
-            .collect(),
-    )
+    complete_command_name(index, arg, &[])
 }
 
 fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
@@ -106,7 +85,7 @@ static HELP_TEXT: LazyLock<String> = LazyLock::new(help_msg);
 /// A [`TextSidebar`] and nothing more: the help is text to scroll through, and
 /// so is the list of fields, so the two share one controller.
 fn help_sidebar(text: String) -> TextSidebar {
-    TextSidebar::new("Help".to_owned(), text)
+    TextSidebar::new("help", "Help".to_owned(), text)
 }
 
 fn help_msg() -> String {

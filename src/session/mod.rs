@@ -1143,6 +1143,14 @@ pub trait SidebarController: Send {
         Vec::new()
     }
 
+    /// The name of the command which opened the side bar, which `reset` of
+    /// that command closes it by.
+    ///
+    /// The side bar's own to say rather than recorded as it is shown: it is
+    /// taken out of the view state while a line runs, and `reset` has to know
+    /// whose it is from there; see [`ViewState::close_sidebar_of`].
+    fn command(&self) -> &'static str;
+
     fn title(&self) -> String;
     fn display(&self) -> String;
     /// Handle a key pressed while the side bar has the focus, which is every
@@ -1397,6 +1405,10 @@ mod tests {
     }
 
     impl SidebarController for Sidebar {
+        fn command(&self) -> &'static str {
+            self.name
+        }
+
         fn title(&self) -> String {
             self.name.to_owned()
         }
@@ -1758,6 +1770,26 @@ mod tests {
         // And the message goes again as soon as there is something to show.
         session.handle_input("search one", &view);
         assert_eq!(session.view_state.status.message, StatusMessage::None);
+    }
+
+    #[test]
+    fn what_show_says_is_kept_over_a_table_with_no_events() {
+        // It answers a question the user asked -- very likely why the table
+        // is empty -- which saying that the table is empty does not.
+        let model: Model = [r#"{"level":"INFO","fields":{"message":"one"}}"#]
+            .iter()
+            .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
+            .collect();
+        let mut session = Session::new(InputSource::None, model, None);
+        let view = Recorder::default();
+
+        session.handle_input("search nothing", &view);
+        session.handle_input("show search", &view);
+        assert!(session.view_state.content.is_empty_table());
+        assert_eq!(
+            session.view_state.status.message,
+            StatusMessage::Show(r#"Search: "nothing""#.to_owned())
+        );
     }
 
     #[test]

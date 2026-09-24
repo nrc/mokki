@@ -1,13 +1,13 @@
 use crate::{
     InputError, UserError,
     cmd::{
-        Column, Command,
+        CmdState, Column, Command,
         args::{ParsedArg, ParsedArgKind, shown},
         column_text,
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session},
+    session::{Completion, Session, State},
 };
 
 impl Command {
@@ -30,6 +30,10 @@ If used with no arguments, displays the current set of displayed columns.
             ),
             signature: "columns [+COL | -COL | (COL,*)]",
             historic: true,
+            state: Some(CmdState {
+                show: show_state,
+                reset: |state| state.columns = State::default().columns,
+            }),
             shorthand: crate::cmd::Shorthand::default(),
             exec: columns,
             complete_arg,
@@ -176,6 +180,14 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
 fn parse_column(name: &str, position: usize, width: usize) -> Result<Column, UserError> {
     name.parse()
         .map_err(|s| InputError::new(position, width.max(1), s).into())
+}
+
+/// The displayed columns, for `show`.
+fn show_state(state: &State) -> String {
+    match state.columns.is_empty() {
+        true => "Columns: none".to_owned(),
+        false => format!("Columns: {}", column_list(&state.columns)),
+    }
 }
 
 /// Columns as a comma-separated list, for the commands which report the set

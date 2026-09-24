@@ -30,6 +30,7 @@ impl Command {
 FRAME: jump to this frame in history",
             signature: "history [FRAME]",
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: show_history,
             complete_arg,
@@ -110,6 +111,10 @@ fn selected_line(history: &History) -> usize {
 }
 
 impl SidebarController for HistorySidebar {
+    fn command(&self) -> &'static str {
+        "history"
+    }
+
     /// Drawn from the newest state rather than the one on the screen, so that
     /// walking does not rewrite the entry the walk started from.
     fn refresh(

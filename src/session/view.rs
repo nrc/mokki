@@ -33,6 +33,9 @@ pub struct ViewState {
     /// be told once rather than on every frame, so asking takes the flag; see
     /// [`Session::take_sidebar_opened`](crate::session::Session::take_sidebar_opened).
     pub(crate) sidebar_opened: bool,
+    /// The command whose side bar is not to be put back, if it is the one
+    /// taken out while a line runs; see [`ViewState::close_sidebar_of`].
+    close_sidebar_of: Option<&'static str>,
     shown_init_sidebar_msg: bool,
     pub terminate: bool,
 }
@@ -134,12 +137,27 @@ impl ViewState {
         self.status.message = StatusMessage::None;
     }
 
+    /// Hide the side bar if `command` opened it, for `reset`.
+    ///
+    /// Asked for rather than done: while a line runs its side bar is taken out
+    /// of here, so which one is open is only known once it is put back; see
+    /// [`put_back_sidebar`](Self::put_back_sidebar).
+    pub(crate) fn close_sidebar_of(&mut self, command: &'static str) {
+        self.close_sidebar_of = Some(command);
+    }
+
     /// Put back a side bar which was taken out of here while something ran --
     /// unless that something has shown another side bar or hidden this one,
-    /// which is either way the user moving on from it.
+    /// which is either way the user moving on from it, or has asked for the
+    /// side bar of the command which opened this one to close.
     pub(crate) fn put_back_sidebar(&mut self, side_bar: Option<Box<dyn SidebarController>>) {
-        if self.side_bar.is_none() && !self.sidebar_hidden {
-            self.side_bar = side_bar;
+        let close = self.close_sidebar_of.take();
+        if self.side_bar.is_some() || self.sidebar_hidden {
+            return;
+        }
+        match side_bar {
+            Some(side_bar) if close == Some(side_bar.command()) => self.sidebar_hidden = true,
+            side_bar => self.side_bar = side_bar,
         }
     }
 }
@@ -151,9 +169,12 @@ impl ViewState {
 /// An error is kept even then: the empty table is there to be seen, and the
 /// mistake is not unless it is said -- `history 7` over a search which
 /// matches nothing is told there is no frame 7.
+///
+/// So is what `show` says, which is the answer to a question the user asked,
+/// and which the empty table explains nothing of.
 fn message_for(content: &display::Data, message: StatusMessage) -> StatusMessage {
     match (content.is_empty_table(), &message) {
-        (true, StatusMessage::Error(_)) | (false, _) => message,
+        (true, StatusMessage::Error(_) | StatusMessage::Show(_)) | (false, _) => message,
         (true, _) => StatusMessage::NoEvents,
     }
 }
@@ -210,6 +231,20 @@ impl Status {
         self.message = StatusMessage::Text(msg);
     }
 
+    /// Say what part of the state is, for `show`; see [`StatusMessage::Show`].
+    pub(crate) fn set_shown(&mut self, msg: String) {
+        self.message = StatusMessage::Show(msg);
+    }
+
+    /// What goes on the end of the message when it is too wide for the bar
+    /// and is cut short, or `None` for a message the bar's edge clips.
+    pub fn message_continued(&self) -> Option<&'static str> {
+        match self.message {
+            StatusMessage::Show(_) => Some(SHOW_CONTINUED),
+            _ => None,
+        }
+    }
+
     /// Say something has gone wrong, for a command which has run but has a
     /// problem to report rather than failing.
     pub(crate) fn set_error(&mut self, msg: String) {
@@ -221,6 +256,10 @@ impl Status {
     }
 }
 
+/// Put after a [`StatusMessage::Show`] which the bar has cut short: `show`
+/// with no argument opens a side bar, which wraps rather than cuts.
+const SHOW_CONTINUED: &str = " (use `show`)";
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub(crate) enum StatusMessage {
     #[default]
@@ -228,6 +267,10 @@ pub(crate) enum StatusMessage {
     Init,
     InitSidebar,
     Text(String),
+    /// Part of the state, as `show` puts it. It can be long -- a filter has
+    /// no limit -- so a bar too narrow for it cuts it short and says where the
+    /// whole of it is; see [`Status::message_continued`].
+    Show(String),
     Error(String),
     /// Every event was filtered out.
     NoEvents,
@@ -252,7 +295,7 @@ impl fmt::Display for StatusMessage {
                 write!(f, "Type `h` for help with commands, <ctrl> + `c` to exit")
             }
             StatusMessage::InitSidebar => write!(f, "<esc> to hide side bar"),
-            StatusMessage::Text(s) => f.write_str(s),
+            StatusMessage::Text(s) | StatusMessage::Show(s) => f.write_str(s),
             StatusMessage::Error(s) => write!(f, "** Error: {s} **"),
             StatusMessage::NoEvents => write!(f, "No events found"),
             // The input was fully re-read.

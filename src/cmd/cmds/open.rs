@@ -27,6 +27,7 @@ instead.",
             // frames are what was shown, and they are shown from whatever the
             // session is reading now.
             historic: false,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: open,
             // Nothing to offer: the files which could be opened are every file

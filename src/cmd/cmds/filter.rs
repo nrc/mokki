@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        Command,
+        CmdState, Command,
         args::{ParsedArg, ParsedArgKind},
         cmds::placeholder_arg,
         predicate::Predicate,
@@ -63,6 +63,13 @@ An atomic COL is true if there is any value in that column for an event.
             ),
             signature: "filter [PREDICATE]",
             historic: true,
+            state: Some(CmdState {
+                show: |state| match &state.filter {
+                    None => "Filter: none".to_owned(),
+                    Some(filter) => format!("Filter: {filter}"),
+                },
+                reset: |state| state.filter = None,
+            }),
             shorthand: crate::cmd::Shorthand::default(),
             exec: filter,
             complete_arg,

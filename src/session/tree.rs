@@ -15,6 +15,10 @@ pub trait TreeSource: Send {
     /// path.
     fn separator(&self) -> &str;
 
+    /// The command which opened the side bar; see
+    /// [`SidebarController::command`].
+    fn command(&self) -> &'static str;
+
     fn title(&self) -> String;
 
     /// What the panel says with nothing in it, in place of an empty panel.
@@ -171,6 +175,10 @@ impl<S: TreeSource> TreeSidebar<S> {
 }
 
 impl<S: TreeSource> SidebarController for TreeSidebar<S> {
+    fn command(&self) -> &'static str {
+        self.source.command()
+    }
+
     fn refresh(
         &mut self,
         model: &Model,
@@ -336,6 +344,10 @@ mod tests {
     impl TreeSource for Fixed {
         fn separator(&self) -> &str {
             "::"
+        }
+
+        fn command(&self) -> &'static str {
+            "fixed"
         }
 
         fn title(&self) -> String {

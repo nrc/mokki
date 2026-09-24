@@ -14,6 +14,7 @@ impl Command {
             help: "TODO",
             signature: "run",
             historic: true,
+            state: None,
             shorthand: crate::cmd::Shorthand::default(),
             exec: run,
             complete_arg: super::no_args_complete,
