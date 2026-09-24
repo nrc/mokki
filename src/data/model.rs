@@ -29,6 +29,10 @@ pub struct Model {
     /// command to list. Kept as the events arrive for the same reason as
     /// `field_names`.
     targets: Vec<String>,
+    /// Whether any event is outside every span, for the `spans` command to
+    /// list a line for them. Kept as the events arrive for the same reason as
+    /// `field_names`.
+    unspanned: bool,
 
     /// Interning tables, keyed as described on the `*_key` functions below.
     span_ids: HashMap<SpanKey, SpanId>,
@@ -85,6 +89,7 @@ impl Model {
             // out for the same reason.
             field_names: _,
             targets: _,
+            unspanned: _,
             span_ids: _,
             file_ids: _,
             thread_ids: _,
@@ -167,10 +172,16 @@ pub struct Directory {
     files: Vec<FileId>,
 }
 
+/// What goes between two span names in a span's path: `outer |> inner`.
+pub const SPAN_SEPARATOR: &str = " |> ";
+
 #[derive(Debug, Clone, PartialEq, Hash)]
 pub struct Span {
     pub name: String,
     pub fields: Result<Vec<(String, Value)>, String>,
+    /// The names of the spans from the root down to this one, joined by
+    /// [`SPAN_SEPARATOR`]: what a filter compares the `span` column with.
+    pub(super) path: String,
 
     first_time: Option<Timestamp>,
     parent: Option<SpanId>,
@@ -308,6 +319,7 @@ impl Model {
             root_spans: Vec::new(),
             field_names: Vec::new(),
             targets: Vec::new(),
+            unspanned: false,
             span_ids: HashMap::new(),
             file_ids: HashMap::new(),
             thread_ids: HashMap::new(),
@@ -351,6 +363,23 @@ impl Model {
         names
     }
 
+    /// The path of every span, in alphabetical order, for the `spans`
+    /// command to list.
+    ///
+    /// Spans with the same path are listed once, though their fields make
+    /// them two in the model: a filter can only tell them apart by path.
+    pub fn span_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.spans.iter().map(|s| s.path.clone()).collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// Whether any event is outside every span.
+    pub fn has_unspanned(&self) -> bool {
+        self.unspanned
+    }
+
     /// How many events the model holds.
     ///
     /// Separate from [`events`](Self::events), which is the rendering's and
@@ -367,6 +396,7 @@ impl Model {
         let time = event.timestamp.as_deref().and_then(parse_timestamp);
 
         let span = self.intern_span_path(event, time);
+        self.unspanned |= span.is_none();
         let file = event.filename.as_deref().map(|name| self.intern_file(name));
         let thread = self.intern_thread(event, id, time);
 
@@ -450,8 +480,13 @@ impl Model {
         }
 
         let id = SpanId::from_index(self.spans.len());
+        let path = match parent {
+            Some(parent) => format!("{}{SPAN_SEPARATOR}{}", self.span(parent).path, span.name),
+            None => span.name.clone(),
+        };
         self.spans.push(Span {
             name: span.name.clone(),
+            path,
             fields: match &span.field_error {
                 Some(error) => Err(error.clone()),
                 None => Ok(fields(&span.fields)),

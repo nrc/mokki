@@ -1,4 +1,4 @@
-use super::column_tree::ColumnTree;
+use super::column_tree::{Axis, ColumnTree, tree_of};
 use crate::{
     UserError,
     cmd::{
@@ -93,11 +93,14 @@ fn targets(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
     session
         .view_state
         .show_sidebar(Box::new(TreeSidebar::new(ColumnTree::new(
-            Column::Target,
-            "::",
+            Axis {
+                column: Column::Target,
+                separator: "::",
+                none: None,
+            },
             "Targets",
             "targets",
-            |model| model.targets().to_vec(),
+            |model| tree_of(model.targets(), "::"),
             prefix,
         ))));
     Ok(())

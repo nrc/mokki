@@ -1,10 +1,9 @@
-use super::column_tree::ColumnTree;
+use super::column_tree::{Axis, ColumnTree, complete_prefix, tree_of};
 use crate::{
     UserError,
     cmd::{
         Column, Command,
         args::{ParsedArg, ParsedArgKind},
-        quote,
     },
     data::model::Model,
     input::InputSource,
@@ -40,34 +39,7 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    if index > 0 {
-        return Completion::None;
-    }
-    let typed = match arg.map(|a| &a.kind) {
-        None => String::new(),
-        Some(ParsedArgKind::Atom(a)) => a.text.clone(),
-        Some(_) => return Completion::None,
-    };
-
-    model
-        .filenames()
-        .iter()
-        .filter(|f| f.starts_with(&typed))
-        .map(|f| format!("{} ", typed_file(f)))
-        .collect::<Vec<_>>()
-        .into()
-}
-
-/// A file as it has to be typed to be one argument: bare when it is a plain
-/// word, and quoted when it holds anything else -- which, in a directory, it
-/// does.
-fn typed_file(file: &str) -> String {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    // `.` carries a word on but does not start one.
-    match file.starts_with(word) && file.chars().all(|c| word(c) || c == '.') {
-        true => file.to_owned(),
-        false => quote(file, '\''),
-    }
+    complete_prefix(&model.filenames(), index, arg)
 }
 
 fn dirs(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
@@ -85,11 +57,14 @@ fn dirs(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     session
         .view_state
         .show_sidebar(Box::new(TreeSidebar::new(ColumnTree::new(
-            Column::Filename,
-            "/",
+            Axis {
+                column: Column::Filename,
+                separator: "/",
+                none: None,
+            },
             "Files",
             "files",
-            Model::filenames,
+            |model| tree_of(&model.filenames(), "/"),
             prefix,
         ))));
     Ok(())
@@ -104,7 +79,7 @@ mod tests {
         Error,
         cmd::{
             args::parse_args,
-            cmds::{exec, exec_args},
+            cmds::{column_tree::typed, exec, exec_args},
         },
         data::json,
         session::{Key, KeyPress, Selection, SidebarOverflow, View, ViewState},
@@ -339,11 +314,11 @@ src-gen.rs"
 
     #[test]
     fn what_is_offered_is_one_argument_which_runs() {
-        assert_eq!(typed_file("build.rs"), "build.rs");
-        assert_eq!(typed_file("src/main.rs"), "'src/main.rs'");
-        assert_eq!(typed_file(".hidden"), "'.hidden'");
+        assert_eq!(typed("build.rs"), "build.rs");
+        assert_eq!(typed("src/main.rs"), "'src/main.rs'");
+        assert_eq!(typed(".hidden"), "'.hidden'");
         for file in ["build.rs", "src/main.rs", "/a/b.rs", "it's/a.rs"] {
-            let typed = typed_file(file);
+            let typed = typed(file);
             let args = parse_args(&typed).unwrap();
             assert_eq!(args.len(), 1);
             let mut session = Session::new(InputSource::None, model(), None);

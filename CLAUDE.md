@@ -105,8 +105,8 @@ Worth knowing before touching the side panel:
 ## Current state
 
 The line is read, parsed, dispatched and drawn: `filter`, `search`, `sort`, `columns`,
-`history`, `targets`, `dirs`, `clear`, `open`, `close`, `help` and `exit` do something, and `show`,
-`reset`, `run`, `stdout`, `highlight` and `spans` are named but empty --
+`history`, `targets`, `dirs`, `spans`, `clear`, `open`, `close`, `help` and `exit` do something, and
+`show`, `reset`, `run`, `stdout` and `highlight` are named but empty --
 each is a file in `cmd/cmds/` waiting to be written, and `cmds::assert_does_nothing`
 is the test they share until then.
 

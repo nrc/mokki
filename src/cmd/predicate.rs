@@ -334,6 +334,7 @@ fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
         | Symbol::Lte
         | Symbol::Contains
         | Symbol::StartsWith
+        | Symbol::EndsWith
         | Symbol::And
         | Symbol::Or => Ok(symbol),
         Symbol::At | Symbol::RightArrow | Symbol::Not => {

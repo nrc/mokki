@@ -9,7 +9,7 @@ use crate::{
     data::{
         display::{ColumnValue, field_value},
         json::Level,
-        model::{Event, Model, parse_timestamp},
+        model::{Event, Model, SPAN_SEPARATOR, parse_timestamp},
     },
     session::State,
 };
@@ -158,39 +158,7 @@ fn matches(model: &Model, event: &Event, predicate: &Predicate) -> bool {
         Predicate::Binary(lhs, op, rhs) => match (op, &**lhs, &**rhs) {
             (Symbol::And, ..) => matches(model, event, lhs) && matches(model, event, rhs),
             (Symbol::Or, ..) => matches(model, event, lhs) || matches(model, event, rhs),
-            // `>>` reads the text a column is shown as, so what is on
-            // the screen is what is searched: `time >> 09:00` finds the
-            // events of an hour.
-            (Symbol::Contains, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
-                match (atom_text(model, lhs, event), atom_text(model, rhs, event)) {
-                    (Some(text), Some(sought)) => text.contains(&sought),
-                    _ => false,
-                }
-            }
-            // Read as `>>` reads, the text on the screen.
-            (Symbol::StartsWith, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
-                match (atom_text(model, lhs, event), atom_text(model, rhs, event)) {
-                    (Some(text), Some(sought)) => text.starts_with(&sought),
-                    _ => false,
-                }
-            }
-            (symbol, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
-                let ordering = match (atom_value(model, lhs, event), atom_value(model, rhs, event))
-                {
-                    (Some(lhs), Some(rhs)) => lhs.compare(&rhs),
-                    _ => None,
-                };
-
-                match (symbol, ordering) {
-                    (Symbol::EqEq, Some(ordering)) => ordering.is_eq(),
-                    (Symbol::NotEq, Some(ordering)) => ordering.is_ne(),
-                    (Symbol::Gt, Some(ordering)) => ordering.is_gt(),
-                    (Symbol::Lt, Some(ordering)) => ordering.is_lt(),
-                    (Symbol::Gte, Some(ordering)) => ordering.is_ge(),
-                    (Symbol::Lte, Some(ordering)) => ordering.is_le(),
-                    _ => false,
-                }
-            }
+            (op, Predicate::Atom(lhs), Predicate::Atom(rhs)) => compare(model, event, op, lhs, rhs),
             // The parser builds a comparison out of two atoms and nothing
             // else, so there is no event this can be asked about.
             _ => false,
@@ -198,23 +166,102 @@ fn matches(model: &Model, event: &Event, predicate: &Predicate) -> bool {
     }
 }
 
+/// Whether an event passes `lhs op rhs`.
+fn compare(model: &Model, event: &Event, op: &Symbol, lhs: &Atom, rhs: &Atom) -> bool {
+    // Text compared with a span is read as a span path; anywhere else `|>`
+    // is only two characters.
+    let span = [lhs, rhs].contains(&&Atom::Column(Column::Span));
+    let atom_text = |atom| atom_text(model, atom, event, span);
+    match op {
+        // `>>` reads the text a column is shown as, so what is on the screen
+        // is what is searched: `time >> 09:00` finds the events of an hour.
+        Symbol::Contains => match (atom_text(lhs), atom_text(rhs)) {
+            (Some(text), Some(sought)) => text.contains(&sought),
+            _ => false,
+        },
+        // Read as `>>` reads, the text on the screen.
+        Symbol::StartsWith => match (atom_text(lhs), atom_text(rhs)) {
+            (Some(text), Some(sought)) => text.starts_with(&sought),
+            _ => false,
+        },
+        Symbol::EndsWith => match (atom_text(lhs), atom_text(rhs)) {
+            (Some(text), Some(sought)) => text.ends_with(&sought),
+            _ => false,
+        },
+        symbol => {
+            let ordering = match (
+                atom_value(model, lhs, event, span),
+                atom_value(model, rhs, event, span),
+            ) {
+                (Some(lhs), Some(rhs)) => lhs.compare(&rhs),
+                _ => None,
+            };
+
+            match (symbol, ordering) {
+                (Symbol::EqEq, Some(ordering)) => ordering.is_eq(),
+                (Symbol::NotEq, Some(ordering)) => ordering.is_ne(),
+                (Symbol::Gt, Some(ordering)) => ordering.is_gt(),
+                (Symbol::Lt, Some(ordering)) => ordering.is_lt(),
+                (Symbol::Gte, Some(ordering)) => ordering.is_ge(),
+                (Symbol::Lte, Some(ordering)) => ordering.is_le(),
+                _ => false,
+            }
+        }
+    }
+}
+
 /// What an operand is worth for an event: what the column holds, or what
-/// the literal says.
-fn atom_value(model: &Model, atom: &Atom, event: &Event) -> Option<ColumnValue> {
+/// the literal says -- as a span path, where `span` says it is compared with
+/// one.
+fn atom_value(model: &Model, atom: &Atom, event: &Event, span: bool) -> Option<ColumnValue> {
     match atom {
-        Atom::Column(column) => column.value(event, model),
+        Atom::Column(column) => compared_value(model, column, event),
         Atom::Number(number) => Some(ColumnValue::Number(*number)),
+        Atom::String(string) if span => Some(ColumnValue::String(span_path(string))),
         Atom::String(string) => Some(ColumnValue::String(string.clone())),
     }
 }
 
-/// The text an operand reads as, for `>>` and `>>>`. A column reads as the
-/// text it is drawn with, which is not the text it compares as: `time` is
-/// one instant and `09:00:00.000000` is how it looks.
-fn atom_text(model: &Model, atom: &Atom, event: &Event) -> Option<String> {
+/// What a column is worth in a comparison: what is drawn for it, except for
+/// a span, which is its whole path.
+///
+/// The table draws a span's own name, and a name alone cannot say which of
+/// two spans called `query` is meant, or ask for a span and every one inside
+/// it -- which the path can, with `span >>> "outer"`. `span >>< "query"`
+/// still finds a span by its name.
+fn compared_value(model: &Model, column: &Column, event: &Event) -> Option<ColumnValue> {
+    match column {
+        Column::Span => event
+            .span
+            .map(|s| ColumnValue::String(model.span(s).path.clone())),
+        column => column.value(event, model),
+    }
+}
+
+/// Text written as a span path, in the form a span's path is kept in:
+/// `outer|>inner` is `outer |> inner`, however much space was typed around the
+/// `|>`.
+///
+fn span_path(text: &str) -> String {
+    match text.contains("|>") {
+        true => text
+            .split("|>")
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(SPAN_SEPARATOR),
+        false => text.to_owned(),
+    }
+}
+
+/// The text an operand reads as, for `>>`, `>>>` and `>><`. A column reads
+/// as the text it is drawn with, which is not the text it compares as: `time`
+/// is one instant and `09:00:00.000000` is how it looks. A span is the
+/// exception, and reads as its path; see [`compared_value`].
+fn atom_text(model: &Model, atom: &Atom, event: &Event, span: bool) -> Option<String> {
     match atom {
-        Atom::Column(column) => column.value(event, model).map(|v| column.stringify(v)),
+        Atom::Column(column) => compared_value(model, column, event).map(|v| column.stringify(v)),
         Atom::Number(number) => Some(number.to_string()),
+        Atom::String(string) if span => Some(span_path(string)),
         Atom::String(string) => Some(string.clone()),
     }
 }
@@ -362,6 +409,49 @@ mod tests {
             filtered(&model, "time >> '07:04:38.000002'"),
             ["job failed"]
         );
+    }
+
+    #[test]
+    fn ending_with_text_asks_for_it_at_the_back_only() {
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+
+        assert_eq!(filtered(&model, "message >>< query"), ["slow query"]);
+        assert!(filtered(&model, "message >>< slow").is_empty());
+        assert_eq!(
+            filtered(&model, "target >>< er"),
+            ["job failed", "listening"]
+        );
+    }
+
+    #[test]
+    fn a_span_compares_as_its_path_from_the_outermost_span() {
+        // Two spans named `query`, one inside `request` and one on its own,
+        // and a message which holds a `|>` of its own.
+        let model = model(&[
+            r#"{"level":"INFO","fields":{"message":"nested"},"spans":[{"name":"request"},{"name":"query"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"alone"},"spans":[{"name":"query"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"in request"},"span":{"name":"request"}}"#,
+            r#"{"level":"INFO","fields":{"message":"a|>b"}}"#,
+        ]);
+
+        assert_eq!(filtered(&model, "span == 'request |> query'"), ["nested"]);
+        // The name alone is the span at the root, and not the one inside
+        // another.
+        assert_eq!(filtered(&model, "span == query"), ["alone"]);
+        // However the `|>` is spaced, on either side of the comparison.
+        assert_eq!(filtered(&model, "span == 'request|>query'"), ["nested"]);
+        assert_eq!(filtered(&model, "'request  |>query' == span"), ["nested"]);
+        // A span and everything inside it, and a span by its name wherever it
+        // is.
+        assert_eq!(
+            filtered(&model, "span >>> request"),
+            ["nested", "in request"]
+        );
+        assert_eq!(filtered(&model, "span >>< query"), ["nested", "alone"]);
+        assert_eq!(filtered(&model, "span >> '|> q'"), ["nested"]);
+        // Anything not compared with a span keeps its `|>` as it was typed.
+        assert_eq!(filtered(&model, "message == 'a|>b'"), ["a|>b"]);
+        assert!(filtered(&model, "message == 'a |> b'").is_empty());
     }
 
     #[test]
