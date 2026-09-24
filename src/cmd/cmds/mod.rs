@@ -45,6 +45,7 @@ mod help;
 mod highlight;
 mod history;
 mod open;
+mod refresh;
 mod reset;
 mod run;
 mod search;
@@ -55,7 +56,7 @@ mod stdout;
 mod target;
 
 #[rustfmt::skip]
-pub const COMMANDS: [Command; 19] = [
+pub const COMMANDS: [Command; 20] = [
     Command::help(),
     Command::exit(),
 
@@ -76,6 +77,7 @@ pub const COMMANDS: [Command; 19] = [
 
     Command::open(),
     Command::close(),
+    Command::refresh(),
     Command::run(),
     Command::stdout(),
 ];
@@ -83,11 +85,11 @@ pub const COMMANDS: [Command; 19] = [
 /// Where the help message puts a blank line: after the command each `true` sits
 /// under, to break the list into the groups the commands fall into.
 #[rustfmt::skip]
-pub const CMD_HELP_BREAKS: [bool; 19] = [
+pub const CMD_HELP_BREAKS: [bool; 20] = [
     false, true,
     false, false, false, false, false, false, false, false, true,
     false, false, false, true,
-    false, false, false, false,
+    false, false, false, false, false,
 ];
 
 /// A side bar which is a page of text to read: the help, and the list of
