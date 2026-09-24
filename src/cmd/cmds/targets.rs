@@ -1,17 +1,14 @@
+use super::column_tree::ColumnTree;
 use crate::{
     UserError,
     cmd::{
         Column, Command,
-        args::{ParsedArg, ParsedArgKind, Symbol, shown},
-        predicate::{Atom, Predicate},
+        args::{ParsedArg, ParsedArgKind},
         quote,
     },
     data::model::Model,
     input::InputSource,
-    session::{
-        Completion, History, Session, State, View,
-        tree::{TreeSidebar, TreeSource, with_ancestors},
-    },
+    session::{Completion, Session, tree::TreeSidebar},
 };
 
 impl Command {
@@ -95,268 +92,15 @@ fn targets(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
 
     session
         .view_state
-        .show_sidebar(Box::new(TreeSidebar::new(Targets {
+        .show_sidebar(Box::new(TreeSidebar::new(ColumnTree::new(
+            Column::Target,
+            "::",
+            "Targets",
+            "targets",
+            |model| model.targets().to_vec(),
             prefix,
-            filtered: Vec::new(),
-        })));
+        ))));
     Ok(())
-}
-
-/// What the side bar `targets` opens lists: every target the events carry
-/// which starts with the prefix, and every module above one.
-///
-/// The list is taken from the model on every refresh rather than once as the
-/// side bar opens, since the input can grow a new target under it.
-struct Targets {
-    prefix: Option<String>,
-    /// The targets in the filter, as of the last refresh; see
-    /// [`filtered_targets`].
-    filtered: Vec<String>,
-}
-
-impl TreeSource for Targets {
-    fn separator(&self) -> &str {
-        "::"
-    }
-
-    fn title(&self) -> String {
-        match &self.prefix {
-            None => "Targets".to_owned(),
-            Some(prefix) => format!("Targets `{}`...", shown(prefix)),
-        }
-    }
-
-    /// An input still starting up looks like this, so it has to read as an
-    /// answer rather than as a panel which failed to fill.
-    fn empty(&self) -> String {
-        match &self.prefix {
-            None => "No targets.".to_owned(),
-            Some(prefix) => format!("No targets starting with `{}`.", shown(prefix)),
-        }
-    }
-
-    /// The targets are marked from the filter on the screen, rather than the
-    /// newest one: in the middle of a walk through the history, the table is
-    /// a frame's, and a pick is run from that frame's filter.
-    fn paths(
-        &mut self,
-        model: &Model,
-        _history: &History,
-        _newest: &State,
-        shown: &State,
-    ) -> Vec<String> {
-        self.filtered = shown
-            .filter
-            .as_ref()
-            .map(filtered_targets)
-            .unwrap_or_default();
-        let prefix = self.prefix.as_deref().unwrap_or("");
-        let mut targets = with_ancestors(model.targets(), "::");
-        targets.retain(|t| t.starts_with(prefix));
-        targets
-    }
-
-    fn is_marked(&self, target: &str) -> bool {
-        self.filtered.iter().any(|t| t == target)
-    }
-
-    fn pick(&mut self, target: &str, parent: bool, session: &mut Session, view: &dyn View) {
-        // Toggled against the state on the screen, which is the one a line
-        // runs from -- in the middle of a walk through the history too.
-        let filter = toggle(session.state.filter.clone(), target, parent);
-        // Run as a line rather than set directly, so that it is a frame in
-        // the history like any other filter, and saved.
-        let line = match filter {
-            Some(filter) => format!("filter {filter}"),
-            None => "filter".to_owned(),
-        };
-        session.handle_input(&line, view);
-    }
-}
-
-/// `target == "name"`, `"name" == target` or `target >>> "name"`: the target
-/// it names and how, if it is one of those.
-///
-/// `"name" >>> target` is not one: it asks for the targets `name` starts with,
-/// not the ones starting with it.
-fn target_of(predicate: &Predicate) -> Option<(Symbol, &str)> {
-    let Predicate::Binary(lhs, op, rhs) = predicate else {
-        return None;
-    };
-    match (&**lhs, op, &**rhs) {
-        (
-            Predicate::Atom(Atom::Column(Column::Target)),
-            Symbol::EqEq | Symbol::StartsWith,
-            Predicate::Atom(Atom::String(s)),
-        )
-        | (
-            Predicate::Atom(Atom::String(s)),
-            Symbol::EqEq,
-            Predicate::Atom(Atom::Column(Column::Target)),
-        ) => Some((op.clone(), s)),
-        _ => None,
-    }
-}
-
-/// The targets a predicate ORs together, if that is all it does:
-/// `target == a | target >>> b`, or a single `target == a`.
-fn target_disjunction(predicate: &Predicate) -> Option<Vec<(Symbol, &str)>> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::Or, rhs) => {
-            let mut targets = target_disjunction(lhs)?;
-            targets.extend(target_disjunction(rhs)?);
-            Some(targets)
-        }
-        _ => Some(vec![target_of(predicate)?]),
-    }
-}
-
-/// The parts of the filter's top-level conjunction: `a & (b & c)` is `a`,
-/// `b` and `c`.
-fn conjuncts(predicate: &Predicate) -> Vec<&Predicate> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            let mut parts = conjuncts(lhs);
-            parts.extend(conjuncts(rhs));
-            parts
-        }
-        _ => vec![predicate],
-    }
-}
-
-/// The targets the filter holds the events to: every target in a disjunction
-/// of targets in the top-level conjunction, whether it asks for the target or
-/// for everything starting with it.
-///
-/// Only there, since that is the only place a target is sure to narrow the
-/// table to itself -- `level == warn | target == a` shows the events of every
-/// target, and `!(target == a)` the events of all but one.
-fn filtered_targets(filter: &Predicate) -> Vec<String> {
-    conjuncts(filter)
-        .into_iter()
-        .filter_map(target_disjunction)
-        .flatten()
-        .map(|(_, t)| t.to_owned())
-        .collect()
-}
-
-/// `target == "name"`, or `target >>> "name"`.
-fn target_is(op: Symbol, target: &str) -> Predicate {
-    Predicate::Binary(
-        Box::new(Predicate::Atom(Atom::Column(Column::Target))),
-        op,
-        Box::new(Predicate::Atom(Atom::String(target.to_owned()))),
-    )
-}
-
-/// Whether `target` is a module inside `parent`, however deep.
-///
-/// A module at a time rather than by the text: `app::dbx` starts with
-/// `app::db` and is not inside it.
-fn is_inside(target: &str, parent: &str) -> bool {
-    target
-        .strip_prefix(parent)
-        .is_some_and(|rest| rest.starts_with("::"))
-}
-
-/// The filter with `target` put into it, or taken out of it if it is there
-/// already.
-///
-/// Taken out of every disjunction of targets in the top-level conjunction, and
-/// a disjunction left with nothing in it goes altogether. Put into the first
-/// of them, so that the targets picked are ORed together -- or, where there is
-/// none, ANDed onto the end of the filter as a disjunction of its own.
-///
-/// A `parent` -- a target with others listed inside it -- goes in as
-/// `target >>> "name"`, to take them all in, and takes out the targets inside
-/// it the filter held, since they are in it already. Taken out, it is taken
-/// out like any other. Put in, parent or not, it takes out the modules above
-/// it.
-///
-/// Everything else in the filter is left as it was written.
-fn toggle(filter: Option<Predicate>, target: &str, parent: bool) -> Option<Predicate> {
-    let op = match parent {
-        true => Symbol::StartsWith,
-        false => Symbol::EqEq,
-    };
-    let Some(filter) = filter else {
-        return Some(target_is(op, target));
-    };
-    if filtered_targets(&filter).iter().any(|t| t == target) {
-        return remove(filter, &|t| t == target);
-    }
-
-    // A module above it would take it in along with everything else in the
-    // module, so it goes: the pick is for this target, not its neighbours.
-    let filter = remove(filter, &|t| {
-        is_inside(target, t) || (parent && is_inside(t, target))
-    });
-    let Some(filter) = filter else {
-        return Some(target_is(op, target));
-    };
-    let mut added = false;
-    let filter = add(filter, &op, target, &mut added);
-    Some(match added {
-        true => filter,
-        false => Predicate::Binary(
-            Box::new(filter),
-            Symbol::And,
-            Box::new(target_is(op, target)),
-        ),
-    })
-}
-
-/// A disjunction of targets rebuilt from its targets, ORed left to right as
-/// the parser reads a chain of them; `None` for no targets at all.
-fn disjunction(targets: &[(Symbol, &str)]) -> Option<Predicate> {
-    targets
-        .iter()
-        .map(|(op, t)| target_is(op.clone(), t))
-        .reduce(|lhs, rhs| Predicate::Binary(Box::new(lhs), Symbol::Or, Box::new(rhs)))
-}
-
-/// The targets `taken` picks out of each disjunction of targets in the
-/// conjunction; `None` where nothing is left.
-fn remove(predicate: Predicate, taken: &dyn Fn(&str) -> bool) -> Option<Predicate> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            match (remove(*lhs, taken), remove(*rhs, taken)) {
-                (Some(lhs), Some(rhs)) => {
-                    Some(Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs)))
-                }
-                (one, None) | (None, one) => one,
-            }
-        }
-        predicate => match target_disjunction(&predicate) {
-            Some(targets) if targets.iter().any(|(_, t)| taken(t)) => {
-                let kept: Vec<(Symbol, &str)> =
-                    targets.into_iter().filter(|(_, t)| !taken(t)).collect();
-                disjunction(&kept)
-            }
-            _ => Some(predicate),
-        },
-    }
-}
-
-/// `target` ORed onto the first disjunction of targets in the conjunction,
-/// with `added` set if there was one.
-fn add(predicate: Predicate, op: &Symbol, target: &str, added: &mut bool) -> Predicate {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            let lhs = add(*lhs, op, target, added);
-            let rhs = add(*rhs, op, target, added);
-            Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs))
-        }
-        predicate if !*added && target_disjunction(&predicate).is_some() => {
-            *added = true;
-            Predicate::Binary(
-                Box::new(predicate),
-                Symbol::Or,
-                Box::new(target_is(op.clone(), target)),
-            )
-        }
-        predicate => predicate,
-    }
 }
 
 #[cfg(test)]
@@ -371,7 +115,7 @@ mod tests {
             cmds::{exec, exec_args},
         },
         data::json,
-        session::{Key, KeyPress, Selection, SidebarOverflow, ViewState},
+        session::{Key, KeyPress, Selection, SidebarOverflow, View, ViewState},
     };
 
     /// A model with an event from each of six targets: two share a prefix
@@ -394,26 +138,6 @@ mod tests {
             serde_json::from_str::<json::Event>(&line).unwrap()
         })
         .collect()
-    }
-
-    /// A predicate as a line reads it.
-    fn predicate(input: &str) -> Predicate {
-        Predicate::parse(&parse_args(input).unwrap()).unwrap()
-    }
-
-    /// The filter `toggle` leaves, written back out as a line.
-    fn toggled(filter: &str, target: &str) -> String {
-        toggled_as(filter, target, false)
-    }
-
-    /// The filter `toggle` leaves for a target with others inside it.
-    fn toggled_parent(filter: &str, target: &str) -> String {
-        toggled_as(filter, target, true)
-    }
-
-    fn toggled_as(filter: &str, target: &str, parent: bool) -> String {
-        let filter = (!filter.is_empty()).then(|| predicate(filter));
-        toggle(filter, target, parent).map_or(String::new(), |p| p.to_string())
     }
 
     /// A view which draws nothing but keeps the selection it is told about.
@@ -727,58 +451,6 @@ demo"
     }
 
     #[test]
-    fn a_module_takes_out_everything_inside_it_however_deep() {
-        assert_eq!(toggled_parent("", "a"), r#"target >>> "a""#);
-        assert_eq!(
-            toggled_parent(r#"target == "a::b::c" | target == "d""#, "a"),
-            r#"(target == "d") | (target >>> "a")"#
-        );
-        // A module picked before is inside it like a target.
-        assert_eq!(
-            toggled_parent(r#"target >>> "a::b""#, "a"),
-            r#"target >>> "a""#
-        );
-        // A disjunction left empty goes, and the prefix is ANDed on in its
-        // place.
-        assert_eq!(
-            toggled_parent(r#"level & target == "a::b""#, "a"),
-            r#"level & (target >>> "a")"#
-        );
-        assert_eq!(toggled_parent(r#"target >>> "a""#, "a"), "");
-        // A target the filter asks for by name is taken out by name, even
-        // where it is now a module with others inside it.
-        assert_eq!(toggled_parent(r#"target == "a""#, "a"), "");
-    }
-
-    #[test]
-    fn a_target_takes_out_the_modules_above_it() {
-        assert_eq!(
-            toggled(r#"target >>> "a" | target == "d""#, "a::b"),
-            r#"(target == "d") | (target == "a::b")"#
-        );
-        // However far up, and by name as well as by prefix.
-        assert_eq!(
-            toggled(r#"target == "a" | target >>> "a::b""#, "a::b::c"),
-            r#"target == "a::b::c""#
-        );
-        assert_eq!(
-            toggled_parent(r#"target >>> "a""#, "a::b"),
-            r#"target >>> "a::b""#
-        );
-        // A module only by the text is not above it: `a::bx` is beside
-        // `a::b`, and stays.
-        assert_eq!(
-            toggled(r#"target >>> "a::bx""#, "a::b"),
-            r#"(target >>> "a::bx") | (target == "a::b")"#
-        );
-        // Left with no targets at all, the rest of the filter stays.
-        assert_eq!(
-            toggled(r#"level & target >>> "a""#, "a::b"),
-            r#"level & (target == "a::b")"#
-        );
-    }
-
-    #[test]
     fn a_toggle_is_a_filter_line_in_the_history() {
         // So that it can be walked back like any other filter, under the line
         // which would have done the same.
@@ -826,59 +498,6 @@ demo"
             let (mut session, view) = opened(&format!("filter {filter}"));
             session.handle_input("targets", &view);
             assert!(marked(&session).is_empty(), "{filter}");
-        }
-    }
-
-    #[test]
-    fn a_target_is_ored_with_the_targets_already_in_the_filter() {
-        assert_eq!(toggled("", "a"), r#"target == "a""#);
-        assert_eq!(
-            toggled(r#"target == "a""#, "b"),
-            r#"(target == "a") | (target == "b")"#
-        );
-        // And ANDed onto the rest of the filter, which is left as it was.
-        assert_eq!(
-            toggled("level == 3", "a"),
-            r#"(level == 3) & (target == "a")"#
-        );
-        assert_eq!(
-            toggled(r#"level & target == "a" & message"#, "b"),
-            r#"(level & ((target == "a") | (target == "b"))) & message"#
-        );
-    }
-
-    #[test]
-    fn a_target_is_taken_out_where_it_is_and_nothing_else_is_touched() {
-        assert_eq!(toggled(r#"target == "a""#, "a"), "");
-        assert_eq!(
-            toggled(r#"target == "a" | target == "b" | target == "c""#, "b"),
-            r#"(target == "a") | (target == "c")"#
-        );
-        // The last target in a disjunction takes the disjunction with it, and
-        // leaves the rest of the conjunction.
-        assert_eq!(toggled(r#"level & target == "a""#, "a"), "level");
-        assert_eq!(
-            toggled(r#"level & (target == "a" & message)"#, "a"),
-            "level & message"
-        );
-        // A target outside the top-level conjunction is not one the filter
-        // holds the events to, so toggling it adds it rather than taking the
-        // other out.
-        assert_eq!(
-            toggled(r#"level | target == "a""#, "a"),
-            r#"(level | (target == "a")) & (target == "a")"#
-        );
-    }
-
-    #[test]
-    fn a_toggled_filter_reads_back_as_itself() {
-        // It is run as a line, so what it writes has to parse to the filter it
-        // was written from -- a target with a quote in it included.
-        for target in ["a", "app::db", "it's", "a b"] {
-            for parent in [false, true] {
-                let filter = toggle(Some(predicate("level")), target, parent).unwrap();
-                assert_eq!(predicate(&filter.to_string()), filter, "{target}");
-            }
         }
     }
 

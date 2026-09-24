@@ -36,6 +36,7 @@ macro_rules! available_columns {
 
 mod clear;
 mod close;
+mod column_tree;
 mod columns;
 mod dirs;
 mod exit;

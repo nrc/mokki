@@ -343,6 +343,14 @@ impl Model {
         &self.targets
     }
 
+    /// Every source file the events name, as the formatter emitted it, in
+    /// alphabetical order, for the `dirs` command to list.
+    pub fn filenames(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.files.iter().map(|f| f.name.clone()).collect();
+        names.sort();
+        names
+    }
+
     /// How many events the model holds.
     ///
     /// Separate from [`events`](Self::events), which is the rendering's and
