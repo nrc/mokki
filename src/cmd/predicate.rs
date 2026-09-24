@@ -282,6 +282,20 @@ impl Predicate {
         }
     }
 
+    /// `self op rhs`, for joining two predicates which were read separately --
+    /// as `filter &=` joins the one it reads to the filter already set.
+    ///
+    /// `op` is `&` or `|`, and each side is checked as the parser would have
+    /// checked it, so what comes out is a predicate which could have been
+    /// typed: `filter foo` then `filter &= level` is refused, as
+    /// `filter foo & level` is.
+    pub fn join(self, op: Symbol, rhs: Predicate) -> Result<Predicate, UserError> {
+        debug_assert!(!compares(&op), "`{op}` is no connective");
+        check_operand(&op, "left", &self)?;
+        check_operand(&op, "right", &rhs)?;
+        Ok(Predicate::Binary(Box::new(self), op, Box::new(rhs)))
+    }
+
     /// The operator at the front of `args`, if there is one and it binds at
     /// the level asked for. An argument which is no operator at all is left
     /// where it is, for the caller which knows what it was expecting.
@@ -340,6 +354,11 @@ fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
         Symbol::At | Symbol::RightArrow | Symbol::Not => {
             Err(arg.error(format!("`{op}` joins no two predicates")))
         }
+        // Reaching here, one is anywhere but at the front of a `filter` line,
+        // which is the only place it means anything.
+        Symbol::AndEq | Symbol::OrEq => Err(arg.error(format!(
+            "`{op}` adds to the filter already set, so it can only come first in `filter`'s arguments"
+        ))),
         // A run of symbols was written to be an operator, whether or not it
         // spells one; a word was not.
         Symbol::Unknown(_) if !op.is_empty() && op.chars().all(is_symbol) => {
@@ -777,6 +796,24 @@ mod tests {
         assert_eq!(
             not_a_predicate("(level && time)"),
             "`&&` joins no two predicates"
+        );
+    }
+
+    #[test]
+    fn and_eq_and_or_eq_are_no_operators_in_a_predicate() {
+        // They mean something only at the front of a `filter` line, so the
+        // message says where they belong rather than only that they are wrong
+        // here.
+        for input in ["level &= time", "level |= time"] {
+            assert!(
+                not_a_predicate(input).contains("can only come first"),
+                "`{input}`: {}",
+                not_a_predicate(input)
+            );
+        }
+        assert_eq!(
+            not_a_predicate("&= level"),
+            "expected a predicate, found operator `&=`"
         );
     }
 

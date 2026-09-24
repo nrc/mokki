@@ -2,7 +2,7 @@ use crate::{
     UserError,
     cmd::{
         CmdState, Command,
-        args::{ParsedArg, ParsedArgKind},
+        args::{Atom, ParsedArg, ParsedArgKind, Symbol},
         cmds::placeholder_arg,
         predicate::Predicate,
     },
@@ -28,6 +28,35 @@ impl Command {
 
             if clear {
                 state.filter = None;
+                return Ok(());
+            }
+
+            // `&=` or `|=` in front: the rest of the line is joined to the
+            // filter already set rather than put in its place. With no filter
+            // set there is nothing to join it to, and the rest is the filter.
+            if let [
+                ParsedArg {
+                    kind:
+                        ParsedArgKind::Atom(Atom {
+                            text,
+                            quoted: false,
+                            ..
+                        }),
+                    ..
+                },
+                rest @ ..,
+            ] = args.as_slice()
+                && let Ok(symbol @ (Symbol::AndEq | Symbol::OrEq)) = text.parse::<Symbol>()
+            {
+                let op = match symbol {
+                    Symbol::AndEq => Symbol::And,
+                    _ => Symbol::Or,
+                };
+                let rhs = Predicate::parse(rest)?;
+                state.filter = Some(match state.filter.clone() {
+                    Some(lhs) => lhs.join(op, rhs)?,
+                    None => rhs,
+                });
             } else {
                 state.filter = Some(Predicate::parse(&args)?);
             }
@@ -55,6 +84,8 @@ op        ::= `==` | `!=` | `<` | `>` | `<=` | `>=` | `>>` | `>>>` | `>><`
 Where COL is the name of a column -- or `field(NAME)`, which is the field called NAME out of the ones the log line carried, and which any prefix of `field` will do for -- a string is a single word or quoted string, `>>` is the 'contains' operator, `>>>` is 'starts with', and `>><` is 'ends with'. Any fragment may be wrapped in parentheses for precedence.
 
 An atomic COL is true if there is any value in that column for an event.
+
+Starting the predicate with `&=` or `|=` adds it to the filter already set rather than replacing it: `filter &= level >= warn` keeps the events the current filter keeps and which are at least warnings, and `|=` joins the two with `|` the same way.
 
 `span` is compared as the span's path: the names of the spans it is inside and its own, joined by ` |> ` -- `span == 'serve |> request'`. A name on its own is a span inside no other; `span >>< request` finds a span by its name wherever it is, and `span >>> serve` a span and everything inside it.
 
@@ -161,6 +192,92 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "`==` compares two columns, and its left side is a predicate"
+        );
+    }
+
+    /// The filter left by one line and then another.
+    fn filter_after(first: &str, second: &str) -> Result<Option<Predicate>, UserError> {
+        let mut session = exec_args(&Command::filter(), first).unwrap();
+        exec(&mut session, &Command::filter(), second)?;
+        Ok(session.state.filter)
+    }
+
+    #[test]
+    fn and_eq_joins_the_line_to_the_filter_already_set() {
+        assert_eq!(
+            filter_after("level >= warn", "&= message >> x").unwrap(),
+            filter("(level >= warn) & (message >> x)")
+        );
+        assert_eq!(
+            filter_after("level >= warn", "|= message >> x").unwrap(),
+            filter("(level >= warn) | (message >> x)")
+        );
+    }
+
+    #[test]
+    fn the_whole_of_the_line_is_joined_as_one_predicate() {
+        // What follows `&=` is one operand however it is written, so the `|`
+        // in it stays inside it rather than binding to the filter already set
+        // -- and the filter already set is one operand too.
+        assert_eq!(
+            filter_after("level | span", "&= message >> x | target").unwrap(),
+            filter("(level | span) & ((message >> x) | target)")
+        );
+    }
+
+    #[test]
+    fn a_chain_of_additions_reads_as_the_chain_would_have() {
+        let mut session = exec_args(&Command::filter(), "level").unwrap();
+        exec(&mut session, &Command::filter(), "&= span").unwrap();
+        exec(&mut session, &Command::filter(), "&= target").unwrap();
+        assert_eq!(session.state.filter, filter("level & span & target"));
+    }
+
+    #[test]
+    fn adding_to_no_filter_sets_one() {
+        // There is nothing to join to, and failing would make the first
+        // filter of a session the one line which cannot be written this way.
+        assert_eq!(filter("&= level >= warn"), filter("level >= warn"));
+        assert_eq!(filter("|= level >= warn"), filter("level >= warn"));
+    }
+
+    #[test]
+    fn an_addition_is_checked_as_the_whole_predicate_would_be() {
+        // A string on its own is a filter, of a sort, but not something `&`
+        // takes; joining after the fact must not build what could not be
+        // typed.
+        let Err(error) = filter_after("foo", "&= level") else {
+            panic!("`foo & level` joins a string to a predicate");
+        };
+        assert!(error.to_string().contains("true of every event"), "{error}");
+    }
+
+    #[test]
+    fn and_eq_with_nothing_after_it_is_an_error() {
+        // Not a way to clear the filter, which `filter` on its own already is.
+        assert!(filter_after("level", "&=").is_err());
+        assert!(filter_after("level", "|= ()").is_err());
+    }
+
+    #[test]
+    fn and_eq_anywhere_but_the_front_is_an_error() {
+        let Err(error) = exec_args(&Command::filter(), "level &= span") else {
+            panic!("`&=` is no operator");
+        };
+        assert!(error.to_string().contains("can only come first"), "{error}");
+        assert!(exec_args(&Command::filter(), "(&= span)").is_err());
+        assert!(exec_args(&Command::filter(), "&= &= span").is_err());
+    }
+
+    #[test]
+    fn a_quoted_and_eq_is_a_string_to_filter_by() {
+        // Quoted, it is text like any other, not a way to add to the filter.
+        let Err(error) = filter_after("level", "'&=' span") else {
+            panic!("`'&=' span` is two operands with nothing between them");
+        };
+        assert!(
+            !error.to_string().contains("can only come first"),
+            "{error}"
         );
     }
 

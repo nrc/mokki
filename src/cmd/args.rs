@@ -309,6 +309,11 @@ pub enum Symbol {
     EndsWith,
     And,
     Or,
+    /// `&=`, which is no operator: it starts a `filter` line, to join what
+    /// follows to the filter already set with `&`.
+    AndEq,
+    /// `|=`, the same as [`Symbol::AndEq`] with `|`.
+    OrEq,
     /// A run of symbol characters which spells none of the above, kept as it
     /// was typed so that whoever rejects it can say what it was.
     Unknown(String),
@@ -331,6 +336,8 @@ impl fmt::Display for Symbol {
             Symbol::EndsWith => ">><",
             Symbol::And => "&",
             Symbol::Or => "|",
+            Symbol::AndEq => "&=",
+            Symbol::OrEq => "|=",
             Symbol::Unknown(s) => s,
         })
     }
@@ -359,6 +366,8 @@ impl FromStr for Symbol {
             ">><" => Symbol::EndsWith,
             "&" => Symbol::And,
             "|" => Symbol::Or,
+            "&=" => Symbol::AndEq,
+            "|=" => Symbol::OrEq,
             _ => Symbol::Unknown(s.to_owned()),
         })
     }
@@ -1238,6 +1247,8 @@ mod tests {
             Symbol::EndsWith,
             Symbol::And,
             Symbol::Or,
+            Symbol::AndEq,
+            Symbol::OrEq,
             Symbol::Unknown("&&".to_owned()),
         ]
     }
