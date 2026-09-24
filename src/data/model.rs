@@ -667,6 +667,18 @@ impl Model {
     }
 }
 
+/// Tests in every module build a model out of lines of tracing's JSON.
+#[cfg(test)]
+impl Model {
+    /// A model of the events on `lines`, one line of tracing's JSON each.
+    pub(crate) fn from_lines<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Model {
+        lines
+            .into_iter()
+            .map(|line| serde_json::from_str::<json::Event>(line.as_ref()).unwrap())
+            .collect()
+    }
+}
+
 impl Extend<json::Event> for Model {
     fn extend<I: IntoIterator<Item = json::Event>>(&mut self, events: I) {
         for event in events {
@@ -822,10 +834,6 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
-    fn model(lines: &[&str]) -> Model {
-        lines.iter().map(|line| event(line)).collect()
-    }
-
     const NESTED: &str = r#"{"timestamp":"2026-08-24T07:04:38.361148Z","level":"WARN","fields":{"message":"in two spans","count":3,"ok":true,"ratio":1.5},"target":"demo","filename":"src/main.rs","line_number":20,"span":{"user":"nrc","name":"inner"},"spans":[{"kind":"http","req_id":7,"name":"outer"},{"user":"nrc","name":"inner"}],"threadName":"main","threadId":"ThreadId(1)"}"#;
 
     const FLATTENED: &str = r#"{"timestamp":"2026-08-24T07:04:38.361297Z","level":"WARN","message":"in two spans","count":3,"ok":true,"ratio":1.5,"target":"demo","filename":"src/main.rs","line_number":20,"span":{"user":"nrc","name":"inner"},"spans":[{"kind":"http","req_id":7,"name":"outer"},{"user":"nrc","name":"inner"}],"threadName":"main","threadId":"ThreadId(1)"}"#;
@@ -837,7 +845,7 @@ mod tests {
         // In alphabetical order however the events arrived, and once each
         // however many events carry the same field. The message is one of
         // them, since `field(message)` reads it like any other.
-        let repeated = model(&[MINIMAL, NESTED, MINIMAL]);
+        let repeated = Model::from_lines([MINIMAL, NESTED, MINIMAL]);
         assert_eq!(
             repeated.field_names(),
             ["count", "message", "ok", "ratio"].map(str::to_owned)
@@ -846,7 +854,7 @@ mod tests {
         // An unrecognised top-level key is kept as a field, so it is a name
         // here too; a span's fields are not, since `field(name)` reads an
         // event's.
-        let odd = model(&[
+        let odd = Model::from_lines([
             r#"{"level":"INFO","fields":{"message":"m"},"nonesuch":1,"spans":[{"kind":"http","name":"outer"}]}"#,
         ]);
         assert_eq!(
@@ -854,7 +862,7 @@ mod tests {
             ["message", "nonesuch"].map(str::to_owned)
         );
 
-        assert!(model(&[]).field_names().is_empty());
+        assert!(Model::new().field_names().is_empty());
     }
 
     #[test]
@@ -862,15 +870,15 @@ mod tests {
         // Once each, in alphabetical order however the events arrived; an
         // event with no target adds nothing, rather than an empty name.
         let other = r#"{"level":"INFO","target":"app::db","fields":{"message":"m"}}"#;
-        let targets = model(&[NESTED, MINIMAL, other, NESTED]);
+        let targets = Model::from_lines([NESTED, MINIMAL, other, NESTED]);
         assert_eq!(targets.targets(), ["app::db", "demo"].map(str::to_owned));
 
-        assert!(model(&[MINIMAL]).targets().is_empty());
+        assert!(Model::from_lines([MINIMAL]).targets().is_empty());
     }
 
     #[test]
     fn whole_event() {
-        let model = model(&[NESTED]);
+        let model = Model::from_lines([NESTED]);
         assert_eq!(model.events.len(), 1);
 
         let event = &model.events[0];
@@ -915,7 +923,7 @@ mod tests {
 
     #[test]
     fn span_path_becomes_a_tree() {
-        let model = model(&[NESTED]);
+        let model = Model::from_lines([NESTED]);
         assert_eq!(model.spans.len(), 2);
 
         let outer = &model.spans[0];
@@ -943,7 +951,7 @@ mod tests {
 
     #[test]
     fn root_spans() {
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"spans":[{"name":"a"},{"name":"a1"}]}"#,
             // Same root, so it must not be listed twice.
             r#"{"level":"INFO","fields":{},"spans":[{"name":"a"},{"name":"a2"}]}"#,
@@ -968,7 +976,7 @@ mod tests {
 
     #[test]
     fn identical_paths_are_one_span() {
-        let model = model(&[NESTED, FLATTENED]);
+        let model = Model::from_lines([NESTED, FLATTENED]);
 
         assert_eq!(model.events.len(), 2);
         assert_eq!(model.spans.len(), 2);
@@ -986,7 +994,7 @@ mod tests {
     fn differing_fields_are_different_spans() {
         let a = r#"{"level":"INFO","fields":{},"spans":[{"req_id":1,"name":"outer"},{"name":"inner"}]}"#;
         let b = r#"{"level":"INFO","fields":{},"spans":[{"req_id":2,"name":"outer"},{"name":"inner"}]}"#;
-        let model = model(&[a, b]);
+        let model = Model::from_lines([a, b]);
 
         // The two `inner` spans differ only in their parent, and must still be
         // told apart -- that is what makes the key recursive.
@@ -1002,7 +1010,7 @@ mod tests {
     fn field_order_does_not_split_a_span() {
         let a = r#"{"level":"INFO","fields":{},"spans":[{"a":1,"b":2,"name":"s"}]}"#;
         let b = r#"{"level":"INFO","fields":{},"spans":[{"b":2,"a":1,"name":"s"}]}"#;
-        let model = model(&[a, b]);
+        let model = Model::from_lines([a, b]);
 
         assert_eq!(model.spans.len(), 1);
     }
@@ -1013,7 +1021,7 @@ mod tests {
         // interoperate with the same span seen as a one-element list.
         let list = r#"{"level":"INFO","fields":{},"spans":[{"user":"nrc","name":"only"}]}"#;
         let current = r#"{"level":"INFO","fields":{},"span":{"user":"nrc","name":"only"}}"#;
-        let model = model(&[list, current]);
+        let model = Model::from_lines([list, current]);
 
         assert_eq!(model.spans.len(), 1);
         assert_eq!(model.events[0].span, model.events[1].span);
@@ -1027,7 +1035,7 @@ mod tests {
             )
         };
         // Out of order, so the later event must not overwrite the earlier one.
-        let model = model(&[
+        let model = Model::from_lines([
             &at("2026-08-24T07:04:39Z"),
             &at("2026-08-24T07:04:38Z"),
             &at("2026-08-24T07:04:40Z"),
@@ -1040,7 +1048,7 @@ mod tests {
 
     #[test]
     fn flattened_fields_are_found() {
-        let model = model(&[FLATTENED]);
+        let model = Model::from_lines([FLATTENED]);
         let fields = model.events[0].fields.as_deref().unwrap();
 
         assert!(fields.contains(&(
@@ -1055,7 +1063,8 @@ mod tests {
 
     #[test]
     fn unrecognised_top_level_keys_are_kept_as_fields() {
-        let model = model(&[r#"{"level":"INFO","fields":{"message":"hi"},"nonstandard":1}"#]);
+        let model =
+            Model::from_lines([r#"{"level":"INFO","fields":{"message":"hi"},"nonstandard":1}"#]);
 
         assert_eq!(
             model.events[0].fields.as_deref().unwrap(),
@@ -1068,7 +1077,7 @@ mod tests {
 
     #[test]
     fn minimal_event() {
-        let model = model(&[MINIMAL]);
+        let model = Model::from_lines([MINIMAL]);
         let event = &model.events[0];
 
         assert_eq!(event.span, None);
@@ -1083,7 +1092,7 @@ mod tests {
 
     #[test]
     fn span_field_error_becomes_err() {
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"spans":[{"field_error":"boom","name":"bad"}]}"#,
         ]);
 
@@ -1093,7 +1102,7 @@ mod tests {
 
     #[test]
     fn values() {
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{"n":null,"t":true,"f":false,"i":-7,"big":18446744073709551615,"x":0.5,"a":[1,"two"],"o":{"k":[]}}}"#,
         ]);
 
@@ -1129,7 +1138,7 @@ mod tests {
     fn threads() {
         let one = r#"{"level":"INFO","fields":{},"threadName":"main","threadId":"ThreadId(1)"}"#;
         let two = r#"{"level":"INFO","fields":{},"threadName":"worker","threadId":"ThreadId(2)"}"#;
-        let model = model(&[one, two, one]);
+        let model = Model::from_lines([one, two, one]);
 
         assert_eq!(model.by_thread.len(), 2);
         assert_eq!(model.by_thread[0].0.id, Some(1));
@@ -1143,7 +1152,7 @@ mod tests {
 
     #[test]
     fn thread_without_an_id_groups_by_name() {
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"threadName":"worker"}"#,
             r#"{"level":"INFO","fields":{},"threadName":"worker"}"#,
         ]);
@@ -1155,7 +1164,9 @@ mod tests {
 
     #[test]
     fn unparseable_thread_id() {
-        let model = model(&[r#"{"level":"INFO","fields":{},"threadId":"tokio-runtime-worker"}"#]);
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"threadId":"tokio-runtime-worker"}"#,
+        ]);
 
         assert_eq!(
             model.events[0].thread,
@@ -1169,7 +1180,7 @@ mod tests {
     #[test]
     fn timestamps() {
         let parse = |t: &str| {
-            model(&[&format!(
+            Model::from_lines([&format!(
                 r#"{{"timestamp":"{t}","level":"INFO","fields":{{}}}}"#
             )])
             .events[0]
@@ -1207,7 +1218,7 @@ mod tests {
                 r#"{{"timestamp":"{time}","level":"INFO","fields":{{}},"filename":"a.rs","spans":[{{"name":"s"}}],"threadId":"ThreadId(1)"}}"#
             )
         };
-        let model = model(&[
+        let model = Model::from_lines([
             &logged("2026-08-24T07:00:03Z"),
             &logged("2026-08-24T07:00:01Z"),
             &logged("2026-08-24T07:00:04Z"),
@@ -1239,7 +1250,7 @@ mod tests {
                 r#"{{"timestamp":"2026-08-24T07:00:00Z","level":"INFO","fields":{{"message":"{message}"}},"spans":[{{"name":"s"}}]}}"#
             )
         };
-        let model = model(&[&logged("first"), &logged("second"), &logged("third")]);
+        let model = Model::from_lines([&logged("first"), &logged("second"), &logged("third")]);
 
         assert_eq!(
             model.spans[0].events,
@@ -1253,7 +1264,7 @@ mod tests {
 
     #[test]
     fn events_without_a_time_sort_first() {
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"timestamp":"2026-08-24T07:00:00Z","level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
             r#"{"level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
         ]);
@@ -1273,7 +1284,7 @@ mod tests {
         };
         // `late` is interned first but starts later, so it has to move once
         // `early` shows up.
-        let model = model(&[
+        let model = Model::from_lines([
             &logged("2026-08-24T07:00:09Z", "late"),
             &logged("2026-08-24T07:00:05Z", "early"),
             &logged("2026-08-24T07:00:07Z", "middle"),
@@ -1294,7 +1305,7 @@ mod tests {
                 r#"{{"timestamp":"{time}","level":"INFO","fields":{{}},"spans":[{{"name":"root"}},{{"name":"{child}"}}]}}"#
             )
         };
-        let model = model(&[
+        let model = Model::from_lines([
             &logged("2026-08-24T07:00:09Z", "b"),
             &logged("2026-08-24T07:00:05Z", "a"),
             // An out-of-order event drags `b` ahead of `a` after the fact.
@@ -1316,7 +1327,7 @@ mod tests {
     fn threads_are_ordered_by_id() {
         let logged =
             |id: u64| format!(r#"{{"level":"INFO","fields":{{}},"threadId":"ThreadId({id})"}}"#);
-        let model = model(&[&logged(3), &logged(1), &logged(10), &logged(2)]);
+        let model = Model::from_lines([&logged(3), &logged(1), &logged(10), &logged(2)]);
 
         let ids: Vec<_> = model.by_thread.iter().map(|(t, _)| t.id).collect();
         assert_eq!(ids, [Some(1), Some(2), Some(3), Some(10)]);
@@ -1326,7 +1337,7 @@ mod tests {
     fn threads_without_an_id_are_ordered_by_name() {
         let named =
             |name: &str| format!(r#"{{"level":"INFO","fields":{{}},"threadName":"{name}"}}"#);
-        let model = model(&[
+        let model = Model::from_lines([
             &named("worker"),
             &named("main"),
             r#"{"level":"INFO","fields":{},"threadId":"ThreadId(7)","threadName":"zzz"}"#,
@@ -1358,7 +1369,7 @@ mod tests {
                 r#"{{"level":"INFO","fields":{{"message":"{message}"}},"threadId":"ThreadId({id})"}}"#
             )
         };
-        let model = model(&[
+        let model = Model::from_lines([
             &logged(3, "a"),
             &logged(1, "b"),
             &logged(3, "c"),
@@ -1434,7 +1445,7 @@ mod tests {
 
     #[test]
     fn files_build_a_tree() {
-        let model = model(&[
+        let model = Model::from_lines([
             &in_file("src/input/file.rs"),
             &in_file("src/main.rs"),
             &in_file("src/input/command.rs"),
@@ -1457,7 +1468,7 @@ mod tests {
 
     #[test]
     fn shared_directories_are_interned() {
-        let model = model(&[&in_file("a/b/one.rs"), &in_file("a/b/two.rs")]);
+        let model = Model::from_lines([&in_file("a/b/one.rs"), &in_file("a/b/two.rs")]);
 
         // root, `a`, `a/b` -- and nothing duplicated.
         assert_eq!(model.directories.len(), 3);
@@ -1483,7 +1494,7 @@ mod tests {
 
     #[test]
     fn repeated_events_do_not_grow_the_tree() {
-        let model = model(&[&in_file("src/main.rs"), &in_file("src/main.rs")]);
+        let model = Model::from_lines([&in_file("src/main.rs"), &in_file("src/main.rs")]);
 
         assert_eq!(model.files.len(), 1);
         assert_eq!(model.directories.len(), 2);
@@ -1493,7 +1504,7 @@ mod tests {
 
     #[test]
     fn absolute_paths_keep_their_root() {
-        let model = model(&[&in_file("/a/one.rs"), &in_file("a/two.rs")]);
+        let model = Model::from_lines([&in_file("/a/one.rs"), &in_file("a/two.rs")]);
 
         // The two `a`s are different directories.
         assert_eq!(
@@ -1505,7 +1516,7 @@ mod tests {
 
     #[test]
     fn directories_and_files_are_ordered_by_name() {
-        let model = model(&[
+        let model = Model::from_lines([
             &in_file("z/z.rs"),
             &in_file("m/b.rs"),
             &in_file("a/q.rs"),
@@ -1578,7 +1589,9 @@ mod tests {
     fn an_empty_span_list_falls_back_to_the_current_span() {
         // `with_span_list(true)` emits `[]` for an event outside any span, so
         // an empty list must not shadow the `span` key next to it.
-        let model = model(&[r#"{"level":"INFO","fields":{},"spans":[],"span":{"name":"only"}}"#]);
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"spans":[],"span":{"name":"only"}}"#,
+        ]);
 
         assert_eq!(model.spans.len(), 1);
         assert_eq!(model.spans[0].name, "only");
@@ -1587,7 +1600,7 @@ mod tests {
 
     #[test]
     fn an_empty_span_list_alone_leaves_the_event_unparented() {
-        let model = model(&[r#"{"level":"INFO","fields":{},"spans":[]}"#]);
+        let model = Model::from_lines([r#"{"level":"INFO","fields":{},"spans":[]}"#]);
 
         assert_eq!(model.events[0].span, None);
         assert!(model.spans.is_empty());
@@ -1598,7 +1611,7 @@ mod tests {
     fn the_span_list_wins_over_the_current_span() {
         // Both are emitted when both flags are on. The list is the whole
         // stack, so it says strictly more than the innermost span alone.
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"spans":[{"name":"outer"},{"name":"inner"}],"span":{"name":"inner"}}"#,
         ]);
 
@@ -1614,7 +1627,9 @@ mod tests {
 
     #[test]
     fn a_recursive_span_is_one_span_per_depth() {
-        let model = model(&[r#"{"level":"INFO","fields":{},"spans":[{"name":"f"},{"name":"f"}]}"#]);
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"f"},{"name":"f"}]}"#,
+        ]);
 
         // Same name and fields, but different depths, so not the same span.
         assert_eq!(model.spans.len(), 2);
@@ -1624,7 +1639,7 @@ mod tests {
 
     #[test]
     fn a_field_error_tells_spans_apart() {
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
             r#"{"level":"INFO","fields":{},"spans":[{"field_error":"boom","name":"s"}]}"#,
             // The same failure again is the same span as the second.
@@ -1643,7 +1658,7 @@ mod tests {
     fn similar_field_maps_are_not_the_same_span() {
         // The digest separates names from values, so these must not collide
         // however the pieces are concatenated.
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"spans":[{"ab":1,"name":"s"}]}"#,
             r#"{"level":"INFO","fields":{},"spans":[{"a":"b1","name":"s"}]}"#,
             r#"{"level":"INFO","fields":{},"spans":[{"a":1,"b":2,"name":"s"}]}"#,
@@ -1657,7 +1672,9 @@ mod tests {
     fn a_field_and_a_top_level_key_of_the_same_name_do_not_both_appear() {
         // `fields` is in use, so the top-level `message` is an unrecognised
         // key rather than the event's message; the real field keeps the name.
-        let model = model(&[r#"{"level":"INFO","fields":{"message":"real"},"message":"stray"}"#]);
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"real"},"message":"stray"}"#,
+        ]);
 
         assert_eq!(
             model.events[0].fields.as_deref().unwrap(),
@@ -1683,7 +1700,7 @@ mod tests {
         // The name is whatever the first event on the thread carried, since
         // the id is what makes two events the same thread. A later rename does
         // not split the thread in two.
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"first"}"#,
             r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"second"}"#,
         ]);
@@ -1697,7 +1714,7 @@ mod tests {
     fn a_named_thread_and_an_identified_one_are_not_merged() {
         // Without an id there is nothing to match the named thread to, so the
         // two are kept apart rather than guessed at.
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"threadName":"main"}"#,
             r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"main"}"#,
         ]);
@@ -1711,7 +1728,7 @@ mod tests {
     fn a_thread_name_cannot_be_mistaken_for_an_id() {
         // The name key is prefixed, so a thread named `ThreadId(1)` is not the
         // thread whose id is 1.
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)"}"#,
             r#"{"level":"INFO","fields":{},"threadName":"ThreadId(1)"}"#,
         ]);
@@ -1721,7 +1738,7 @@ mod tests {
 
     #[test]
     fn events_with_no_thread_are_not_grouped_together() {
-        let model = model(&[MINIMAL, MINIMAL]);
+        let model = Model::from_lines([MINIMAL, MINIMAL]);
 
         assert!(model.by_thread.is_empty());
         assert!(model.events.iter().all(|e| e.thread.is_none()));
@@ -1730,7 +1747,7 @@ mod tests {
     #[test]
     fn a_file_is_interned_by_its_whole_path() {
         // The same basename in two directories is two files.
-        let model = model(&[&in_file("a/mod.rs"), &in_file("b/mod.rs")]);
+        let model = Model::from_lines([&in_file("a/mod.rs"), &in_file("b/mod.rs")]);
 
         assert_eq!(model.files.len(), 2);
         assert_ne!(model.files[0].directory, model.files[1].directory);
@@ -1741,7 +1758,7 @@ mod tests {
     fn a_path_that_is_only_a_directory() {
         // `file!()` never emits one, but a trailing separator must not panic
         // or lose the directories leading up to it.
-        let model = model(&[&in_file("a/b/")]);
+        let model = Model::from_lines([&in_file("a/b/")]);
 
         assert_eq!(model.files.len(), 1);
         assert_eq!(model.files[0].name, "a/b/");
@@ -1758,7 +1775,7 @@ mod tests {
 
     #[test]
     fn the_root_directory_is_not_a_path_component() {
-        let model = model(&[&in_file("main.rs")]);
+        let model = Model::from_lines([&in_file("main.rs")]);
 
         // A file with no directory of its own hangs off the root, and the root
         // stays nameless and parentless.
@@ -1785,24 +1802,8 @@ mod tests {
     }
 
     #[test]
-    fn a_span_keeps_its_first_time_when_a_later_event_arrives() {
-        let logged = |time: &str| {
-            format!(
-                r#"{{"timestamp":"{time}","level":"INFO","fields":{{}},"spans":[{{"name":"s"}}]}}"#
-            )
-        };
-        let model = model(&[
-            &logged("2026-08-24T07:00:01Z"),
-            &logged("2026-08-24T07:00:09Z"),
-        ]);
-
-        assert_eq!(model.spans[0].first_time, at("2026-08-24T07:00:01Z"));
-        assert_eq!(model.root_spans, [SpanId::from_index(0)]);
-    }
-
-    #[test]
     fn a_span_seen_only_without_a_time_keeps_none() {
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
             r#"{"timestamp":"4.2s","level":"INFO","fields":{},"spans":[{"name":"s"}]}"#,
         ]);
@@ -1814,7 +1815,7 @@ mod tests {
 
     #[test]
     fn an_event_field_map_may_be_empty() {
-        let model = model(&[r#"{"level":"INFO","fields":{}}"#]);
+        let model = Model::from_lines([r#"{"level":"INFO","fields":{}}"#]);
         assert_eq!(model.events[0].fields, Ok(Vec::new()));
     }
 

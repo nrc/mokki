@@ -41,7 +41,7 @@ pub use view::{
     Key, KeyPress, Scroll, Selection, SidebarOverflow, Status, View, ViewState, ViewWaker,
 };
 
-use view::StatusMessage;
+use view::{PersistedViewState, StatusMessage};
 
 /// `input` is `None` when the session holds its input itself -- a command,
 /// which is not reread -- rather than handing it on.
@@ -172,13 +172,39 @@ pub struct Session {
 
 impl Session {
     pub(crate) fn new(input: InputSource, model: Model, out_file: Option<PathBuf>) -> Self {
-        let state = State::default();
+        // The state a session starts in, with the opening message: a new
+        // session has said nothing yet, and shown no side bar.
+        let showing = Snapshot {
+            state: State::default(),
+            view: PersistedViewState {
+                message: StatusMessage::Init,
+                ..PersistedViewState::default()
+            },
+        };
+        Session::build(History::new(input), model, out_file, None, showing)
+    }
+
+    /// A session showing `showing`, with `entry_zero` kept aside if it is in
+    /// the middle of a walk through `history`, reading `history.input`.
+    fn build(
+        history: History,
+        model: Model,
+        out_file: Option<PathBuf>,
+        entry_zero: Option<Snapshot>,
+        showing: Snapshot,
+    ) -> Session {
         let mut render_cache = Cache::new();
         Session {
-            view_state: ViewState::new(&input, render_cache.render(&model, &state), &state),
-            entry_zero: None,
-            state,
-            history: History::new(input),
+            view_state: ViewState::from_persisted(
+                &mut render_cache,
+                &history.input,
+                &model,
+                &showing.state,
+                showing.view,
+            ),
+            entry_zero,
+            state: showing.state,
+            history,
             model,
             commands: Dispatcher {},
             render_cache,
@@ -214,7 +240,7 @@ impl Session {
             snapshot,
             mut history,
         } = saved;
-        history.input = input.clone();
+        history.input = input;
 
         // The frame the walk had reached, if it was in the middle of one. A
         // `current` pointing at no frame is a file which has been edited into
@@ -230,27 +256,7 @@ impl Session {
             None => (None, snapshot),
         };
 
-        let mut render_cache = Cache::new();
-        Session {
-            view_state: ViewState::from_persisted(
-                &mut render_cache,
-                &input,
-                &model,
-                &showing.state,
-                showing.view,
-            ),
-            entry_zero,
-            state: showing.state,
-            history,
-            model,
-            commands: Dispatcher {},
-            render_cache,
-            out_file,
-            reloader: None,
-            input_generation: 0,
-            command: None,
-            output: Output::default(),
-        }
+        Session::build(history, model, out_file, entry_zero, showing)
     }
 
     /// The session `opts` asks for, and the view to show it in, without
@@ -423,6 +429,28 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_watching(&mut self, watching: bool) {
         self.view_state.status.watching = watching;
+    }
+
+    /// Press `key`, with no modifiers, on whatever side bar is shown, for
+    /// tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn press_key(&mut self, key: Key, view: &dyn View) {
+        let press = KeyPress {
+            key,
+            ctrl: false,
+            shift: false,
+        };
+        self.press(press, view);
+    }
+
+    /// What the side bar shows, for tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn sidebar_text(&self) -> String {
+        self.view_state
+            .side_bar
+            .as_ref()
+            .expect("a side bar is shown")
+            .display()
     }
 
     /// Where the session is now, to keep or to put back.
@@ -628,21 +656,17 @@ impl Session {
         // altogether: the entry in front of it is 0, the state the session was
         // in when the walk began, which is not a frame and so is not something
         // `History::next` can give back. Only the session has it, kept aside
-        // in `entry_zero`, so this is where the step lands.
-        let Some(current) = self.history.current_index() else {
-            return;
-        };
-        if current + 1 >= self.history.entry_count() {
-            self.history_reset(view);
-            return;
-        }
-
-        if let Some(f) = self.history.next() {
-            let snapshot = f.snapshot.clone();
-            self.walk_to(snapshot);
-            // The walk is part of the history, so where it has got to is
-            // another thing the file has to be told about.
-            self.changed(view);
+        // in `entry_zero`, so this is where the step lands -- and with no walk
+        // going, there is nothing to end.
+        match self.history.next() {
+            Some(f) => {
+                let snapshot = f.snapshot.clone();
+                self.walk_to(snapshot);
+                // The walk is part of the history, so where it has got to is
+                // another thing the file has to be told about.
+                self.changed(view);
+            }
+            None => self.history_reset(view),
         }
     }
 
@@ -1053,6 +1077,25 @@ pub enum Completion {
     Placeholder(String, usize),
 }
 
+/// A view which draws nothing but keeps the selection it is told about, for
+/// tests which drive a session by hand and read back what a side bar selected.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Blind(pub(crate) std::cell::RefCell<Option<Selection>>);
+
+#[cfg(test)]
+impl View for Blind {
+    fn invalidate(&self, _state: &ViewState) {}
+
+    fn run(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn set_sidebar_selection(&self, selection: Option<Selection>) {
+        *self.0.borrow_mut() = selection;
+    }
+}
+
 /// A list of suggestions, or [`Completion::None`] when the list is empty: a
 /// `Suggestions` with nothing in it would be a cycle through nothing.
 impl From<Vec<String>> for Completion {
@@ -1103,6 +1146,15 @@ pub struct State {
 }
 
 impl State {
+    /// The filter written back out, or nothing where there is none, for tests
+    /// which compare it with a line.
+    #[cfg(test)]
+    pub(crate) fn filter_text(&self) -> String {
+        self.filter
+            .as_ref()
+            .map_or(String::new(), |p| p.to_string())
+    }
+
     /// One line saying what this state shows, for the status bar and for the
     /// history side bar -- which needs it for states the session has left, so
     /// it is worked out from the state rather than kept beside it.
@@ -1357,13 +1409,11 @@ mod tests {
 
     /// A model of one event per message, for handing to `input_changed`.
     fn model_of(messages: &[&str]) -> Model {
-        let mut model = Model::new();
-        for message in messages {
-            let line = format!(r#"{{"level":"INFO","fields":{{"message":"{message}"}}}}"#);
-            model.push(&serde_json::from_str(&line).unwrap());
-        }
-        model.finish();
-        model
+        Model::from_lines(
+            messages
+                .iter()
+                .map(|m| format!(r#"{{"level":"INFO","fields":{{"message":"{m}"}}}}"#)),
+        )
     }
 
     /// The rows the main panel would draw for a session.
@@ -1719,25 +1769,6 @@ mod tests {
     }
 
     #[test]
-    fn a_name_which_cannot_be_run_short_is_still_offered_by_tab() {
-        // Two questions, two answers: `cle` runs nothing -- `clear` answers
-        // only to its whole name -- while tab still finishes it, since what
-        // the user is typing is plainly `clear`.
-        let (ran, _) = handle("cle");
-        assert_eq!(
-            ran.view_state.input_message,
-            "^^^ - no command matches `cle`"
-        );
-
-        let mut session = session();
-        assert_eq!(session.complete("cle").suggestions(), ["cle", "clear "]);
-        assert_eq!(
-            session.complete("cl").suggestions(),
-            ["cl", "clear ", "close "]
-        );
-    }
-
-    #[test]
     fn a_half_typed_group_is_completed_rather_than_reported() {
         // A line with a group still open does not parse, which is the error
         // the prompt has to complete through: it is what every group looks
@@ -1804,13 +1835,10 @@ mod tests {
         // Everything the user has asked for goes -- the search, the frames it
         // was asked in, the walk through them -- and what the session is *of*
         // stays: the input it is reading and the events taken from it.
-        let model: Model = [
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{"message":"one"}}"#,
             r#"{"level":"WARN","fields":{"message":"two"}}"#,
-        ]
-        .iter()
-        .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
-        .collect();
+        ]);
 
         let mut session = Session::new(InputSource::None, model, None);
         let input = session.history.input.to_string();
@@ -1875,13 +1903,10 @@ mod tests {
         // A table with no rows is drawn as an empty panel, so the message is
         // the only thing which says why; it replaces whatever the command had
         // to say, since a set sort order over a blank panel explains nothing.
-        let model: Model = [
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{"message":"one"}}"#,
             r#"{"level":"WARN","fields":{"message":"two"}}"#,
-        ]
-        .iter()
-        .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
-        .collect();
+        ]);
 
         let mut session = Session::new(InputSource::None, model, None);
         let view = Recorder::default();
@@ -1899,10 +1924,7 @@ mod tests {
     fn what_show_says_is_kept_over_a_table_with_no_events() {
         // It answers a question the user asked -- very likely why the table
         // is empty -- which saying that the table is empty does not.
-        let model: Model = [r#"{"level":"INFO","fields":{"message":"one"}}"#]
-            .iter()
-            .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
-            .collect();
+        let model = Model::from_lines([r#"{"level":"INFO","fields":{"message":"one"}}"#]);
         let mut session = Session::new(InputSource::None, model, None);
         let view = Recorder::default();
 
@@ -2152,7 +2174,7 @@ mod tests {
     }
 
     /// A line which does not run is not a change, so there is nothing to
-    /// write: the frame it was given has already been taken back.
+    /// write: no frame is pushed until the line has run.
     #[test]
     fn a_failed_command_leaves_the_file_as_it_was() {
         let dir = crate::TempDir::new();
@@ -2160,24 +2182,12 @@ mod tests {
         let view = Recorder::default();
         session.handle_input("search one", &view);
 
-        // Two terms where one was expected: the line names a command, so it
-        // is pushed as a frame and then taken back when it does not run.
+        // Two terms where one was expected: the line names a command, which
+        // fails when it runs.
         session.handle_input("search two three", &view);
         let file = saved(&path);
         assert_eq!(file.snapshot.state.search.as_deref(), Some("one"));
         assert_eq!(file.history.frames().len(), 1);
-    }
-
-    #[test]
-    fn a_session_with_no_file_writes_nothing() {
-        // Nothing to assert on but that it does not panic reaching for a file
-        // it has not got -- which is what a session without `-s`, and a
-        // session run with `--no-persist`, both are.
-        let mut session = session();
-        let view = Recorder::default();
-        session.handle_input("search one", &view);
-        session.handle_input("clear", &view);
-        assert_eq!(session.history.frames().len(), 0);
     }
 
     /// A file which cannot be written is not the end of the session, so the

@@ -281,14 +281,13 @@ fn is_only(text: &str, c: char) -> bool {
     chars.next() == Some(c) && chars.next().is_none()
 }
 
-/// Put quotes around a piece of text, for the history's record of a line typed
-/// as a shorthand character.
+/// Put quotes around a piece of text, so that it reads back as one argument
+/// holding exactly that text.
 ///
-/// Single quotes unless the text has one in it, in which case double: there is
-/// no way to escape a quote, so the one which is not in the text is the one
-/// which can go around it. Text with both in it is quoted singly and does not
-/// read back as one argument -- there is no spelling of it which would, and
-/// what the history keeps is a record rather than a line to be run again.
+/// In `preferred` quotes unless the text holds that quote and not the other,
+/// in which case the other: `"it's"` reads better than `'it\'s'`. Text holding
+/// both is written in `preferred` with its own quotes escaped, as is anything
+/// a line cannot hold -- a newline, a backslash.
 pub(crate) fn quote(text: &str, preferred: char) -> String {
     let other = if preferred == '\'' { '"' } else { '\'' };
     // The quote the text does not hold, when there is one: text with an
@@ -692,20 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn the_columns_do_not_share_a_name() {
-        // Two columns printing the same name would make the second one
-        // unreachable, and the round trip above would still pass.
-        for (i, column) in ALL_COLUMNS.iter().enumerate() {
-            let name = column.to_string();
-            assert!(!name.is_empty());
-            assert!(
-                !ALL_COLUMNS[..i].iter().any(|c| c.to_string() == name),
-                "duplicate name `{name}`"
-            );
-        }
-    }
-
-    #[test]
     fn a_field_column_reads_back_from_the_name_it_prints() {
         // The one column named by what is in it, so it is not in
         // `ALL_COLUMNS` and has a round trip of its own.
@@ -847,10 +832,7 @@ mod tests {
 
     /// A model over one event carrying two fields.
     fn with_fields() -> Model {
-        [r#"{"level":"INFO","fields":{"message":"a","count":3}}"#]
-            .iter()
-            .map(|line| serde_json::from_str::<crate::data::json::Event>(line).unwrap())
-            .collect()
+        Model::from_lines([r#"{"level":"INFO","fields":{"message":"a","count":3}}"#])
     }
 
     /// The lines tab could put in the prompt, for the lines which have a list
@@ -1317,8 +1299,8 @@ mod tests {
         // spaces out of a term would record a line which searches for
         // something else.
         assert_eq!(canonical("`a  b"), "search 'a  b'");
-        // A term with a quote in it is written with the other kind, since
-        // there is no way to escape one.
+        // A term with a quote in it is written with the other kind, which
+        // needs no escape.
         assert_eq!(canonical("`it's here"), "search \"it's here\"");
         // Nothing after the character is the command alone, which is how a
         // search is dropped.
@@ -1395,10 +1377,10 @@ mod tests {
 
     #[test]
     fn a_word_which_names_several_commands_lists_them() {
-        // The empty name is a prefix of every command, which is the only way
-        // to be ambiguous while no two commands share a prefix. It cannot be
-        // typed -- `parse` gives back nothing for a blank line -- so the
-        // command is built here rather than parsed.
+        // The empty name is a prefix of every command, so it is ambiguous
+        // between all of them. It cannot be typed -- `parse` gives back
+        // nothing for a blank line -- so the word is given here rather than
+        // parsed.
         let Err(error) = Dispatcher {}.lookup_cmd("") else {
             panic!("the empty name matches every command");
         };

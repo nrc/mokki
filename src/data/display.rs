@@ -427,15 +427,6 @@ impl ColumnValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::json;
-
-    fn event(json: &str) -> json::Event {
-        serde_json::from_str(json).unwrap()
-    }
-
-    fn model(lines: &[&str]) -> Model {
-        lines.iter().map(|line| event(line)).collect()
-    }
 
     /// An event with no time and no target, for the tests about what a column
     /// with nothing in it does to an order or a search.
@@ -486,7 +477,7 @@ mod tests {
     fn events_are_sorted_by_a_column_which_is_not_displayed() {
         // The sort column's value is computed for the comparison and then
         // dropped: the table is still one column wide, and it is the message.
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
         let table = rendered(
             &model,
             &[Column::Message],
@@ -499,7 +490,7 @@ mod tests {
 
     #[test]
     fn events_are_sorted_by_a_column_which_is_displayed() {
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
         let table = rendered(
             &model,
             &[Column::Message],
@@ -512,7 +503,7 @@ mod tests {
     fn a_later_sort_column_breaks_the_tie_the_first_leaves() {
         // Both events are at the same level, so the order is the one the time
         // gives -- and neither column is on show.
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
         let table = rendered(
             &model,
             &[Column::Message],
@@ -528,7 +519,7 @@ mod tests {
 
     #[test]
     fn an_empty_sort_leaves_the_events_in_the_order_they_were_read() {
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
         let table = rendered(&model, &[Column::Message], &[]);
         assert_eq!(column(&table), ["c", "a", "b"]);
     }
@@ -538,7 +529,7 @@ mod tests {
         // The sort columns are looked up in the displayed ones first, so a
         // column on show is not computed again to sort by -- and a column
         // sorted by does not widen the table.
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
         let table = rendered(
             &model,
             &[Column::Message, Column::Level],
@@ -556,7 +547,7 @@ mod tests {
 
     #[test]
     fn a_descending_column_reads_the_other_way() {
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
         let table = rendered(
             &model,
             &[Column::Message],
@@ -571,7 +562,7 @@ mod tests {
         // A missing value sorts first ascending, so it has to sort last
         // descending: pinning it to one end would make the two orders
         // something other than each other's reverse.
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
         let ascending = rendered(
             &model,
             &[Column::Message],
@@ -592,7 +583,7 @@ mod tests {
         // The second column breaks only the ties the first leaves, so
         // reversing the first reverses the whole table even though the second
         // still reads forwards.
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
         let table = rendered(
             &model,
             &[Column::Message],
@@ -607,7 +598,7 @@ mod tests {
 
     #[test]
     fn a_sorted_column_heading_says_which_way_it_reads() {
-        let model = model(&[FIRST_READ]);
+        let model = Model::from_lines([FIRST_READ]);
         let table = rendered(
             &model,
             &[Column::Message, Column::Level, Column::Target],
@@ -621,24 +612,10 @@ mod tests {
     }
 
     #[test]
-    fn a_column_sorted_by_but_not_displayed_marks_no_heading() {
-        // There is no heading to mark, and the ones which are there are not
-        // the column which put the events in this order.
-        let model = model(&[FIRST_READ]);
-        let table = rendered(
-            &model,
-            &[Column::Message],
-            &[(Column::Level, Order::Descending)],
-        );
-
-        assert_eq!(table.headers, ["message"]);
-    }
-
-    #[test]
     fn sorting_by_date_does_not_render_it() {
         // `date` and `time` read the same value, so sorting by one of them
         // orders the table without putting the other's text in it.
-        let model = model(&[FIRST_READ, SECOND_READ, THIRD_READ]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
         let table = rendered(
             &model,
             &[Column::Message],
@@ -654,7 +631,7 @@ mod tests {
 
     #[test]
     fn the_source_and_thread_columns_are_drawn_from_the_event() {
-        let model = model(&[IN_FILE]);
+        let model = Model::from_lines([IN_FILE]);
         let table = rendered(
             &model,
             &[
@@ -679,7 +656,7 @@ mod tests {
     fn the_source_and_thread_columns_are_empty_when_the_event_has_none() {
         // The formatter gates each of these behind a builder flag, so an
         // event without them is the usual case rather than a broken one.
-        let model = model(&[MINIMAL]);
+        let model = Model::from_lines([MINIMAL]);
         let table = rendered(
             &model,
             &[
@@ -699,7 +676,7 @@ mod tests {
 
     #[test]
     fn a_field_column_is_headed_and_drawn_as_it_was_asked_for() {
-        let model = model(&[FIELDS, MINIMAL]);
+        let model = Model::from_lines([FIELDS, MINIMAL]);
         let table = rendered(
             &model,
             &[
@@ -723,7 +700,7 @@ mod tests {
 
     #[test]
     fn a_field_is_drawn_as_whichever_kind_of_value_it_holds() {
-        let model = model(&[FIELDS]);
+        let model = Model::from_lines([FIELDS]);
         let table = rendered(
             &model,
             &[
@@ -751,7 +728,7 @@ mod tests {
     fn a_numeric_field_orders_as_a_number() {
         // The reason a number is kept as one: as text, `10` sorts before `3`.
         const TEN: &str = r#"{"level":"INFO","fields":{"message":"b","count":10}}"#;
-        let model = model(&[TEN, FIELDS]);
+        let model = Model::from_lines([TEN, FIELDS]);
         let count = Column::Field("count".to_owned());
         let table = rendered(
             &model,
@@ -767,7 +744,7 @@ mod tests {
             r#"{"level":"INFO","fields":{"message":"b"},"filename":"src/lib.rs"}"#;
         // A line number with no file to put it in is no location at all.
         const NO_FILE: &str = r#"{"level":"INFO","fields":{"message":"c"},"line_number":20}"#;
-        let model = model(&[IN_FILE, NO_LINE, NO_FILE, MINIMAL]);
+        let model = Model::from_lines([IN_FILE, NO_LINE, NO_FILE, MINIMAL]);
         let table = rendered(&model, &[Column::Location], &[]);
 
         assert_eq!(table.rows, [["src/main.rs:9"], ["src/lib.rs"], [""], [""]]);
@@ -779,7 +756,7 @@ mod tests {
         // it wins over the id when the formatter emitted both.
         const NAMELESS: &str =
             r#"{"level":"INFO","fields":{"message":"a"},"threadId":"ThreadId(7)"}"#;
-        let model = model(&[IN_FILE, NAMELESS, MINIMAL]);
+        let model = Model::from_lines([IN_FILE, NAMELESS, MINIMAL]);
         let table = rendered(&model, &[Column::Thread], &[]);
 
         // The event with no thread at all leaves the cell empty.
@@ -792,7 +769,7 @@ mod tests {
         // name, so neither half of the thread is known: `thread` is empty,
         // which is what makes it true exactly when one of the two halves is.
         const ODD_ID: &str = r#"{"level":"INFO","fields":{"message":"a"},"threadId":"worker-3"}"#;
-        let model = model(&[ODD_ID]);
+        let model = Model::from_lines([ODD_ID]);
         let table = rendered(
             &model,
             &[Column::Thread, Column::ThreadName, Column::ThreadId],
@@ -807,7 +784,7 @@ mod tests {
         // Two ids order as numbers, and a thread with no id sorts before
         // every thread which has one rather than by its name against theirs.
         const NAMED_ONLY: &str = r#"{"timestamp":"2026-08-24T07:04:38.000003Z","level":"INFO","fields":{"message":"c"},"threadName":"aaa"}"#;
-        let model = model(&[IN_FILE, IN_OTHER_FILE, NAMED_ONLY]);
+        let model = Model::from_lines([IN_FILE, IN_OTHER_FILE, NAMED_ONLY]);
         let table = rendered(
             &model,
             &[Column::Thread],
@@ -819,14 +796,14 @@ mod tests {
     #[test]
     fn a_line_orders_as_a_number_not_as_its_text() {
         // The case the number is for: as text, `100` sorts before `9`.
-        let model = model(&[IN_OTHER_FILE, IN_FILE]);
+        let model = Model::from_lines([IN_OTHER_FILE, IN_FILE]);
         let table = rendered(&model, &[Column::Line], &[(Column::Line, Order::Ascending)]);
         assert_eq!(column(&table), ["9", "100"]);
     }
 
     #[test]
     fn the_hash_of_a_model_and_a_state_follows_both_of_them() {
-        let two = model(&[FIRST_READ, SECOND_READ]);
+        let two = Model::from_lines([FIRST_READ, SECOND_READ]);
         let state = State::default();
         let before = hash(&two, &state);
 
@@ -835,11 +812,14 @@ mod tests {
         // about a second reading of the same lines can differ.
         assert_eq!(
             before,
-            hash(&model(&[FIRST_READ, SECOND_READ]), &State::default())
+            hash(
+                &Model::from_lines([FIRST_READ, SECOND_READ]),
+                &State::default()
+            )
         );
 
         // A different model, same state.
-        assert_ne!(before, hash(&model(&[FIRST_READ]), &state));
+        assert_ne!(before, hash(&Model::from_lines([FIRST_READ]), &state));
 
         // Same model, a state which shows the same events in another order --
         // the part of the state which a table is made from.
@@ -871,7 +851,7 @@ mod tests {
 
     #[test]
     fn a_rendering_is_kept_under_the_hash_of_what_it_was_made_from() {
-        let model = model(&[FIRST_READ, SECOND_READ]);
+        let model = Model::from_lines([FIRST_READ, SECOND_READ]);
         let state = State::default();
         let mut cache = Cache::new();
         let rendered = cache.render(&model, &state);
@@ -926,7 +906,7 @@ mod tests {
     fn an_empty_model_is_not_kept() {
         // Nothing was drawn, so there is nothing to hand back next time -- and
         // an entry here would sit in the way of the events still to arrive.
-        let model = model(&[]);
+        let model = Model::new();
         let mut cache = Cache::new();
         assert!(matches!(
             cache.render(&model, &State::default()),

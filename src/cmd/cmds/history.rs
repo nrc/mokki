@@ -243,30 +243,10 @@ fn entry(out: &mut String, number: usize, input: &str, summary: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
 
     use super::*;
-    use crate::{
-        Error, cmd::cmds::exec_args, data::model::Model, input::InputSource, session::ViewState,
-    };
-
-    /// A view which draws nothing but keeps the selection it is told about, so
-    /// that a session can be driven by hand and what the side bar says about
-    /// its selection can be read back.
-    #[derive(Default)]
-    struct Blind(RefCell<Option<Selection>>);
-
-    impl View for Blind {
-        fn invalidate(&self, _state: &ViewState) {}
-
-        fn run(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-
-        fn set_sidebar_selection(&self, selection: Option<Selection>) {
-            *self.0.borrow_mut() = selection;
-        }
-    }
+    use crate::session::Blind;
+    use crate::{cmd::cmds::exec_args, data::model::Model, input::InputSource};
 
     /// A session with `lines` run and the history side bar open, with the view
     /// which has been watching it.
@@ -616,8 +596,7 @@ mod tests {
         // A table the search has emptied has a message of its own, saying why
         // there is nothing in it -- but the table is there to be seen, and the
         // mistake in the line is not, unless it is said.
-        let event = serde_json::from_str(r#"{"level":"INFO","fields":{"message":"a"}}"#).unwrap();
-        let model = std::iter::once::<crate::data::json::Event>(event).collect();
+        let model = Model::from_lines([r#"{"level":"INFO","fields":{"message":"a"}}"#]);
         let mut session = Session::new(InputSource::None, model, None);
         let view = Blind::default();
         session.handle_input("search nothing", &view);

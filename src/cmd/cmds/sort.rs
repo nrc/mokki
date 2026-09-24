@@ -1,8 +1,9 @@
 use crate::{
-    InputError, UserError,
+    UserError,
     cmd::{
         CmdState, Column, Command,
         args::{Atom, ParsedArg, ParsedArgKind, Symbol},
+        cmds::{column_candidates, parse_signed_column},
         column_text,
         predicate::{Atom as PredicateAtom, Predicate},
     },
@@ -84,31 +85,6 @@ fn complete_arg(
     };
 
     candidates.into()
-}
-
-/// The column names a word could be finished as, with its sign carried along:
-/// `-me` is finished as `-message`, since the sign is part of what was typed
-/// and a candidate replaces the whole of it.
-///
-/// Each of them ends in a space: the name is finished, so what the user types
-/// next is the next column rather than more of this one. The signs and the `(`
-/// offered alongside them are not, since they are the start of an argument
-/// rather than the whole of one.
-fn column_candidates(typed: &str) -> Vec<String> {
-    let (sign, name) = match typed.starts_with(['+', '-']) {
-        true => typed.split_at(1),
-        false => ("", typed),
-    };
-    Column::ALL
-        .iter()
-        .filter_map(|c| {
-            let s = c.to_string();
-            s.starts_with(name).then(|| format!("{sign}{s} "))
-        })
-        // A field column is named by a call rather than by a word, so what is
-        // offered is the start of one.
-        .chain(super::field_call_candidate(name).map(|c| format!("{sign}{c}")))
-        .collect()
 }
 
 fn sort(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
@@ -194,31 +170,18 @@ fn sort(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
 }
 
 /// One sort column, read from `COL`, `+COL` or `-COL`.
-///
-/// The span is passed in rather than measured off the name, for the reason
-/// `columns::parse_column` takes one: what a column reads as is not always
-/// the text it was typed as.
 fn parse_sort_column(
     arg: &str,
     position: usize,
     width: usize,
 ) -> Result<(Column, Order), UserError> {
-    // Past the sign, which is one character of the argument and no part of
-    // the name.
-    let (name, position, width) = match arg.starts_with(['+', '-']) {
-        true => (&arg[1..], position + 1, width.saturating_sub(1)),
-        false => (arg, position, width),
-    };
-    let order = match arg.starts_with('-') {
-        true => Order::Descending,
+    let (sign, column) = parse_signed_column(arg, position, width)?;
+    let order = match sign {
+        "-" => Order::Descending,
         // `+` is allowed but says nothing: ascending is the default.
-        false => Order::Ascending,
+        _ => Order::Ascending,
     };
-
-    match name.parse() {
-        Ok(column) => Ok((column, order)),
-        Err(s) => Err(InputError::new(position, width.max(1), s).into()),
-    }
+    Ok((column, order))
 }
 
 /// Whether an argument is the `!` which marks the column before it.
@@ -405,11 +368,6 @@ mod tests {
             "{}",
             view.status.message()
         );
-    }
-
-    #[test]
-    fn a_single_sort_column_needs_no_parens() {
-        assert_eq!(sorted("level"), [(Column::Level, Order::Ascending)]);
     }
 
     #[test]

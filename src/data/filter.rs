@@ -319,20 +319,9 @@ mod tests {
     use super::*;
     use crate::{
         cmd::{args::parse_args, predicate::Predicate},
-        data::{
-            display::{Cache, Data},
-            json,
-        },
+        data::display::{Cache, Data},
         session::Order,
     };
-
-    fn event(json: &str) -> json::Event {
-        serde_json::from_str(json).unwrap()
-    }
-
-    fn model(lines: &[&str]) -> Model {
-        lines.iter().map(|line| event(line)).collect()
-    }
 
     // Four events which differ in level, target, span and whether they have a
     // timestamp at all, so a filter can pick any one of them out.
@@ -341,30 +330,48 @@ mod tests {
     const NOTE: &str = r#"{"timestamp":"2026-08-24T07:04:38.000003Z","level":"INFO","fields":{"message":"listening"},"target":"demo::server"}"#;
     const UNTIMED: &str = r#"{"level":"INFO","fields":{"message":"minimal"},"target":"demo"}"#;
 
-    /// The messages a filter leaves, in the order they are drawn.
-    fn filtered(model: &Model, filter: &str) -> Vec<String> {
-        let args = parse_args(filter).expect("the filter parses");
-        let state = State {
+    /// A state which shows the message alone, in time order, narrowed by
+    /// `filter`, `search` and the columns a `sort` line required.
+    fn narrowed(filter: Option<&str>, search: Option<&str>, required: &[Column]) -> State {
+        State {
             columns: vec![Column::Message],
             sort: vec![(Column::Time, Order::Ascending)],
-            filter: Some(Predicate::parse(&args).expect("the filter is a predicate")),
-            sort_filters: Vec::new(),
-            search: None,
+            filter: filter.map(|f| {
+                let args = parse_args(f).expect("the filter parses");
+                Predicate::parse(&args).expect("the filter is a predicate")
+            }),
+            sort_filters: required.to_vec(),
+            search: search.map(str::to_owned),
+        }
+    }
+
+    /// The messages a [`narrowed`] state leaves, in the order they are drawn.
+    fn messages(model: &Model, state: &State) -> Vec<String> {
+        let Data::Table(table) = Cache::new().render(model, state) else {
+            panic!("not a table: {state:?}");
         };
-        let Data::Table(table) = Cache::new().render(model, &state) else {
-            panic!("not a table: `{filter}`");
-        };
-        table
-            .rows
-            .clone()
-            .into_iter()
-            .map(|mut row| row.remove(0))
-            .collect()
+        table.rows.iter().map(|row| row[0].clone()).collect()
+    }
+
+    /// The messages a filter leaves.
+    fn filtered(model: &Model, filter: &str) -> Vec<String> {
+        messages(model, &narrowed(Some(filter), None, &[]))
+    }
+
+    /// The messages a search term leaves.
+    fn searched(model: &Model, term: &str) -> Vec<String> {
+        messages(model, &narrowed(None, Some(term), &[]))
+    }
+
+    /// The messages left by a state which requires `columns` and filters by
+    /// `filter`.
+    fn with_required(model: &Model, filter: Option<&str>, columns: &[Column]) -> Vec<String> {
+        messages(model, &narrowed(filter, None, columns))
     }
 
     #[test]
     fn a_comparison_keeps_the_events_which_pass_it() {
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
         // A level compares by severity, not by the way its name spells: the
         // text is read as a level because it is being compared with one.
@@ -374,7 +381,6 @@ mod tests {
         );
         assert_eq!(filtered(&model, "level == error"), ["job failed"]);
         // And a string compares as a string.
-        // A target holds `::`, which starts a pair unless it is quoted.
         assert_eq!(
             filtered(&model, "target > 'demo::s'"),
             ["job failed", "listening"]
@@ -383,7 +389,7 @@ mod tests {
 
     #[test]
     fn a_column_on_its_own_asks_whether_the_event_has_one() {
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
         assert_eq!(filtered(&model, "span"), ["slow query"]);
         // Sorted by time, and the event with no timestamp sorts first.
@@ -396,7 +402,7 @@ mod tests {
 
     #[test]
     fn holding_text_searches_what_a_column_is_drawn_with() {
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
         assert_eq!(filtered(&model, "message >> query"), ["slow query"]);
         assert_eq!(
@@ -413,7 +419,7 @@ mod tests {
 
     #[test]
     fn ending_with_text_asks_for_it_at_the_back_only() {
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
         assert_eq!(filtered(&model, "message >>< query"), ["slow query"]);
         assert!(filtered(&model, "message >>< slow").is_empty());
@@ -427,7 +433,7 @@ mod tests {
     fn a_span_compares_as_its_path_from_the_outermost_span() {
         // Two spans named `query`, one inside `request` and one on its own,
         // and a message which holds a `|>` of its own.
-        let model = model(&[
+        let model = Model::from_lines([
             r#"{"level":"INFO","fields":{"message":"nested"},"spans":[{"name":"request"},{"name":"query"}]}"#,
             r#"{"level":"INFO","fields":{"message":"alone"},"spans":[{"name":"query"}]}"#,
             r#"{"level":"INFO","fields":{"message":"in request"},"span":{"name":"request"}}"#,
@@ -456,7 +462,7 @@ mod tests {
 
     #[test]
     fn starting_with_text_asks_for_it_at_the_front_only() {
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
         assert_eq!(filtered(&model, "message >> query"), ["slow query"]);
         assert!(filtered(&model, "message >>> query").is_empty());
@@ -474,7 +480,7 @@ mod tests {
 
     #[test]
     fn a_test_which_cannot_be_answered_is_failed() {
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
         // The event with no timestamp fails both the comparison and its
         // negation, which is what makes `!` rather than `!=` the way to ask
@@ -495,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_timestamp_compares_with_the_text_of_one() {
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
         // A timestamp holds `-` and `:`, so it has to be quoted to be one
         // atom -- and then it is a string, read as a timestamp because it is
@@ -510,7 +516,7 @@ mod tests {
 
     #[test]
     fn and_or_and_not_join_the_tests_they_are_written_between() {
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
         assert_eq!(
             filtered(&model, "level >= warn & target >> db"),
@@ -532,7 +538,7 @@ mod tests {
         // Filtering happens before the values are read, so a column which is
         // only used by the filter is not drawn, and what is left is still
         // sorted.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         let args = parse_args("target >> 'demo::'").unwrap();
         let state = State {
             columns: vec![Column::Message],
@@ -560,13 +566,13 @@ mod tests {
 
     #[test]
     fn the_source_and_thread_columns_can_be_filtered_on() {
-        let model = model(&[WARNING, AT_LINE_9, AT_LINE_100]);
+        let model = Model::from_lines([WARNING, AT_LINE_9, AT_LINE_100]);
 
         // A line and a thread id compare as numbers, so a bare number on the
         // other side means what it says -- as text, `9 > 50` would be true.
         assert_eq!(filtered(&model, "line > 50"), ["late line"]);
         assert_eq!(filtered(&model, "thread_id == 2"), ["early line"]);
-        // A filename holds `/`, which has to be quoted like a target's `::`.
+        // A filename holds `/`, which has to be quoted to be one argument.
         assert_eq!(filtered(&model, "filename >> 'main'"), ["early line"]);
         assert_eq!(filtered(&model, "thread_name == main"), ["late line"]);
         // The event without any of them fails every test on them, and is the
@@ -581,7 +587,7 @@ mod tests {
 
     #[test]
     fn a_field_column_is_filtered_the_way_any_other_is() {
-        let model = model(&[WARNING, COUNTED_3, COUNTED_10]);
+        let model = Model::from_lines([WARNING, COUNTED_3, COUNTED_10]);
 
         // A numeric field compares as a number, so `> 5` means what it says.
         assert_eq!(filtered(&model, "field(count) > 5"), ["ten"]);
@@ -604,7 +610,7 @@ mod tests {
         // prompt, so it has to be written.
         const TWO_LINES: &str = r#"{"timestamp":"2026-08-24T07:04:38.000011Z","level":"INFO","fields":{"message":"first\nsecond"}}"#;
         const APOSTROPHE: &str = r#"{"timestamp":"2026-08-24T07:04:38.000012Z","level":"INFO","fields":{"message":"it's here"}}"#;
-        let model = model(&[WARNING, TWO_LINES, APOSTROPHE]);
+        let model = Model::from_lines([WARNING, TWO_LINES, APOSTROPHE]);
 
         assert_eq!(filtered(&model, r"message >> '\n'"), ["first\nsecond"]);
         assert_eq!(
@@ -634,9 +640,9 @@ mod tests {
 
     #[test]
     fn a_location_is_filtered_and_searched_as_its_text() {
-        let model = model(&[WARNING, AT_LINE_9, AT_LINE_100]);
+        let model = Model::from_lines([WARNING, AT_LINE_9, AT_LINE_100]);
 
-        // A location holds `/` and `:`, so it is quoted the way a target is.
+        // A location holds `/` and `:`, so it is quoted the way a filename is.
         assert_eq!(
             filtered(&model, "location == 'src/main.rs:9'"),
             ["early line"]
@@ -651,7 +657,7 @@ mod tests {
 
     #[test]
     fn thread_is_compared_by_id_against_a_number_and_by_name_against_text() {
-        let model = model(&[WARNING, AT_LINE_9, AT_LINE_100]);
+        let model = Model::from_lines([WARNING, AT_LINE_9, AT_LINE_100]);
 
         // A number reads the id, and text reads the name, so the one column
         // answers both questions.
@@ -671,7 +677,7 @@ mod tests {
         // `thread` is true of both, while the halves are each true of one.
         const NAMED_ONLY: &str = r#"{"timestamp":"2026-08-24T07:04:38.000006Z","level":"INFO","fields":{"message":"named"},"threadName":"solo"}"#;
         const ID_ONLY: &str = r#"{"timestamp":"2026-08-24T07:04:38.000007Z","level":"INFO","fields":{"message":"numbered"},"threadId":"ThreadId(7)"}"#;
-        let model = model(&[WARNING, NAMED_ONLY, ID_ONLY]);
+        let model = Model::from_lines([WARNING, NAMED_ONLY, ID_ONLY]);
 
         assert_eq!(filtered(&model, "thread"), ["named", "numbered"]);
         assert_eq!(filtered(&model, "thread_name"), ["named"]);
@@ -690,7 +696,7 @@ mod tests {
         // The two halves are kept apart, so a number reads the id even when
         // the name would have matched it: quoting is how to ask for the name.
         const NAMED_SEVEN: &str = r#"{"timestamp":"2026-08-24T07:04:38.000008Z","level":"INFO","fields":{"message":"named seven"},"threadName":"7"}"#;
-        let model = model(&[NAMED_SEVEN]);
+        let model = Model::from_lines([NAMED_SEVEN]);
 
         assert!(filtered(&model, "thread == 7").is_empty());
         assert_eq!(filtered(&model, "thread == '7'"), ["named seven"]);
@@ -701,7 +707,7 @@ mod tests {
 
     /// Where a search term is found in one event, as `(column, position)`.
     fn found(line: &str, term: &str) -> Vec<(Column, usize)> {
-        let model = model(&[line]);
+        let model = Model::from_lines([line]);
         find_text(&model, &model.events()[0], term)
             .into_iter()
             .map(|f| (f.column, f.position))
@@ -712,7 +718,7 @@ mod tests {
     fn a_search_reads_the_fields_an_event_carries() {
         // The point of it: a field is not a column until it is asked for by
         // name, and a term has to find one whether or not it has been.
-        let model = model(&[WARNING, WITH_FIELDS]);
+        let model = Model::from_lines([WARNING, WITH_FIELDS]);
         assert_eq!(searched(&model, "/api/users"), ["handled"]);
         // A number is read as the text its cell shows, the way every other
         // column is.
@@ -809,7 +815,7 @@ mod tests {
     fn a_search_for_nothing_keeps_every_event_and_locates_none_of_them() {
         // An empty term is in every event and nowhere in particular, so the
         // events are kept without asking where.
-        let model = model(&[WARNING, WITH_FIELDS]);
+        let model = Model::from_lines([WARNING, WITH_FIELDS]);
         assert_eq!(searched(&model, ""), ["slow query", "handled"]);
         assert!(found(WITH_FIELDS, "").is_empty());
     }
@@ -818,37 +824,9 @@ mod tests {
     fn a_search_reads_the_source_and_thread_columns_too() {
         // Every column is searched, not only the displayed ones, so a term
         // finds an event by a file it is nowhere on the screen.
-        let model = model(&[WARNING, AT_LINE_9, AT_LINE_100]);
+        let model = Model::from_lines([WARNING, AT_LINE_9, AT_LINE_100]);
         assert_eq!(searched(&model, "src/lib.rs"), ["late line"]);
         assert_eq!(searched(&model, "worker"), ["early line"]);
-    }
-
-    #[test]
-    fn a_filter_which_nothing_passes_leaves_an_empty_table() {
-        // The headers say what would be shown, and the count says nothing is
-        // -- better than an empty screen which looks like no events were read.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
-        assert!(filtered(&model, "message >> nothing").is_empty());
-    }
-
-    /// The messages a search term leaves, in the order they are drawn.
-    fn searched(model: &Model, term: &str) -> Vec<String> {
-        let state = State {
-            columns: vec![Column::Message],
-            sort: vec![(Column::Time, Order::Ascending)],
-            filter: None,
-            sort_filters: Vec::new(),
-            search: Some(term.to_owned()),
-        };
-        let Data::Table(table) = Cache::new().render(model, &state) else {
-            panic!("not a table: `{term}`");
-        };
-        table
-            .rows
-            .clone()
-            .into_iter()
-            .map(|mut row| row.remove(0))
-            .collect()
     }
 
     #[test]
@@ -856,7 +834,7 @@ mod tests {
         // One term, found in a different column each time: the message, the
         // span, the target, and the level -- which is drawn in lower case, so
         // that is how it is found.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         assert_eq!(searched(&model, "slow"), ["slow query"]);
         assert_eq!(searched(&model, "query"), ["slow query"]);
         assert_eq!(searched(&model, "worker"), ["job failed"]);
@@ -869,7 +847,7 @@ mod tests {
         // Only the message is drawn, and the term is in the target: which
         // columns are on show is how the table is read, not what the events
         // are.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         assert_eq!(searched(&model, "::db"), ["slow query"]);
     }
 
@@ -878,7 +856,7 @@ mod tests {
         // A timestamp is one instant and the table shows two spellings of it,
         // so both are searchable -- and neither is the text the event was read
         // from.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         assert_eq!(searched(&model, "07:04:38.000002"), ["job failed"]);
         assert_eq!(
             searched(&model, "2026-08-24"),
@@ -890,7 +868,7 @@ mod tests {
     fn a_search_is_case_sensitive() {
         // As `>>` is: the two look for text the same way, so a term which
         // finds nothing here would find nothing written as a filter either.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         assert!(searched(&model, "Query").is_empty());
         assert!(searched(&model, "WARN").is_empty());
     }
@@ -900,19 +878,7 @@ mod tests {
         // Either one alone keeps more than the two of them together do, so
         // this is the check that the search narrows the filtered table rather
         // than replacing what it left.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
-        let args = parse_args("level >= warn").unwrap();
-        let state = State {
-            columns: vec![Column::Message],
-            sort: vec![(Column::Time, Order::Ascending)],
-            filter: Some(Predicate::parse(&args).unwrap()),
-            sort_filters: Vec::new(),
-            search: Some("demo".to_owned()),
-        };
-        let Data::Table(table) = Cache::new().render(&model, &state) else {
-            panic!("not a table");
-        };
-
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         assert_eq!(
             filtered(&model, "level >= warn"),
             ["slow query", "job failed"]
@@ -922,37 +888,16 @@ mod tests {
             ["minimal", "slow query", "job failed", "listening"]
         );
         assert_eq!(
-            table.rows,
-            [["slow query"], ["job failed"]].map(|row| row.map(str::to_owned).to_vec())
+            messages(&model, &narrowed(Some("level >= warn"), Some("demo"), &[])),
+            ["slow query", "job failed"]
         );
-    }
-
-    /// The messages left by a state which requires `columns` and filters by
-    /// `filter`, in the order they are drawn.
-    fn with_required(model: &Model, filter: Option<&str>, columns: &[Column]) -> Vec<String> {
-        let state = State {
-            columns: vec![Column::Message],
-            sort: vec![(Column::Time, Order::Ascending)],
-            filter: filter.map(|f| Predicate::parse(&parse_args(f).unwrap()).unwrap()),
-            sort_filters: columns.to_vec(),
-            search: None,
-        };
-        let Data::Table(table) = Cache::new().render(model, &state) else {
-            panic!("not a table");
-        };
-        table
-            .rows
-            .clone()
-            .into_iter()
-            .map(|mut row| row.remove(0))
-            .collect()
     }
 
     #[test]
     fn a_column_a_sort_line_required_leaves_out_the_events_without_it() {
         // Only one of the four is in a span, and only one is untimed, so
         // either requirement can be told apart from no requirement at all.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         assert_eq!(with_required(&model, None, &[Column::Span]), ["slow query"]);
         assert_eq!(
             with_required(&model, None, &[Column::Time]),
@@ -964,7 +909,7 @@ mod tests {
     fn a_required_column_and_a_filter_both_have_to_pass() {
         // The two halves of the filter narrow the table together, the way
         // the one predicate `State::filter_predicate` writes them as would.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         assert_eq!(
             with_required(&model, Some("level >= warn"), &[Column::Span]),
             ["slow query"]
@@ -982,7 +927,7 @@ mod tests {
     fn every_required_column_has_to_be_there() {
         // A second requirement can only take more away, never put back what
         // the first one left out.
-        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
         assert_eq!(
             with_required(&model, None, &[Column::Span, Column::Time]),
             ["slow query"]

@@ -91,27 +91,16 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::session::Blind;
     use crate::{
-        Error,
         cmd::{
             Column,
             args::parse_args,
             cmds::{COMMANDS, exec, exec_args, session},
             predicate::Predicate,
         },
-        session::{Order, View, ViewState},
+        session::Order,
     };
-
-    /// A view which draws nothing, for running whole lines.
-    struct Blind;
-
-    impl View for Blind {
-        fn invalidate(&self, _state: &ViewState) {}
-
-        fn run(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-    }
 
     /// A state with every command's part of it moved away from the default.
     fn state() -> State {
@@ -206,9 +195,9 @@ mod tests {
         // Even though `targets` has no state of its own: the side bar is the
         // part of it on the screen.
         let mut session = session();
-        session.handle_input("targets", &Blind);
+        session.handle_input("targets", &Blind::default());
         assert!(session.has_sidebar());
-        session.handle_input("reset targets", &Blind);
+        session.handle_input("reset targets", &Blind::default());
         assert!(!session.has_sidebar());
         assert_eq!(
             session.view_state.status.message(),
@@ -219,29 +208,29 @@ mod tests {
     #[test]
     fn reset_leaves_another_command_s_side_bar_open() {
         let mut session = session();
-        session.handle_input("history", &Blind);
-        session.handle_input("reset filter", &Blind);
+        session.handle_input("history", &Blind::default());
+        session.handle_input("reset filter", &Blind::default());
         assert!(session.has_sidebar());
         // `show`'s own side bar is closed by resetting `show`, which has no
         // state either.
-        session.handle_input("show", &Blind);
-        session.handle_input("reset show", &Blind);
+        session.handle_input("show", &Blind::default());
+        session.handle_input("reset show", &Blind::default());
         assert!(!session.has_sidebar());
     }
 
     #[test]
     fn reset_all_closes_any_side_bar() {
         let mut session = session();
-        session.handle_input("help", &Blind);
-        session.handle_input("reset all", &Blind);
+        session.handle_input("help", &Blind::default());
+        session.handle_input("reset all", &Blind::default());
         assert!(!session.has_sidebar());
     }
 
     #[test]
     fn a_reset_which_fails_leaves_the_side_bar_open() {
         let mut session = session();
-        session.handle_input("targets", &Blind);
-        session.handle_input("reset targets extra", &Blind);
+        session.handle_input("targets", &Blind::default());
+        session.handle_input("reset targets extra", &Blind::default());
         assert!(session.has_sidebar());
     }
 
@@ -250,11 +239,11 @@ mod tests {
         // It changes what is shown, so it can be walked back through -- and
         // unlike `clear`, the frames before it stay.
         let mut session = session();
-        session.handle_input("filter level", &Blind);
-        session.handle_input("reset filter", &Blind);
+        session.handle_input("filter level", &Blind::default());
+        session.handle_input("reset filter", &Blind::default());
         assert_eq!(session.history().entry_count(), 2);
 
-        session.history_prev(&Blind);
+        session.history_prev(&Blind::default());
         assert!(session.state.filter.is_some());
     }
 
@@ -264,8 +253,8 @@ mod tests {
         let path = dir.path("session.json");
         let input = InputSource::Files(vec![Path::new("a.log").to_owned()]);
         let mut session = Session::new(input.clone(), Model::new(), Some(path.clone()));
-        session.handle_input("filter level", &Blind);
-        session.handle_input("reset all", &Blind);
+        session.handle_input("filter level", &Blind::default());
+        session.handle_input("reset all", &Blind::default());
 
         assert_eq!(session.input(), &input);
         let saved = std::fs::read_to_string(&path).unwrap();

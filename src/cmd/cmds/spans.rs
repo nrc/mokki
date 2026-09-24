@@ -1,17 +1,26 @@
-use super::column_tree::{Axis, ColumnTree, complete_prefix, tree_of};
+use super::column_tree::{self, Axis, NoneLine};
 use crate::{
     UserError,
-    cmd::{
-        Column, Command,
-        args::{ParsedArg, ParsedArgKind},
-    },
+    cmd::{Column, Command, args::ParsedArg},
     data::model::{Model, SPAN_SEPARATOR},
     input::InputSource,
-    session::{Completion, Session, tree::TreeSidebar},
+    session::{Completion, Session},
 };
 
-/// The line listed for the events outside every span.
-const NO_SPAN: &str = "<no span>";
+/// The spans, by path, with a line for the events outside every span.
+pub(super) static SPANS: Axis = Axis {
+    column: Column::Span,
+    separator: SPAN_SEPARATOR,
+    none: Some(NoneLine {
+        line: "<no span>",
+        any: Model::has_unspanned,
+    }),
+    values: Model::span_paths,
+    paths: false,
+    command: "spans",
+    title: "Spans",
+    noun: "spans",
+};
 
 impl Command {
     pub const fn spans() -> Self {
@@ -43,61 +52,22 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    complete_prefix(&model.span_paths(), index, arg)
-}
-
-/// The line for the events in no span, and every span path.
-fn paths(model: &Model) -> Vec<String> {
-    let mut paths = Vec::new();
-    if model.has_unspanned() {
-        paths.push(NO_SPAN.to_owned());
-    }
-    paths.extend(tree_of(&model.span_paths(), SPAN_SEPARATOR));
-    paths
+    column_tree::complete(model, &SPANS, index, arg)
 }
 
 fn spans(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let prefix = match args.first() {
-        None => None,
-        Some(arg) => match &arg.kind {
-            ParsedArgKind::Atom(a) => Some(a.text.clone()),
-            _ => return Err(arg.error(format!("Unexpected argument: {arg}"))),
-        },
-    };
-    if let Some(a) = args.get(1) {
-        return Err(a.error(format!("Unexpected argument: {a}")));
-    }
-
-    session
-        .view_state
-        .show_sidebar(Box::new(TreeSidebar::new(ColumnTree::new(
-            Axis {
-                column: Column::Span,
-                separator: SPAN_SEPARATOR,
-                none: Some(NO_SPAN),
-            },
-            "spans",
-            "Spans",
-            "spans",
-            paths,
-            prefix,
-        ))));
-    Ok(())
+    column_tree::open(session, &args, &SPANS)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
 
     use super::*;
+    use crate::session::Blind;
     use crate::{
-        Error,
         cmd::{args::parse_args, cmds::exec_args},
-        data::{
-            display::{Cache, Data},
-            json,
-        },
-        session::{Key, KeyPress, Selection, SidebarOverflow, View, ViewState},
+        data::display::{Cache, Data},
+        session::{Key, SidebarOverflow},
     };
 
     /// A model whose spans start in an order other than their names':
@@ -105,7 +75,8 @@ mod tests {
     /// fields, each with a span inside it; `request` is inside `startup` too,
     /// as a different span; and one event is in no span.
     fn model() -> Model {
-        [
+        Model::from_lines(
+            [
             (1, r#"[{"name":"serve"}]"#),
             (2, r#"[{"name":"serve"},{"name":"request","id":1}]"#),
             (3, r#"[{"name":"serve"},{"name":"request","id":2},{"name":"query"}]"#),
@@ -116,28 +87,11 @@ mod tests {
         ]
         .iter()
         .map(|(second, spans)| {
-            let line = format!(
+            format!(
                 r#"{{"timestamp":"2026-08-24T07:04:0{second}Z","level":"INFO","fields":{{"message":"m"}},"spans":{spans}}}"#
-            );
-            serde_json::from_str::<json::Event>(&line).unwrap()
-        })
-        .collect()
-    }
-
-    /// A view which draws nothing but keeps the selection it is told about.
-    #[derive(Default)]
-    struct Blind(RefCell<Option<Selection>>);
-
-    impl View for Blind {
-        fn invalidate(&self, _state: &ViewState) {}
-
-        fn run(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-
-        fn set_sidebar_selection(&self, selection: Option<Selection>) {
-            *self.0.borrow_mut() = selection;
-        }
+            )
+        }),
+        )
     }
 
     /// A session over `model` with `line` run in it.
@@ -152,35 +106,14 @@ mod tests {
         opened_over(model(), line)
     }
 
-    fn press(session: &mut Session, view: &Blind, key: Key) {
-        let key = KeyPress {
-            key,
-            ctrl: false,
-            shift: false,
-        };
-        session.press(key, view);
-    }
-
     fn down(session: &mut Session, view: &Blind, times: usize) {
         for _ in 0..times {
-            press(session, view, Key::Down);
+            session.press_key(Key::Down, view);
         }
-    }
-
-    fn panel(session: &Session) -> String {
-        session.view_state().side_bar.as_ref().unwrap().display()
     }
 
     fn marked(session: &Session) -> Vec<usize> {
         session.view_state().side_bar.as_ref().unwrap().marked()
-    }
-
-    fn filter(session: &Session) -> String {
-        session
-            .state
-            .filter
-            .as_ref()
-            .map_or(String::new(), |p| p.to_string())
     }
 
     #[test]
@@ -199,7 +132,7 @@ mod tests {
         // inside either inside it.
         let (session, _) = opened("spans");
         assert_eq!(
-            panel(&session),
+            session.sidebar_text(),
             "\
 <no span>
 serve
@@ -213,32 +146,32 @@ startup
 
     #[test]
     fn with_every_event_in_a_span_there_is_no_line_for_none() {
-        let model: Model = [r#"{"level":"INFO","fields":{},"spans":[{"name":"a"}]}"#]
-            .iter()
-            .map(|line| serde_json::from_str::<json::Event>(line).unwrap())
-            .collect();
+        let model = Model::from_lines([r#"{"level":"INFO","fields":{},"spans":[{"name":"a"}]}"#]);
         let (session, _) = opened_over(model, "spans");
-        assert_eq!(panel(&session), "a");
+        assert_eq!(session.sidebar_text(), "a");
     }
 
     #[test]
     fn an_argument_keeps_the_spans_whose_path_it_begins() {
         let (session, _) = opened("spans 'serve |> r'");
-        assert_eq!(panel(&session), "serve |> request\n├─ cache\n└─ query");
+        assert_eq!(
+            session.sidebar_text(),
+            "serve |> request\n├─ cache\n└─ query"
+        );
         assert_eq!(
             session.view_state().side_bar.as_ref().unwrap().title(),
             "Spans `serve |> r`..."
         );
         // The line for no span goes with the rest.
         let (session, _) = opened("spans x");
-        assert_eq!(panel(&session), "No spans starting with `x`.");
+        assert_eq!(session.sidebar_text(), "No spans starting with `x`.");
     }
 
     #[test]
     fn a_model_with_no_events_says_so_rather_than_showing_an_empty_panel() {
         let (mut session, view) = opened_over(Model::new(), "spans");
-        assert_eq!(panel(&session), "No spans.");
-        press(&mut session, &view, Key::Enter);
+        assert_eq!(session.sidebar_text(), "No spans.");
+        session.press_key(Key::Enter, &view);
         assert_eq!(session.state.filter, None);
     }
 
@@ -254,36 +187,45 @@ startup
         let (mut session, view) = opened("spans");
         // `serve |> request |> query`.
         down(&mut session, &view, 4);
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), r#"span == "serve |> request |> query""#);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(
+            session.state.filter_text(),
+            r#"span == "serve |> request |> query""#
+        );
         assert_eq!(marked(&session), [4]);
 
         // `serve |> request` takes it out, since it takes in everything inside
         // it.
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), r#"span >>> "serve |> request""#);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(
+            session.state.filter_text(),
+            r#"span >>> "serve |> request""#
+        );
         assert_eq!(marked(&session), [2]);
 
         // No span is ORed on like any other, as the test for no span.
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Enter, &view);
         assert_eq!(
-            filter(&session),
+            session.state.filter_text(),
             r#"(span >>> "serve |> request") | (!span)"#
         );
         assert_eq!(marked(&session), [0, 2]);
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), r#"span >>> "serve |> request""#);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(
+            session.state.filter_text(),
+            r#"span >>> "serve |> request""#
+        );
 
         // `startup |> request` is not inside `serve`, and stays apart from it.
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
         down(&mut session, &view, 6);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
         assert_eq!(
-            filter(&session),
+            session.state.filter_text(),
             r#"((span >>> "serve |> request") | (!span)) | (span == "startup |> request")"#
         );
         assert_eq!(marked(&session), [0, 2, 6]);
@@ -295,7 +237,7 @@ startup
         // spans at that path and one in a span inside them.
         let (mut session, view) = opened("spans");
         down(&mut session, &view, 2);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
         let Data::Table(table) = Cache::new().render(&session.model, &session.state) else {
             panic!("not a table");
         };

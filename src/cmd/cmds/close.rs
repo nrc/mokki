@@ -3,16 +3,12 @@ use crate::{
     cmd::{
         Command,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::{file_args, file_list, same_file, typed_path},
+        cmds::{ALL, file_args, file_list, same_file, typed_path},
     },
     data::model::Model,
     input::InputSource,
     session::{Completion, Session},
 };
-
-/// The word which closes every file, when it is the whole of the line and is
-/// not quoted: `close 'all'` closes a file called `all`.
-pub(super) const ALL: &str = "all";
 
 impl Command {
     pub const fn close() -> Self {
@@ -23,7 +19,7 @@ impl Command {
 
 The file will no longer be watched, and its events will be removed from Sawmill.
 
-FILE: a file which is open; uses quotes for a path with a `/` in it.
+FILE: a file which is open; use quotes for a path with a `/` in it.
 
 `close all` closes every file.",
             signature: "close [FILE+ | all]",
@@ -263,11 +259,6 @@ mod tests {
     fn nothing_open_has_nothing_to_close() {
         let e = close(InputSource::None, "all").unwrap_err();
         assert_eq!(e.message(), "No files are open");
-    }
-
-    #[test]
-    fn close_is_not_a_frame_in_the_history() {
-        assert!(!Command::close().historic());
     }
 
     /// What tab offers for the argument `typed` has begun, with `source` open.

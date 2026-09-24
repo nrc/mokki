@@ -65,25 +65,20 @@ impl Options {
         }
     }
 
+    /// The session file named with `-s`, or the default one when none was.
+    fn session_file(&self) -> PathBuf {
+        self.session_file
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SESSION_FILE.into())
+    }
+
     /// The returned bool indicates if the user supplied the session file.
     fn in_session_file(&self) -> (PathBuf, bool) {
-        (
-            self.session_file
-                .clone()
-                .unwrap_or_else(|| DEFAULT_SESSION_FILE.into()),
-            self.session_file.is_some(),
-        )
+        (self.session_file(), self.session_file.is_some())
     }
 
     fn out_session_file(&self) -> Option<PathBuf> {
-        if !self.persist {
-            return None;
-        }
-        Some(
-            self.session_file
-                .clone()
-                .unwrap_or_else(|| DEFAULT_SESSION_FILE.into()),
-        )
+        self.persist.then(|| self.session_file())
     }
 }
 

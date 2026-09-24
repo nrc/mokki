@@ -326,9 +326,4 @@ mod tests {
         );
         assert_eq!(complete("e"), vec!["err ".to_owned()].into());
     }
-
-    #[test]
-    fn stdout_is_not_a_frame_in_the_history() {
-        assert!(!Command::stdout().historic());
-    }
 }

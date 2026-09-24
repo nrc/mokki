@@ -324,13 +324,10 @@ fn lines(paths: &[String], parents: &[Option<usize>], separator: &str) -> Vec<(S
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::RefCell,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::{Error, input::InputSource, session::ViewState};
+    use crate::{input::InputSource, session::Blind};
 
     /// The paths picked, and whether each was picked as a parent.
     type Picked = Arc<Mutex<Vec<(String, bool)>>>;
@@ -371,22 +368,6 @@ mod tests {
         }
     }
 
-    /// A view which draws nothing but keeps the selection it is told about.
-    #[derive(Default)]
-    struct Blind(RefCell<Option<Selection>>);
-
-    impl View for Blind {
-        fn invalidate(&self, _state: &ViewState) {}
-
-        fn run(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-
-        fn set_sidebar_selection(&self, selection: Option<Selection>) {
-            *self.0.borrow_mut() = selection;
-        }
-    }
-
     /// A session showing a tree of `paths`, and what is picked from it.
     fn opened(paths: &[&str]) -> (Session, Blind, Picked) {
         let mut session = Session::new(InputSource::None, Model::new(), None);
@@ -400,23 +381,11 @@ mod tests {
         (session, view, picked)
     }
 
-    fn press(session: &mut Session, view: &Blind, key: Key) {
-        let key = KeyPress {
-            key,
-            ctrl: false,
-            shift: false,
-        };
-        session.press(key, view);
-    }
-
-    fn panel(session: &Session) -> String {
-        session.view_state().side_bar.as_ref().unwrap().display()
-    }
-
     /// The line the selection is on, and the text it covers.
     fn selected(session: &Session, view: &Blind) -> (usize, String) {
         let selection = view.0.borrow().clone().expect("a selection");
-        let line = panel(session)
+        let line = session
+            .sidebar_text()
             .lines()
             .nth(selection.line)
             .unwrap()
@@ -488,29 +457,29 @@ mod tests {
     #[test]
     fn left_collapses_the_selected_path_and_marks_it() {
         let (mut session, view, _) = opened(TREE);
-        press(&mut session, &view, Key::Down);
-        press(&mut session, &view, Key::Left);
-        assert_eq!(panel(&session), "a\n├─ b ▸\n└─ e\nf");
+        session.press_key(Key::Down, &view);
+        session.press_key(Key::Left, &view);
+        assert_eq!(session.sidebar_text(), "a\n├─ b ▸\n└─ e\nf");
         // The selection stays on it, and over its name but not the mark.
         assert_eq!(selected(&session, &view), (1, "b".to_owned()));
         // And the keys move through what is shown.
-        press(&mut session, &view, Key::Down);
+        session.press_key(Key::Down, &view);
         assert_eq!(selected(&session, &view), (2, "e".to_owned()));
     }
 
     #[test]
     fn left_and_right_do_nothing_on_a_leaf() {
         let (mut session, view, _) = opened(TREE);
-        let expanded = panel(&session);
-        press(&mut session, &view, Key::Up);
+        let expanded = session.sidebar_text();
+        session.press_key(Key::Up, &view);
         for _ in 0..4 {
-            press(&mut session, &view, Key::Down);
+            session.press_key(Key::Down, &view);
         }
         assert_eq!(selected(&session, &view), (4, "e".to_owned()));
-        press(&mut session, &view, Key::Left);
-        assert_eq!(panel(&session), expanded);
-        press(&mut session, &view, Key::Right);
-        assert_eq!(panel(&session), expanded);
+        session.press_key(Key::Left, &view);
+        assert_eq!(session.sidebar_text(), expanded);
+        session.press_key(Key::Right, &view);
+        assert_eq!(session.sidebar_text(), expanded);
         assert_eq!(selected(&session, &view), (4, "e".to_owned()));
     }
 
@@ -519,31 +488,31 @@ mod tests {
         let (mut session, view, _) = opened(TREE);
         // Collapsing the whole of `a` hides `c` with the rest, collapsed or
         // not.
-        press(&mut session, &view, Key::Left);
-        assert_eq!(panel(&session), "a ▸\nf");
+        session.press_key(Key::Left, &view);
+        assert_eq!(session.sidebar_text(), "a ▸\nf");
         // Opened again, what is inside it comes back collapsed, to be opened
         // a level at a time -- `e` has nothing inside it, so is not.
-        press(&mut session, &view, Key::Right);
-        assert_eq!(panel(&session), "a\n├─ b ▸\n└─ e\nf");
+        session.press_key(Key::Right, &view);
+        assert_eq!(session.sidebar_text(), "a\n├─ b ▸\n└─ e\nf");
         assert_eq!(selected(&session, &view), (0, "a".to_owned()));
-        press(&mut session, &view, Key::Down);
-        press(&mut session, &view, Key::Right);
-        assert_eq!(panel(&session), "a\n├─ b\n│  └─ c ▸\n└─ e\nf");
+        session.press_key(Key::Down, &view);
+        session.press_key(Key::Right, &view);
+        assert_eq!(session.sidebar_text(), "a\n├─ b\n│  └─ c ▸\n└─ e\nf");
         // A path shown already is left as it is: right does not open what is
         // collapsed below it.
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Right);
-        assert_eq!(panel(&session), "a\n├─ b\n│  └─ c ▸\n└─ e\nf");
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Right, &view);
+        assert_eq!(session.sidebar_text(), "a\n├─ b\n│  └─ c ▸\n└─ e\nf");
     }
 
     #[test]
     fn a_collapsed_path_is_still_picked_as_a_parent() {
         // What is inside it is hidden, not gone.
         let (mut session, view, picked) = opened(TREE);
-        press(&mut session, &view, Key::Left);
-        press(&mut session, &view, Key::Enter);
-        press(&mut session, &view, Key::Down);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Left, &view);
+        session.press_key(Key::Enter, &view);
+        session.press_key(Key::Down, &view);
+        session.press_key(Key::Enter, &view);
         assert_eq!(
             *picked.lock().unwrap(),
             [("a".to_owned(), true), ("f".to_owned(), false)]
@@ -553,13 +522,13 @@ mod tests {
     #[test]
     fn a_new_side_bar_opens_fully_expanded() {
         let (mut session, view, _) = opened(TREE);
-        let expanded = panel(&session);
-        press(&mut session, &view, Key::Left);
+        let expanded = session.sidebar_text();
+        session.press_key(Key::Left, &view);
         let source = Fixed {
             paths: strings(TREE),
             picked: Arc::default(),
         };
         session.show_sidebar(Box::new(TreeSidebar::new(source)), &view);
-        assert_eq!(panel(&session), expanded);
+        assert_eq!(session.sidebar_text(), expanded);
     }
 }

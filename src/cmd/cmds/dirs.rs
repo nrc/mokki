@@ -1,13 +1,22 @@
-use super::column_tree::{Axis, ColumnTree, complete_prefix, tree_of};
+use super::column_tree::{self, Axis};
 use crate::{
     UserError,
-    cmd::{
-        Column, Command,
-        args::{ParsedArg, ParsedArgKind},
-    },
+    cmd::{Column, Command, args::ParsedArg},
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session, tree::TreeSidebar},
+    session::{Completion, Session},
+};
+
+/// The source files, as paths of directories.
+pub(super) static FILES: Axis = Axis {
+    column: Column::Filename,
+    separator: "/",
+    none: None,
+    values: Model::filenames,
+    paths: false,
+    command: "dirs",
+    title: "Files",
+    noun: "files",
 };
 
 impl Command {
@@ -40,51 +49,24 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    complete_prefix(&model.filenames(), index, arg)
+    column_tree::complete(model, &FILES, index, arg)
 }
 
 fn dirs(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let prefix = match args.first() {
-        None => None,
-        Some(arg) => match &arg.kind {
-            ParsedArgKind::Atom(a) => Some(a.text.clone()),
-            _ => return Err(arg.error(format!("Unexpected argument: {arg}"))),
-        },
-    };
-    if let Some(a) = args.get(1) {
-        return Err(a.error(format!("Unexpected argument: {a}")));
-    }
-
-    session
-        .view_state
-        .show_sidebar(Box::new(TreeSidebar::new(ColumnTree::new(
-            Axis {
-                column: Column::Filename,
-                separator: "/",
-                none: None,
-            },
-            "dirs",
-            "Files",
-            "files",
-            |model| tree_of(&model.filenames(), "/"),
-            prefix,
-        ))));
-    Ok(())
+    column_tree::open(session, &args, &FILES)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
 
     use super::*;
+    use crate::session::Blind;
     use crate::{
-        Error,
         cmd::{
             args::parse_args,
-            cmds::{column_tree::typed, exec, exec_args},
+            cmds::{exec, exec_args, typed},
         },
-        data::json,
-        session::{Key, KeyPress, Selection, SidebarOverflow, View, ViewState},
+        session::{Key, SidebarOverflow},
     };
 
     /// A model with an event from each of six files: two share a prefix which
@@ -92,39 +74,22 @@ mod tests {
     /// path is absolute, and one sorts between `src` and `src/data` by its
     /// text alone.
     fn model() -> Model {
-        [
-            "src/data/model.rs",
-            "src/datax.rs",
-            "src/main.rs",
-            "build.rs",
-            "src/data/model.rs",
-            "src/data/json/de.rs",
-            "src-gen.rs",
-            "/rustc/lib.rs",
-        ]
-        .iter()
-        .map(|file| {
-            let line =
-                format!(r#"{{"level":"INFO","filename":"{file}","fields":{{"message":"m"}}}}"#);
-            serde_json::from_str::<json::Event>(&line).unwrap()
-        })
-        .collect()
-    }
-
-    /// A view which draws nothing but keeps the selection it is told about.
-    #[derive(Default)]
-    struct Blind(RefCell<Option<Selection>>);
-
-    impl View for Blind {
-        fn invalidate(&self, _state: &ViewState) {}
-
-        fn run(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-
-        fn set_sidebar_selection(&self, selection: Option<Selection>) {
-            *self.0.borrow_mut() = selection;
-        }
+        Model::from_lines(
+            [
+                "src/data/model.rs",
+                "src/datax.rs",
+                "src/main.rs",
+                "build.rs",
+                "src/data/model.rs",
+                "src/data/json/de.rs",
+                "src-gen.rs",
+                "/rustc/lib.rs",
+            ]
+            .iter()
+            .map(|file| {
+                format!(r#"{{"level":"INFO","filename":"{file}","fields":{{"message":"m"}}}}"#)
+            }),
+        )
     }
 
     /// A session over [`model`] with `line` run in it.
@@ -135,35 +100,14 @@ mod tests {
         (session, view)
     }
 
-    fn press(session: &mut Session, view: &Blind, key: Key) {
-        let key = KeyPress {
-            key,
-            ctrl: false,
-            shift: false,
-        };
-        session.press(key, view);
-    }
-
     fn down(session: &mut Session, view: &Blind, times: usize) {
         for _ in 0..times {
-            press(session, view, Key::Down);
+            session.press_key(Key::Down, view);
         }
-    }
-
-    fn panel(session: &Session) -> String {
-        session.view_state().side_bar.as_ref().unwrap().display()
     }
 
     fn marked(session: &Session) -> Vec<usize> {
         session.view_state().side_bar.as_ref().unwrap().marked()
-    }
-
-    fn filter(session: &Session) -> String {
-        session
-            .state
-            .filter
-            .as_ref()
-            .map_or(String::new(), |p| p.to_string())
     }
 
     #[test]
@@ -191,7 +135,7 @@ mod tests {
         // before `src/data` by its text, but is not in `src`.
         let (session, _) = opened("dirs");
         assert_eq!(
-            panel(&session),
+            session.sidebar_text(),
             "\
 /rustc
 └─ lib.rs
@@ -213,7 +157,7 @@ src-gen.rs"
         // is not in `src/data`, and is still listed under it.
         let (session, _) = opened("dirs 'src/data'");
         assert_eq!(
-            panel(&session),
+            session.sidebar_text(),
             "src/data\n├─ json\n│  └─ de.rs\n└─ model.rs\nsrc/datax.rs"
         );
         assert_eq!(
@@ -221,7 +165,7 @@ src-gen.rs"
             "Files `src/data`..."
         );
         let (session, _) = opened("dirs data");
-        assert_eq!(panel(&session), "No files starting with `data`.");
+        assert_eq!(session.sidebar_text(), "No files starting with `data`.");
     }
 
     #[test]
@@ -229,8 +173,8 @@ src-gen.rs"
         let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Blind::default();
         session.handle_input("dirs", &view);
-        assert_eq!(panel(&session), "No files.");
-        press(&mut session, &view, Key::Enter);
+        assert_eq!(session.sidebar_text(), "No files.");
+        session.press_key(Key::Enter, &view);
         assert_eq!(session.state.filter, None);
     }
 
@@ -247,32 +191,35 @@ src-gen.rs"
         let (mut session, view) = opened("dirs");
         // `src/data/model.rs`.
         down(&mut session, &view, 7);
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), r#"filename == "src/data/model.rs""#);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(
+            session.state.filter_text(),
+            r#"filename == "src/data/model.rs""#
+        );
         assert_eq!(marked(&session), [7]);
 
         // `src/data` takes it out, since the prefix takes it in; `datax.rs`
         // starts with the same text but is not in it.
         down(&mut session, &view, 1);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
         for _ in 0..4 {
-            press(&mut session, &view, Key::Up);
+            session.press_key(Key::Up, &view);
         }
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
         assert_eq!(
-            filter(&session),
+            session.state.filter_text(),
             r#"(filename == "src/datax.rs") | (filename >>> "src/data")"#
         );
         assert_eq!(marked(&session), [4, 8]);
 
         // The absolute path is picked by the whole of its directory.
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Enter, &view);
         assert_eq!(
-            filter(&session),
+            session.state.filter_text(),
             r#"((filename == "src/datax.rs") | (filename >>> "src/data")) | (filename >>> "/rustc")"#
         );
     }

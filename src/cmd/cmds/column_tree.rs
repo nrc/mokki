@@ -1,25 +1,71 @@
 use crate::{
+    UserError,
     cmd::{
         Column,
         args::{ParsedArg, ParsedArgKind, Symbol, shown},
+        cmds::{typed, typed_target},
         predicate::{Atom, Predicate},
-        quote,
     },
     data::model::Model,
     session::{
         Completion, History, Session, State, View,
-        tree::{TreeSource, with_ancestors},
+        tree::{TreeSidebar, TreeSource, with_ancestors},
     },
 };
 
-/// The column a tree lists the values of, and how they are written in it.
+/// One of the columns a side bar lists the values of as a tree -- `targets`,
+/// `dirs` and `spans` -- and everything which differs between the three.
 pub(super) struct Axis {
     pub(super) column: Column,
     /// What goes between one level of a value and the next.
     pub(super) separator: &'static str,
     /// The line listed for the events with nothing in the column, if there is
     /// one: picking it asks for `!column`.
-    pub(super) none: Option<&'static str>,
+    pub(super) none: Option<NoneLine>,
+    /// Every value of the column the events carry, without the levels above
+    /// them.
+    pub(super) values: fn(&Model) -> Vec<String>,
+    /// Whether a value can be typed as a module path -- words joined by `::`,
+    /// unquoted -- as well as a word or a quoted string.
+    pub(super) paths: bool,
+    /// The command which opens the side bar: `targets`.
+    pub(super) command: &'static str,
+    /// What the panel is called: `Targets`.
+    pub(super) title: &'static str,
+    /// What the values are, in the plural and lower case: `targets`.
+    pub(super) noun: &'static str,
+}
+
+/// The line an [`Axis`] lists for the events with nothing in its column.
+pub(super) struct NoneLine {
+    pub(super) line: &'static str,
+    /// Whether the model holds any such event, which is when it is listed.
+    pub(super) any: fn(&Model) -> bool,
+}
+
+impl Axis {
+    /// The line listed for the events with nothing in the column, if there is
+    /// one.
+    fn none_line(&self) -> Option<&'static str> {
+        self.none.as_ref().map(|none| none.line)
+    }
+
+    /// The prefix an argument names, or `None` for one which names none.
+    fn prefix(&self, arg: &ParsedArg) -> Option<String> {
+        match &arg.kind {
+            ParsedArgKind::Atom(a) => Some(a.text.clone()),
+            ParsedArgKind::Path(p) if self.paths => Some(p.text()),
+            _ => None,
+        }
+    }
+
+    /// A value as it has to be typed to be one argument.
+    fn typed(&self, value: &str) -> String {
+        match self.paths {
+            true => typed_target(value),
+            false => typed(value),
+        }
+    }
 }
 
 /// What the side bars of `targets`, `dirs` and `spans` list: every value of a
@@ -28,46 +74,44 @@ pub(super) struct Axis {
 ///
 /// The list is taken from the model on every refresh rather than once as the
 /// side bar opens, since the input can grow a new value under it.
-pub(super) struct ColumnTree {
-    axis: Axis,
-    /// The command which opened the side bar: `targets`.
-    command: &'static str,
-    /// What the panel is called: `Targets`.
-    title: &'static str,
-    /// What the values are, in the plural and lower case: `targets`.
-    noun: &'static str,
-    /// Every value the events carry and every level above one, in the order
-    /// [`TreeSource::paths`] wants them; see [`tree_of`].
-    paths: fn(&Model) -> Vec<String>,
+struct ColumnTree {
+    axis: &'static Axis,
     prefix: Option<String>,
     /// The values in the filter, as of the last refresh; see [`filtered`].
     filtered: Vec<String>,
 }
 
-impl ColumnTree {
-    pub(super) fn new(
-        axis: Axis,
-        command: &'static str,
-        title: &'static str,
-        noun: &'static str,
-        paths: fn(&Model) -> Vec<String>,
-        prefix: Option<String>,
-    ) -> Self {
-        ColumnTree {
+/// Run the command which opens `axis`'s side bar: its one argument, which it
+/// can do without, is the prefix of the values to list.
+pub(super) fn open(
+    session: &mut Session,
+    args: &[ParsedArg],
+    axis: &'static Axis,
+) -> Result<(), UserError> {
+    let prefix = match args.first() {
+        None => None,
+        Some(arg) => Some(
+            axis.prefix(arg)
+                .ok_or_else(|| arg.error(format!("Unexpected argument: {arg}")))?,
+        ),
+    };
+    if let Some(a) = args.get(1) {
+        return Err(a.error(format!("Unexpected argument: {a}")));
+    }
+
+    session
+        .view_state
+        .show_sidebar(Box::new(TreeSidebar::new(ColumnTree {
             axis,
-            command,
-            title,
-            noun,
-            paths,
             prefix,
             filtered: Vec::new(),
-        }
-    }
+        })));
+    Ok(())
 }
 
 /// `values` and every level above one, with the levels ordered as
 /// [`with_ancestors`] orders them.
-pub(super) fn tree_of(values: &[String], separator: &str) -> Vec<String> {
+fn tree_of(values: &[String], separator: &str) -> Vec<String> {
     let mut paths = with_ancestors(values, separator);
     // An absolute path's first level is empty, and a line with nothing on
     // it is nothing to pick: without it, `/a` is a root of its own.
@@ -75,40 +119,34 @@ pub(super) fn tree_of(values: &[String], separator: &str) -> Vec<String> {
     paths
 }
 
-/// The values the argument of `targets`, `dirs` or `spans` could be finished
-/// as: those it begins, each typed as one argument.
-pub(super) fn complete_prefix(
-    values: &[String],
+/// The values the argument of `axis`'s command could be finished as: those it
+/// begins, each typed as one argument.
+///
+/// The argument is a prefix rather than a whole value, but a whole value is
+/// still the likeliest thing to want there, and a path is long to type.
+pub(super) fn complete(
+    model: &Model,
+    axis: &Axis,
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
     if index > 0 {
         return Completion::None;
     }
-    let typed_so_far = match arg.map(|a| &a.kind) {
+    let typed_so_far = match arg {
         None => String::new(),
-        Some(ParsedArgKind::Atom(a)) => a.text.clone(),
-        Some(_) => return Completion::None,
+        Some(arg) => match axis.prefix(arg) {
+            Some(prefix) => prefix,
+            None => return Completion::None,
+        },
     };
 
-    values
+    (axis.values)(model)
         .iter()
         .filter(|v| v.starts_with(&typed_so_far))
-        .map(|v| format!("{} ", typed(v)))
+        .map(|v| format!("{} ", axis.typed(v)))
         .collect::<Vec<_>>()
         .into()
-}
-
-/// A value as it has to be typed to be one argument: bare when it is a plain
-/// word, and quoted when it holds anything else -- which, in a path of
-/// directories or spans, it does.
-pub(super) fn typed(value: &str) -> String {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    // `.` carries a word on but does not start one.
-    match value.starts_with(word) && value.chars().all(|c| word(c) || c == '.') {
-        true => value.to_owned(),
-        false => quote(value, '\''),
-    }
 }
 
 impl TreeSource for ColumnTree {
@@ -117,13 +155,13 @@ impl TreeSource for ColumnTree {
     }
 
     fn command(&self) -> &'static str {
-        self.command
+        self.axis.command
     }
 
     fn title(&self) -> String {
         match &self.prefix {
-            None => self.title.to_owned(),
-            Some(prefix) => format!("{} `{}`...", self.title, shown(prefix)),
+            None => self.axis.title.to_owned(),
+            Some(prefix) => format!("{} `{}`...", self.axis.title, shown(prefix)),
         }
     }
 
@@ -131,8 +169,8 @@ impl TreeSource for ColumnTree {
     /// answer rather than as a panel which failed to fill.
     fn empty(&self) -> String {
         match &self.prefix {
-            None => format!("No {}.", self.noun),
-            Some(prefix) => format!("No {} starting with `{}`.", self.noun, shown(prefix)),
+            None => format!("No {}.", self.axis.noun),
+            Some(prefix) => format!("No {} starting with `{}`.", self.axis.noun, shown(prefix)),
         }
     }
 
@@ -149,10 +187,19 @@ impl TreeSource for ColumnTree {
         self.filtered = shown
             .filter
             .as_ref()
-            .map(|f| filtered(f, &self.axis))
+            .map(|f| filtered(f, self.axis))
             .unwrap_or_default();
+
+        // The line for no value first, and then the tree.
+        let mut paths = Vec::new();
+        if let Some(none) = &self.axis.none
+            && (none.any)(model)
+        {
+            paths.push(none.line.to_owned());
+        }
+        paths.extend(tree_of(&(self.axis.values)(model), self.axis.separator));
+
         let prefix = self.prefix.as_deref().unwrap_or("");
-        let mut paths = (self.paths)(model);
         paths.retain(|p| p.starts_with(prefix));
         paths
     }
@@ -164,7 +211,7 @@ impl TreeSource for ColumnTree {
     fn pick(&mut self, path: &str, parent: bool, session: &mut Session, view: &dyn View) {
         // Toggled against the state on the screen, which is the one a line
         // runs from -- in the middle of a walk through the history too.
-        let filter = toggle(session.state.filter.clone(), &self.axis, path, parent);
+        let filter = toggle(session.state.filter.clone(), self.axis, path, parent);
         // Run as a line rather than set directly, so that it is a frame in
         // the history like any other filter, and saved.
         let line = match filter {
@@ -185,7 +232,7 @@ fn value_of<'a>(predicate: &'a Predicate, axis: &Axis) -> Option<(Symbol, &'a st
     let is_column =
         |p: &Predicate| matches!(p, Predicate::Atom(Atom::Column(c)) if *c == axis.column);
     match predicate {
-        Predicate::Not(p) if is_column(p) => Some((Symbol::Not, axis.none?)),
+        Predicate::Not(p) if is_column(p) => Some((Symbol::Not, axis.none_line()?)),
         Predicate::Binary(lhs, op, rhs) => match (&**lhs, op, &**rhs) {
             (c, Symbol::EqEq | Symbol::StartsWith, Predicate::Atom(Atom::String(s)))
             | (Predicate::Atom(Atom::String(s)), Symbol::EqEq, c)
@@ -282,7 +329,7 @@ fn is_inside(path: &str, parent: &str, separator: &str) -> bool {
 /// Everything else in the filter is left as it was written.
 fn toggle(filter: Option<Predicate>, axis: &Axis, value: &str, parent: bool) -> Option<Predicate> {
     let op = match parent {
-        _ if axis.none == Some(value) => Symbol::Not,
+        _ if axis.none_line() == Some(value) => Symbol::Not,
         true => Symbol::StartsWith,
         false => Symbol::EqEq,
     };
@@ -370,24 +417,9 @@ fn add(predicate: Predicate, axis: &Axis, op: &Symbol, value: &str, added: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::args::parse_args;
-
-    const TARGETS: Axis = Axis {
-        column: Column::Target,
-        separator: "::",
-        none: None,
-    };
-
-    const FILES: Axis = Axis {
-        column: Column::Filename,
-        separator: "/",
-        none: None,
-    };
-
-    const SPANS: Axis = Axis {
-        column: Column::Span,
-        separator: " |> ",
-        none: Some("<no span>"),
+    use crate::cmd::{
+        args::parse_args,
+        cmds::{dirs::FILES, spans::SPANS, targets::TARGETS},
     };
 
     /// A predicate as a line reads it.

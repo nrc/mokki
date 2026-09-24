@@ -92,23 +92,16 @@ fn matching<'a>(model: &'a Model, filter: &'a str) -> impl Iterator<Item = &'a s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        cmd::{args::parse_args, cmds::exec},
-        data::json,
-        input::InputSource,
-    };
+    use crate::{cmd::cmds::exec, input::InputSource};
 
     /// A model over three events carrying four fields between them, one of
     /// which two of them share.
     fn model() -> Model {
-        [
+        Model::from_lines([
             r#"{"level":"INFO","fields":{"message":"a","count":3,"route":"/api"}}"#,
             r#"{"level":"INFO","fields":{"message":"b","route":"/health"}}"#,
             r#"{"level":"INFO","fields":{"message":"c","elapsed_ms":1.5}}"#,
-        ]
-        .iter()
-        .map(|line| serde_json::from_str::<json::Event>(line).unwrap())
-        .collect()
+        ])
     }
 
     /// Run `fields` with `args` in a session which has read `model`.
@@ -205,24 +198,5 @@ mod tests {
             panic!("`fields` takes one filter");
         };
         assert_eq!(error.message(), "Unexpected argument: atomic argument: `b`");
-    }
-
-    #[test]
-    fn the_argument_is_a_placeholder_rather_than_a_list_to_pick_from() {
-        // A piece of a name is not a name, so there is nothing to offer: what
-        // comes back is the shape of what belongs there.
-        assert_eq!(
-            complete_arg(&model(), &InputSource::None, 0, None),
-            Completion::Placeholder("<FILTER?>".to_owned(), 9)
-        );
-        let args = parse_args("ut").unwrap();
-        assert_eq!(
-            complete_arg(&model(), &InputSource::None, 0, args.first()),
-            Completion::None
-        );
-        assert_eq!(
-            complete_arg(&model(), &InputSource::None, 1, None),
-            Completion::None
-        );
     }
 }

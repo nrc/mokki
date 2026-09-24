@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    UserError,
+    InputError, UserError,
     cmd::{
         Column, Command, FIELD_CALL,
-        args::{Atom, ParsedArg, ParsedArgKind},
+        args::{Atom, ParsedArg, ParsedArgKind, is_word},
         column_text, lookup_cmd, quote,
     },
     data::model::Model,
@@ -169,8 +169,9 @@ fn scroll_page(key: KeyPress, view: &dyn View) {
     view.scroll_sidebar(by);
 }
 
-/// The word `show` and `reset` read as every command there is, as `close`
-/// reads it as every file.
+/// The word `show` and `reset` read as every command there is, and `close` as
+/// every file -- unquoted, and the whole of the line: `close 'all'` closes a
+/// file called `all`.
 const ALL: &str = "all";
 
 /// What `show` and `reset` are asked about.
@@ -261,14 +262,7 @@ fn assert_does_nothing(command: &Command) {
     exec(&mut session, command, "").unwrap();
     let (state, view) = (session.state, session.view_state);
 
-    // `State` is not `PartialEq` -- a whole session's worth of state is not a
-    // value -- so what is checked is each part of it.
-    let default = State::default();
-    assert_eq!(state.columns, default.columns, "{name}");
-    assert_eq!(state.sort, default.sort, "{name}");
-    assert_eq!(state.filter, default.filter, "{name}");
-    assert_eq!(state.sort_filters, default.sort_filters, "{name}");
-    assert_eq!(state.search, default.search, "{name}");
+    assert_eq!(state, State::default(), "{name}");
     assert!(view.side_bar.is_none(), "{name}");
     assert!(!view.terminate, "{name}");
 }
@@ -311,9 +305,9 @@ fn placeholder_arg(index: usize, arg: Option<&ParsedArg>, placeholder: &str) -> 
 /// written back in front of each candidate, with the last of them taken as the
 /// word being finished.
 ///
-/// `candidates` is what that word could be finished as, which is where the two
-/// commands differ: `sort` reads a `+` or `-` in front of a name and `columns`
-/// does not.
+/// `candidates` is what that word could be finished as, `field(` included,
+/// which is where the two commands differ: `sort` reads a `+` or `-` in front
+/// of a name and `columns` does not.
 ///
 /// Anything but a plain word in the group is nothing this can complete: a
 /// quoted string or a pair names no column, and guessing at one would replace
@@ -348,18 +342,13 @@ fn complete_column_group(
     // begins `filename` -- and a call as a call, `(time f(co` being a field
     // name half typed.
     let finishing = match last.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a)) if !a.quoted => {
-            let mut names = candidates(&a.text);
-            names.extend(field_call_candidate(&a.text));
-            names
-        }
+        Some(ParsedArgKind::Atom(a)) if !a.quoted => candidates(&a.text),
         Some(ParsedArgKind::Call(name, args)) => complete_field_call(model, name, args),
         // A quoted name is text rather than a column, as a quoted name in the
         // finished part of the group is.
         Some(_) => return Completion::None,
         None => {
             let mut names = candidates("");
-            names.extend(field_call_candidate(""));
             // With nothing half-typed inside it, the group is one which could
             // be finished here rather than carried on, so closing it is as
             // much a way of going on as another name is. It is not offered
@@ -392,15 +381,62 @@ fn finished_column_text(arg: &ParsedArg) -> Option<String> {
     }
 }
 
-/// `field(` as a way of finishing a half-typed word, for the commands which
-/// take a column name.
+/// The column names a word could be finished as, with its sign carried along:
+/// `-me` is finished as `-message`, since the sign is part of what was typed
+/// and a candidate replaces the whole of it.
 ///
-/// Not followed by a space: the parens are the start of the argument rather
-/// than the whole of it, so what comes next is the field name.
-fn field_call_candidate(typed: &str) -> Option<String> {
-    FIELD_CALL
-        .starts_with(typed)
-        .then(|| format!("{FIELD_CALL}("))
+/// Each name ends in a space: it is finished, so what the user types next is
+/// the next thing rather than more of this one. A field column is named by a
+/// call rather than by a word, so what is offered for one is the start of the
+/// call, `field(`, with no space: what comes next is the field name.
+fn column_candidates(typed: &str) -> Vec<String> {
+    let (sign, name) = split_sign(typed);
+    Column::ALL
+        .iter()
+        .map(ToString::to_string)
+        .filter(|c| c.starts_with(name))
+        .map(|c| format!("{sign}{c} "))
+        .chain(
+            FIELD_CALL
+                .starts_with(name)
+                .then(|| format!("{sign}{FIELD_CALL}(")),
+        )
+        .collect()
+}
+
+/// A column name's `+` or `-`, if it has one, and the rest of it.
+fn split_sign(text: &str) -> (&str, &str) {
+    match text.starts_with(['+', '-']) {
+        true => text.split_at(1),
+        false => ("", text),
+    }
+}
+
+/// One column name, with the span it was typed over kept on the error so it
+/// can be pointed at. `Column`'s own `FromStr` knows the name and nothing
+/// about where it came from, so the span is added here.
+///
+/// The span is passed in rather than measured off the name: the name is the
+/// column as it reads, which is not always the text the user typed -- a call
+/// is written back out with its spacing and its quotes gone.
+fn parse_column(name: &str, position: usize, width: usize) -> Result<Column, UserError> {
+    name.parse()
+        .map_err(|s| InputError::new(position, width.max(1), s).into())
+}
+
+/// A column name with a `+` or `-` in front of it or not, and the sign.
+///
+/// An error about the name points past the sign, which is one character of
+/// the argument and no part of the name.
+fn parse_signed_column(
+    text: &str,
+    position: usize,
+    width: usize,
+) -> Result<(&str, Column), UserError> {
+    let (sign, name) = split_sign(text);
+    let skip = sign.len();
+    let column = parse_column(name, position + skip, width.saturating_sub(skip))?;
+    Ok((sign, column))
 }
 
 /// The field columns a half-typed call could be finished as: `f(co` could be
@@ -413,10 +449,7 @@ fn complete_field_call(model: &Model, name: &Atom, args: &[ParsedArg]) -> Vec<St
     if name.quoted {
         return Vec::new();
     }
-    let (sign, word) = match name.text.starts_with(['+', '-']) {
-        true => name.text.split_at(1),
-        false => ("", name.text.as_str()),
-    };
+    let (sign, word) = split_sign(&name.text);
     if word.is_empty() || !FIELD_CALL.starts_with(word) {
         return Vec::new();
     }
@@ -442,22 +475,34 @@ fn complete_field_call(model: &Model, name: &Atom, args: &[ParsedArg]) -> Vec<St
         .collect()
 }
 
-/// A field name as it has to be typed to name a column: quoted when it holds
-/// anything which would otherwise end the word, and `None` for the names which
-/// cannot be written at all.
-///
-/// A quote of its own would have to be escaped, and there is nothing to escape
-/// it with; a paren could not be read back out of what `Column` prints.
+/// A field name as it has to be typed to name a column, or `None` for a name
+/// which cannot be written at all: a paren could not be read back out of what
+/// `Column` prints.
 fn writable(field: &str) -> Option<String> {
-    if field.contains(['\'', '(', ')']) {
-        return None;
+    (!field.contains(['(', ')'])).then(|| typed(field))
+}
+
+/// Whether `text` reads back as itself typed without quotes: a word, which `.`
+/// carries on but does not start.
+fn is_bare(text: &str) -> bool {
+    text.starts_with(is_word) && text.chars().all(|c| is_word(c) || c == '.')
+}
+
+/// Text as it has to be typed to be one argument holding exactly it: bare when
+/// it is a plain word, and quoted when it holds anything else.
+fn typed(text: &str) -> String {
+    match is_bare(text) {
+        true => text.to_owned(),
+        false => quote(text, '\''),
     }
-    match field
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
-    {
-        true => Some(field.to_owned()),
-        false => Some(format!("'{field}'")),
+}
+
+/// The same for a target, which is bare as words joined by `::` too: a module
+/// path, which reads back as the same text.
+fn typed_target(target: &str) -> String {
+    match target.split("::").all(is_bare) {
+        true => target.to_owned(),
+        false => quote(target, '\''),
     }
 }
 
@@ -505,34 +550,26 @@ fn file_list(paths: &[PathBuf]) -> String {
         .join(", ")
 }
 
-/// A path as it has to be typed to be one argument: bare when it is a plain
-/// word, which reads back as itself, and quoted when it holds anything else.
+/// A path as it has to be typed to be one argument; see [`typed`].
 fn typed_path(path: &Path) -> String {
     let text = path.display().to_string();
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    // `.` carries a word on but does not start one.
-    let bare = text.starts_with(word) && text.chars().all(|c| word(c) || c == '.');
     // `all` is a word `close` reads as every file, so a file of that name has
     // to be quoted to be told apart from it.
-    if bare && text != close::ALL {
-        text
-    } else {
-        quote(&text, '\'')
+    match text == ALL {
+        true => quote(&text, '\''),
+        false => typed(&text),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cmd::args::parse_args, data::json};
+    use crate::cmd::args::parse_args;
 
     /// A model over one event carrying three fields, two of which share a
     /// first letter.
     fn model() -> Model {
-        [r#"{"level":"INFO","fields":{"message":"a","count":3,"cached":true}}"#]
-            .iter()
-            .map(|line| serde_json::from_str::<json::Event>(line).unwrap())
-            .collect()
+        Model::from_lines([r#"{"level":"INFO","fields":{"message":"a","count":3,"cached":true}}"#])
     }
 
     /// The field columns a half-typed call could be finished as.
@@ -593,23 +630,33 @@ mod tests {
         assert_eq!(writable("elapsed_ms").as_deref(), Some("elapsed_ms"));
         assert_eq!(writable("two words").as_deref(), Some("'two words'"));
         assert_eq!(writable("a-b").as_deref(), Some("'a-b'"));
-        // A quote of its own would have to be escaped and there is nothing to
-        // escape it with; a paren could not be read back out of what `Column`
-        // prints. Neither can be offered at all.
-        assert_eq!(writable("it's"), None);
+        // A `.` carries a word on but cannot start one.
+        assert_eq!(writable("v1.2").as_deref(), Some("v1.2"));
+        assert_eq!(writable(".x").as_deref(), Some("'.x'"));
+        // A quote of its own is written in the other kind.
+        assert_eq!(writable("it's").as_deref(), Some("\"it's\""));
+        // A paren could not be read back out of what `Column` prints, so a
+        // name holding one cannot be offered at all.
         assert_eq!(writable("f(x)"), None);
+
+        // And what is offered names the field it was offered for.
+        for field in ["count", "two words", "it's", "say \"hi\""] {
+            let args = parse_args(&format!("field({})", writable(field).unwrap())).unwrap();
+            let (text, ..) = column_text(&args[0]).unwrap();
+            assert_eq!(text.parse(), Ok(Column::Field(field.to_owned())), "{field}");
+        }
     }
 
     #[test]
     fn a_half_typed_word_could_be_the_start_of_a_call() {
         // `f` begins `field(` as much as it begins `filename`, so both are
-        // offered; the parens are not followed by a space, since what comes
-        // next is the field name rather than the next argument.
-        assert_eq!(field_call_candidate("f").as_deref(), Some("field("));
-        assert_eq!(field_call_candidate("").as_deref(), Some("field("));
-        assert_eq!(field_call_candidate("field").as_deref(), Some("field("));
-        assert_eq!(field_call_candidate("g"), None);
-        assert_eq!(field_call_candidate("fields"), None);
+        // offered, once each; the parens are not followed by a space, since
+        // what comes next is the field name rather than the next argument.
+        assert_eq!(column_candidates("f"), ["filename ", "field("]);
+        assert_eq!(column_candidates("-fi"), ["-filename ", "-field("]);
+        assert_eq!(column_candidates("field"), ["field("]);
+        assert_eq!(column_candidates("g"), Vec::<String>::new());
+        assert_eq!(column_candidates("fields"), Vec::<String>::new());
     }
 
     #[test]

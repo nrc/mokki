@@ -13,6 +13,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::cmd::parse::byte_offset;
 use crate::session::Completion;
 use crate::tui::screen::{panel_block, panel_title};
 use crate::tui::wrap::wrap;
@@ -380,7 +381,8 @@ impl Prompt {
                 // after what the user typed, and the cursor goes in front of
                 // it: that is where their own text will land.
                 self.placeholder = len.min(self.input.chars().count());
-                self.cursor = byte_at(&self.input, self.input.chars().count() - self.placeholder);
+                self.cursor =
+                    byte_offset(&self.input, self.input.chars().count() - self.placeholder);
             }
         }
     }
@@ -488,7 +490,7 @@ impl Prompt {
             && let Some(line) = lines.last()
             && let Some(last) = text.last_mut()
         {
-            let split = byte_at(line, line.chars().count() - self.placeholder);
+            let split = byte_offset(line, line.chars().count() - self.placeholder);
             *last = Line::from(vec![
                 Span::raw(&line[..split]),
                 Span::raw(&line[split..]).reversed(),
@@ -672,16 +674,6 @@ impl Prompt {
 
         None
     }
-}
-
-/// The byte the `n`th character of `text` starts at, or the end of it.
-///
-/// Positions in the prompt are counted in characters, the way the cursor
-/// moves through it; slicing the line needs bytes.
-fn byte_at(text: &str, n: usize) -> usize {
-    text.char_indices()
-        .nth(n)
-        .map_or(text.len(), |(byte, _)| byte)
 }
 
 #[cfg(test)]

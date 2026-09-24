@@ -1,15 +1,27 @@
-use super::column_tree::{Axis, ColumnTree, tree_of};
+use super::column_tree::{self, Axis};
 use crate::{
     UserError,
-    cmd::{
-        Column, Command,
-        args::{ParsedArg, ParsedArgKind},
-        quote,
-    },
+    cmd::{Column, Command, args::ParsedArg},
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session, tree::TreeSidebar},
+    session::{Completion, Session},
 };
+
+/// The targets, as modules: a target is typed as the path it is.
+pub(super) static TARGETS: Axis = Axis {
+    column: Column::Target,
+    separator: "::",
+    none: None,
+    values: targets_of,
+    paths: true,
+    command: "targets",
+    title: "Targets",
+    noun: "targets",
+};
+
+fn targets_of(model: &Model) -> Vec<String> {
+    model.targets().to_vec()
+}
 
 impl Command {
     pub const fn targets() -> Self {
@@ -34,131 +46,51 @@ The targets are drawn as a tree of modules, with every module above a target in 
     }
 }
 
-/// The targets the argument could be finished as.
-///
-/// The argument is a prefix rather than a whole target, but a whole target is
-/// still the likeliest thing to want there, and a module path is long to type.
 fn complete_arg(
     model: &Model,
     _input: &InputSource,
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    if index > 0 {
-        return Completion::None;
-    }
-    let typed = match arg.map(|a| &a.kind) {
-        None => String::new(),
-        Some(ParsedArgKind::Atom(a)) => a.text.clone(),
-        Some(ParsedArgKind::Path(p)) => p.text(),
-        Some(_) => return Completion::None,
-    };
-
-    model
-        .targets()
-        .iter()
-        .filter(|t| t.starts_with(&typed))
-        .map(|t| format!("{} ", typed_target(t)))
-        .collect::<Vec<_>>()
-        .into()
-}
-
-/// A target as it has to be typed to be one argument: bare when it is a plain
-/// word or words joined by `::`, which read back as an atom or a path of the
-/// same text, and quoted when it holds anything else.
-fn typed_target(target: &str) -> String {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    // `.` carries a word on but does not start one.
-    let bare = target
-        .split("::")
-        .all(|w| w.starts_with(word) && w.chars().all(|c| word(c) || c == '.'));
-    match bare {
-        true => target.to_owned(),
-        false => quote(target, '\''),
-    }
+    column_tree::complete(model, &TARGETS, index, arg)
 }
 
 fn targets(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let prefix = match args.first() {
-        None => None,
-        Some(arg) => match &arg.kind {
-            ParsedArgKind::Atom(a) => Some(a.text.clone()),
-            ParsedArgKind::Path(p) => Some(p.text()),
-            _ => return Err(arg.error(format!("Unexpected argument: {arg}"))),
-        },
-    };
-    if let Some(a) = args.get(1) {
-        return Err(a.error(format!("Unexpected argument: {a}")));
-    }
-
-    session
-        .view_state
-        .show_sidebar(Box::new(TreeSidebar::new(ColumnTree::new(
-            Axis {
-                column: Column::Target,
-                separator: "::",
-                none: None,
-            },
-            "targets",
-            "Targets",
-            "targets",
-            |model| tree_of(model.targets(), "::"),
-            prefix,
-        ))));
-    Ok(())
+    column_tree::open(session, &args, &TARGETS)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
 
     use super::*;
+    use crate::session::Blind;
     use crate::{
-        Error,
         cmd::{
             args::parse_args,
-            cmds::{exec, exec_args},
+            cmds::{exec, exec_args, typed_target},
         },
-        data::json,
-        session::{Key, KeyPress, Selection, SidebarOverflow, View, ViewState},
+        session::{Key, Selection, SidebarOverflow},
     };
 
     /// A model with an event from each of six targets: two share a prefix
     /// which is not a whole module name, one is inside another, and one sorts
     /// between `app` and `app::db` by its text alone.
     fn model() -> Model {
-        [
-            "app::db",
-            "app::dbx",
-            "app::web",
-            "demo",
-            "app::db",
-            "app::db::pool",
-            "app-cli",
-        ]
-        .iter()
-        .map(|target| {
-            let line =
-                format!(r#"{{"level":"INFO","target":"{target}","fields":{{"message":"m"}}}}"#);
-            serde_json::from_str::<json::Event>(&line).unwrap()
-        })
-        .collect()
-    }
-
-    /// A view which draws nothing but keeps the selection it is told about.
-    #[derive(Default)]
-    struct Blind(RefCell<Option<Selection>>);
-
-    impl View for Blind {
-        fn invalidate(&self, _state: &ViewState) {}
-
-        fn run(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-
-        fn set_sidebar_selection(&self, selection: Option<Selection>) {
-            *self.0.borrow_mut() = selection;
-        }
+        Model::from_lines(
+            [
+                "app::db",
+                "app::dbx",
+                "app::web",
+                "demo",
+                "app::db",
+                "app::db::pool",
+                "app-cli",
+            ]
+            .iter()
+            .map(|target| {
+                format!(r#"{{"level":"INFO","target":"{target}","fields":{{"message":"m"}}}}"#)
+            }),
+        )
     }
 
     /// A session over [`model`] with `line` run in it.
@@ -167,19 +99,6 @@ mod tests {
         let view = Blind::default();
         session.handle_input(line, &view);
         (session, view)
-    }
-
-    fn press(session: &mut Session, view: &Blind, key: Key) {
-        let key = KeyPress {
-            key,
-            ctrl: false,
-            shift: false,
-        };
-        session.press(key, view);
-    }
-
-    fn panel(session: &Session) -> String {
-        session.view_state().side_bar.as_ref().unwrap().display()
     }
 
     /// The whole target on each line of the tree drawn, read back from how
@@ -204,7 +123,7 @@ mod tests {
     /// The target on the line the view was told to select.
     fn selected(session: &Session, view: &Blind) -> String {
         let line = view.0.borrow().as_ref().expect("a selection").line;
-        paths(&panel(session)).swap_remove(line)
+        paths(&session.sidebar_text()).swap_remove(line)
     }
 
     /// The targets drawn marked.
@@ -220,16 +139,8 @@ mod tests {
 
     fn down(session: &mut Session, view: &Blind, times: usize) {
         for _ in 0..times {
-            press(session, view, Key::Down);
+            session.press_key(Key::Down, view);
         }
-    }
-
-    fn filter(session: &Session) -> String {
-        session
-            .state
-            .filter
-            .as_ref()
-            .map_or(String::new(), |p| p.to_string())
     }
 
     #[test]
@@ -256,7 +167,7 @@ mod tests {
         // no module of `app`, so it follows everything inside `app`.
         let (mut session, view) = opened("targets");
         assert_eq!(
-            paths(&panel(&session)),
+            paths(&session.sidebar_text()),
             [
                 "app",
                 "app::db",
@@ -293,7 +204,7 @@ mod tests {
         // the last thing in it.
         let (session, _) = opened("targets");
         assert_eq!(
-            panel(&session),
+            session.sidebar_text(),
             "\
 app
 ├─ db
@@ -314,14 +225,14 @@ demo"
         // `app` is not listed, so `app::db` and `app::dbx` are roots of their
         // own.
         let (session, _) = opened("targets app::d");
-        assert_eq!(panel(&session), "app::db\n└─ pool\napp::dbx");
+        assert_eq!(session.sidebar_text(), "app::db\n└─ pool\napp::dbx");
         assert_eq!(
             session.view_state().side_bar.as_ref().unwrap().title(),
             "Targets `app::d`..."
         );
         // Held anywhere but the front is not enough.
         let (session, _) = opened("targets db");
-        assert_eq!(panel(&session), "No targets starting with `db`.");
+        assert_eq!(session.sidebar_text(), "No targets starting with `db`.");
     }
 
     #[test]
@@ -329,10 +240,10 @@ demo"
         let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Blind::default();
         session.handle_input("targets", &view);
-        assert_eq!(panel(&session), "No targets.");
+        assert_eq!(session.sidebar_text(), "No targets.");
         assert_eq!(*view.0.borrow(), None);
         // And a key which would pick a target picks nothing.
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
         assert_eq!(session.state.filter, None);
     }
 
@@ -348,11 +259,11 @@ demo"
     #[test]
     fn up_and_down_move_the_selection_and_stop_at_either_end() {
         let (mut session, view) = opened("targets");
-        press(&mut session, &view, Key::Up);
+        session.press_key(Key::Up, &view);
         assert_eq!(selected(&session, &view), "app");
         down(&mut session, &view, 10);
         assert_eq!(selected(&session, &view), "demo");
-        press(&mut session, &view, Key::Up);
+        session.press_key(Key::Up, &view);
         assert_eq!(selected(&session, &view), "app-cli");
     }
 
@@ -361,7 +272,7 @@ demo"
         // The list is read again from the model as it grows, and the target
         // the keys are on is the one to stay on, not the line.
         let (mut session, view) = opened("targets");
-        press(&mut session, &view, Key::Down);
+        session.press_key(Key::Down, &view);
         assert_eq!(selected(&session, &view), "app::db");
 
         let event =
@@ -370,31 +281,31 @@ demo"
         session.model.push(&event);
         session.handle_input("search m", &view);
         assert_eq!(selected(&session, &view), "app::db");
-        assert!(panel(&session).starts_with("aaa\n"));
+        assert!(session.sidebar_text().starts_with("aaa\n"));
     }
 
     #[test]
     fn enter_and_space_toggle_the_selected_target_in_the_filter() {
         let (mut session, view) = opened("targets");
         down(&mut session, &view, 3);
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), r#"target == "app::dbx""#);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(session.state.filter_text(), r#"target == "app::dbx""#);
         assert_eq!(marked(&session), ["app::dbx"]);
 
-        press(&mut session, &view, Key::Down);
-        press(&mut session, &view, Key::Char(' '));
+        session.press_key(Key::Down, &view);
+        session.press_key(Key::Char(' '), &view);
         assert_eq!(
-            filter(&session),
+            session.state.filter_text(),
             r#"(target == "app::dbx") | (target == "app::web")"#
         );
         assert_eq!(marked(&session), ["app::dbx", "app::web"]);
 
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), r#"target == "app::web""#);
-        press(&mut session, &view, Key::Down);
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), "");
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(session.state.filter_text(), r#"target == "app::web""#);
+        session.press_key(Key::Down, &view);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(session.state.filter_text(), "");
         assert!(marked(&session).is_empty());
     }
 
@@ -406,20 +317,20 @@ demo"
         // it rather than take it out.
         let (mut session, view) = opened("targets");
         down(&mut session, &view, 3);
-        press(&mut session, &view, Key::Enter);
-        press(&mut session, &view, Key::Down);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
+        session.press_key(Key::Down, &view);
+        session.press_key(Key::Enter, &view);
         assert_eq!(marked(&session), ["app::dbx", "app::web"]);
 
         session.history_prev(&view);
-        assert_eq!(filter(&session), r#"target == "app::dbx""#);
+        assert_eq!(session.state.filter_text(), r#"target == "app::dbx""#);
         assert_eq!(marked(&session), ["app::dbx"]);
         session.history_prev(&view);
         assert!(marked(&session).is_empty());
 
         // And a pick from there is run from there.
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), r#"target == "app::web""#);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(session.state.filter_text(), r#"target == "app::web""#);
         assert_eq!(marked(&session), ["app::web"]);
     }
 
@@ -427,31 +338,31 @@ demo"
     fn a_module_with_targets_inside_it_is_picked_as_a_prefix_of_them() {
         let (mut session, view) = opened("targets");
         down(&mut session, &view, 2);
-        press(&mut session, &view, Key::Enter);
-        press(&mut session, &view, Key::Down);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
+        session.press_key(Key::Down, &view);
+        session.press_key(Key::Enter, &view);
         assert_eq!(
-            filter(&session),
+            session.state.filter_text(),
             r#"(target == "app::db::pool") | (target == "app::dbx")"#
         );
 
         // `app::db::pool` is inside `app::db` and is taken out, since the
         // prefix takes it in; `app::dbx` starts with the same text but is no
         // module of it, and stays.
-        press(&mut session, &view, Key::Up);
-        press(&mut session, &view, Key::Up);
+        session.press_key(Key::Up, &view);
+        session.press_key(Key::Up, &view);
         assert_eq!(selected(&session, &view), "app::db");
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
         assert_eq!(
-            filter(&session),
+            session.state.filter_text(),
             r#"(target == "app::dbx") | (target >>> "app::db")"#
         );
         assert_eq!(marked(&session), ["app::db", "app::dbx"]);
 
         // Taken out, it is taken out and nothing more: what it took out is
         // not put back.
-        press(&mut session, &view, Key::Enter);
-        assert_eq!(filter(&session), r#"target == "app::dbx""#);
+        session.press_key(Key::Enter, &view);
+        assert_eq!(session.state.filter_text(), r#"target == "app::dbx""#);
         assert_eq!(marked(&session), ["app::dbx"]);
     }
 
@@ -461,7 +372,7 @@ demo"
         // which would have done the same.
         let (mut session, view) = opened("targets");
         down(&mut session, &view, 3);
-        press(&mut session, &view, Key::Enter);
+        session.press_key(Key::Enter, &view);
         assert_eq!(
             session.history_indicator(),
             None,

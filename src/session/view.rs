@@ -53,21 +53,14 @@ pub(crate) struct PersistedViewState {
 }
 
 impl ViewState {
+    /// A view state built around what was saved of one, for a new session,
+    /// one read back from its file, and one putting itself back after a line
+    /// which did not run.
+    ///
     /// Takes the state as well as what was rendered from it: the status bar
     /// says what is on the screen, and a session says that from its first
     /// frame -- the state it starts in is as much a state as any a command
     /// leaves behind.
-    pub(crate) fn new(input: &InputSource, content: display::Data, state: &State) -> Self {
-        ViewState {
-            status: Status::new(input, state, message_for(&content, StatusMessage::Init)),
-            content,
-            ..Default::default()
-        }
-    }
-
-    /// A view state built around what was saved of one, for a session read
-    /// back from its file and for one putting itself back after a line which
-    /// did not run.
     ///
     /// Everything which is not saved starts again: what is not in the file is
     /// what the session has no memory of, and a side bar is the caller's to

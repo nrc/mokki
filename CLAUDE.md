@@ -7,7 +7,7 @@ or from a command's output as it runs.
 ## Commands
 
 ```
-cargo test                       # 531 tests
+cargo test                       # about 860 tests
 cargo clippy --all-targets
 cargo +nightly fmt
 cargo run -- -f a.log b.log      # read files
@@ -48,10 +48,10 @@ line is sure to run.
 | `data/model.rs` | `Model`: events, spans, source files and directories, threads. |
 | `data/filter.rs` | Reading a `Predicate` and a search term against an event, and ordering two events by a column. |
 | `data/display.rs` | `render`: a `Model` and a `State` into the `Table` the main panel draws. |
-| `input/` | The `Input` trait; `FileInput` (reread from disk) and `CommandInput` (`sh -c`, a reader thread per pipe). |
+| `input/` | The `Input` trait; `FileInput` (reread from disk) and `CommandInput` (`sh -c`, a reader thread per pipe, and the `Output` of lines which are not events); `Watcher`, a watch on the directories of the input files. |
 | `cmd/` | `Command` and the `Dispatcher` which finds one, in `mod.rs`; a line into a `ParsedCmd` in `parse.rs`; its arguments in `args.rs`; `filter`'s grammar in `predicate.rs`. |
-| `cmd/cmds/` | One file per command, each an `impl Command` block and the function it runs. `COMMANDS` in `cmds/mod.rs` is the list, and the order the help prints them in. |
-| `session/` | `Session`, `State` and the `SidebarController` trait in `mod.rs`; `ViewState`, the `View` trait and the status bar in `view.rs`; the frames a command can be walked back through in `history.rs`. |
+| `cmd/cmds/` | One file per command, each an `impl Command` block and the function it runs. `COMMANDS` in `cmds/mod.rs` is the list, and the order the help prints them in; the helpers commands share are there too. `column_tree.rs` is what `targets`, `dirs` and `spans` have in common: each is an `Axis`, and picking a value toggles it in the filter. |
+| `session/` | `Session`, `State` and the `SidebarController` trait in `mod.rs`; `ViewState`, the `View` trait and the status bar in `view.rs`; the frames a command can be walked back through in `history.rs`; the session file in `persist.rs`; the thread rereading watched input in `reload.rs`; a side bar of paths drawn as a tree in `tree.rs`. |
 | `tui/` | `Tui` state and event loop, in `mod.rs`; the command input in `prompt.rs`; `Screen` layout and the panel block in `screen.rs`; line fitting in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. |
 
 Worth knowing before touching `model.rs`:
@@ -73,9 +73,11 @@ Worth knowing before touching commands:
   and `highlight` begin with it. Completion asks the other question -- what the user
   might be typing -- so it offers all three.
 - `Command::historic` says whether running it puts a frame in the history. The
-  commands which leave the session showing what it was showing (`help`, `history`,
-  `exit`, `show`, `clear`, `stdout`) are left out, and a walk through the frames stays where it
-  is when one of them runs.
+  commands which leave the session showing what it was showing are left out -- `help`
+  and the side bars (`history`, `show`, `fields`, `targets`, `dirs`, `spans`,
+  `stdout`), `exit`, `clear`, and the ones which change the input (`open`, `close`,
+  `run`, `refresh`) -- and a walk through the frames stays where it is when one of
+  them runs.
 
 Worth knowing before touching the history:
 
@@ -105,13 +107,18 @@ Worth knowing before touching the side panel:
 ## Current state
 
 The line is read, parsed, dispatched and drawn: `filter`, `search`, `sort`, `columns`,
-`history`, `targets`, `dirs`, `spans`, `clear`, `show`, `reset`, `open`, `close`, `run`, `stdout`,
-`help` and `exit` do something, and `highlight` is named but empty -- a file in
-`cmd/cmds/` waiting to be written, with `cmds::assert_does_nothing` as its test until then.
+`fields`, `history`, `targets`, `dirs`, `spans`, `clear`, `show`, `reset`, `open`, `close`,
+`refresh`, `run`, `stdout`, `help` and `exit` do something, and `highlight` is named but
+empty -- a file in `cmd/cmds/` waiting to be written, with `cmds::assert_does_nothing` as
+its test until then.
 
-`cargo build` prints about 8 dead-code warnings, for the parts not yet reached:
-reloading the input as it grows (`Input::refresh`) and the session file.
-**This is expected -- do not "fix" them by deleting code.**
+`cargo build` prints two `unexpected cfg` warnings, which come from the `errare` derive
+rather than from this crate.
+
+Some of `Model` is built but not yet read outside its tests -- the directory tree,
+`by_thread`, `root_spans`, a span's `children`, and the event lists of spans and files --
+and a command's output is only read into the model once, as it starts. These are for
+parts not yet reached. **Do not delete them as unused.**
 
 ## Conventions
 

@@ -1,8 +1,9 @@
 use crate::{
-    InputError, UserError,
+    UserError,
     cmd::{
         CmdState, Column, Command,
         args::{ParsedArg, ParsedArgKind, shown},
+        cmds::{column_candidates, parse_column, parse_signed_column, split_sign},
         column_text,
     },
     data::model::Model,
@@ -58,14 +59,9 @@ fn complete_arg(
         // carry no sign -- `(+time)` is not a set of columns -- so only the
         // names themselves are offered inside one.
         Some(ParsedArgKind::Group(group)) => {
-            return super::complete_column_group(model, group, |typed| {
-                Column::ALL
-                    .iter()
-                    .filter_map(|c| {
-                        let s = c.to_string();
-                        s.starts_with(typed).then(|| format!("{s} "))
-                    })
-                    .collect()
+            return super::complete_column_group(model, group, |typed| match split_sign(typed) {
+                ("", _) => column_candidates(typed),
+                _ => Vec::new(),
             });
         }
         // A call reaches here while its `(` is still open, the same way a
@@ -77,24 +73,13 @@ fn complete_arg(
         _ => return Completion::None,
     };
 
-    // A finished name is followed by a space, since there is nothing more to
-    // type of it; a sign or a paren is not, since what comes after it is the
-    // rest of the same argument.
-    Completion::Suggestions(if arg.starts_with(['+', '-']) {
-        let (sign, col) = arg.split_at(1);
-        Column::ALL
-            .iter()
-            .filter_map(|c| {
-                let s = c.to_string();
-                s.starts_with(col).then(|| format!("{sign}{s} "))
-            })
-            // A field column is named by a call rather than by a word, so
-            // what is offered is the start of one.
-            .chain(super::field_call_candidate(col).map(|c| format!("{sign}{c}")))
-            .collect()
-    } else {
-        vec!["+".to_owned(), "-".to_owned(), "(".to_owned()]
-    })
+    // A bare name is none of the forms an argument takes, so what is offered
+    // for one is the start of each of them: a sign or a paren, which the rest
+    // of the argument follows without a space.
+    match split_sign(arg) {
+        ("", _) => Completion::Suggestions(vec!["+".to_owned(), "-".to_owned(), "(".to_owned()]),
+        _ => column_candidates(arg).into(),
+    }
 }
 
 // todo non-fatal errors should still render
@@ -114,39 +99,28 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
             ParsedArgKind::Atom(..) | ParsedArgKind::Call(..) => {
                 let (name, pos, width) =
                     column_text(arg).expect("an atom or a call names a column");
-                // Past the sign, which is one character of the argument and
-                // no part of the name.
-                let (after_sign, width) = (pos + 1, width.saturating_sub(1));
-                match name.chars().next() {
-                    Some('+') => {
-                        let col: Column = parse_column(&name[1..], after_sign, width)?;
-                        if !state.columns.contains(&col) {
-                            state.columns.push(col);
-                        } else {
-                            return Err(arg.error(format!("Column already displayed: {col}")));
-                        }
+                // The forms an argument can take are a list to pick from
+                // rather than part of the sentence, so they are suggestions
+                // and get a line of their own.
+                if split_sign(&name).0.is_empty() {
+                    return Err(arg
+                        .error(format!("Unexpected argument: {}", shown(&name)))
+                        .suggesting(
+                            "expected one of",
+                            ["`+COL`", "`-COL`", "`(COL,*)`"]
+                                .map(str::to_owned)
+                                .to_vec(),
+                        ));
+                }
+                match parse_signed_column(&name, pos, width)? {
+                    ("+", col) if state.columns.contains(&col) => {
+                        return Err(arg.error(format!("Column already displayed: {col}")));
                     }
-                    Some('-') => {
-                        let col: Column = parse_column(&name[1..], after_sign, width)?;
-                        if !state.columns.contains(&col) {
-                            return Err(arg.error(format!("Column not displayed: {col}")));
-                        } else {
-                            state.columns.retain(|c| *c != col);
-                        }
+                    ("+", col) => state.columns.push(col),
+                    (_, col) if !state.columns.contains(&col) => {
+                        return Err(arg.error(format!("Column not displayed: {col}")));
                     }
-                    // The forms an argument can take are a list to pick
-                    // from rather than part of the sentence, so they are
-                    // suggestions and get a line of their own.
-                    _ => {
-                        return Err(arg
-                            .error(format!("Unexpected argument: {}", shown(&name)))
-                            .suggesting(
-                                "expected one of",
-                                ["`+COL`", "`-COL`", "`(COL,*)`"]
-                                    .map(str::to_owned)
-                                    .to_vec(),
-                            ));
-                    }
+                    (_, col) => state.columns.retain(|c| *c != col),
                 }
             }
             ParsedArgKind::Group(cols) => {
@@ -168,18 +142,6 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
     }
 
     Ok(())
-}
-
-/// One column name, with the span it was typed over kept on the error so it
-/// can be pointed at. `Column`'s own `FromStr` knows the name and nothing
-/// about where it came from, so the span is added here.
-///
-/// The span is passed in rather than measured off the name: the name is the
-/// column as it reads, which is not always the text the user typed -- a call
-/// is written back out with its spacing and its quotes gone.
-fn parse_column(name: &str, position: usize, width: usize) -> Result<Column, UserError> {
-    name.parse()
-        .map_err(|s| InputError::new(position, width.max(1), s).into())
 }
 
 /// The displayed columns, for `show`.

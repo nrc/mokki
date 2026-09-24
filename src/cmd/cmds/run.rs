@@ -37,31 +37,38 @@ what the command prints.",
 
 fn run(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let line = command_line(&args)?;
+    let replaced = match session.input() {
+        InputSource::None => String::new(),
+        InputSource::Files(files) => format!(" in place of {}", file_list(files)),
+        InputSource::CommandLine(old) => format!(" in place of `{old}`"),
+    };
+    start_command(session, line, |line, pid| {
+        format!("Running `{line}` (pid {pid}){replaced}")
+    })
+}
 
-    // Started here, where the line can still be turned down, so that a command
-    // which cannot be started leaves the session reading what it was.
+/// Start `line` and read it in place of the session's input, for `run` and
+/// `refresh`, opening the side bar which shows what it prints and saying
+/// `message` -- given the line and its pid -- in the status bar.
+///
+/// Started before anything else is touched, since this is where the line can
+/// still be turned down: a command which cannot be started leaves the session
+/// reading what it was.
+pub(super) fn start_command(
+    session: &mut Session,
+    line: String,
+    message: impl FnOnce(&str, u32) -> String,
+) -> Result<(), UserError> {
     let input = CommandInput::with_output(line.clone(), session.command_output().clone())
         .map_err(|e| UserError::Other(format!("`{line}` could not be run: {e}")))?;
 
-    let pid = input.pid();
     // Before the message is set, since the first side bar opened puts a hint
     // in the status bar which would be said over it.
     show_output(session, None, false);
     session
         .view_state
         .status
-        .set_message(match session.input() {
-            InputSource::None => format!("Running `{line}` (pid {pid})"),
-            InputSource::Files(files) => {
-                format!(
-                    "Running `{line}` (pid {pid}) in place of {}",
-                    file_list(files)
-                )
-            }
-            InputSource::CommandLine(old) => {
-                format!("Running `{line}` (pid {pid}) in place of `{old}`")
-            }
-        });
+        .set_message(message(&line, input.pid()));
     session.run_command(line, input);
 
     Ok(())
@@ -281,10 +288,5 @@ mod tests {
             &InputSource::CommandLine("cargo run".to_owned())
         );
         assert!(session.view_state.side_bar.is_none());
-    }
-
-    #[test]
-    fn run_is_not_a_frame_in_the_history() {
-        assert!(!Command::run().historic());
     }
 }

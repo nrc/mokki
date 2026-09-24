@@ -164,12 +164,13 @@ fn reload(session: &Mutex<Session>, input: &mut dyn Input, generation: usize) ->
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::time::Instant;
 
     use super::*;
+    use crate::TempDir;
     use crate::data::model::Model;
     use crate::input::{FileInput, InputSource};
 
@@ -195,32 +196,6 @@ mod tests {
     impl Counter {
         fn count(&self) -> usize {
             self.0.load(Ordering::Acquire)
-        }
-    }
-
-    /// A file of `lines`, in a directory of this test's own.
-    struct TempFile(PathBuf);
-
-    impl TempFile {
-        fn new(contents: &str) -> TempFile {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("sawmill-reload-test-{}-{n}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            let file = TempFile(dir.join("a.log"));
-            file.write(contents);
-            file
-        }
-
-        fn write(&self, contents: &str) {
-            fs::write(&self.0, contents).unwrap();
-        }
-    }
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(self.0.parent().unwrap());
         }
     }
 
@@ -255,10 +230,10 @@ mod tests {
 
     /// A session and a thread reading `file` into it on demand, with the
     /// channel the demands go down and the wakes it sends.
-    fn reloading(file: &TempFile) -> (Arc<Mutex<Session>>, Sender<()>, Arc<Counter>) {
-        let input = FileInput::new(vec![file.0.clone()]).unwrap();
+    fn reloading(file: &Path) -> (Arc<Mutex<Session>>, Sender<()>, Arc<Counter>) {
+        let input = FileInput::new(vec![file.to_owned()]).unwrap();
         let session = Arc::new(Mutex::new(Session::new(
-            InputSource::Files(vec![file.0.clone()]),
+            InputSource::Files(vec![file.to_owned()]),
             Model::new(),
             None,
         )));
@@ -281,14 +256,15 @@ mod tests {
 
     #[test]
     fn a_change_is_read_into_the_session_and_the_view_is_woken() {
-        let file = TempFile::new(LINE);
+        let dir = TempDir::new();
+        let file = dir.write("a.log", LINE);
         let (session, changes, waker) = reloading(&file);
         // The file was read by `FileInput::new`, but the session was started
         // on an empty model, so the first reload is the first anything reaches
         // it.
         assert_eq!(events(&session), 0);
 
-        file.write(&format!("{LINE}\n{LINE}\n"));
+        dir.write("a.log", &format!("{LINE}\n{LINE}\n"));
         changes.send(()).unwrap();
 
         assert!(until(|| waker.count() == 1), "the view should be woken");
@@ -300,7 +276,8 @@ mod tests {
         // What keeps the screen still while the directory around the file is
         // busy: the watch cannot tell what happened, so this is where a false
         // alarm stops.
-        let file = TempFile::new(LINE);
+        let dir = TempDir::new();
+        let file = dir.write("a.log", LINE);
         let (session, changes, waker) = reloading(&file);
 
         changes.send(()).unwrap();
@@ -317,13 +294,14 @@ mod tests {
     fn a_burst_of_changes_is_read_once() {
         // A program writing its log lands as many notifications as it does
         // writes; one reread covers them all.
-        let file = TempFile::new(LINE);
+        let dir = TempDir::new();
+        let file = dir.write("a.log", LINE);
         let (session, changes, waker) = reloading(&file);
 
         for _ in 0..10 {
             changes.send(()).unwrap();
         }
-        file.write(&format!("{LINE}\n{LINE}\n"));
+        dir.write("a.log", &format!("{LINE}\n{LINE}\n"));
 
         assert!(until(|| events(&session) == 2));
         assert!(until(|| waker.count() >= 1));
@@ -335,9 +313,10 @@ mod tests {
 
     #[test]
     fn a_file_which_has_gone_away_is_reported_rather_than_ending_the_thread() {
-        let file = TempFile::new(LINE);
+        let dir = TempDir::new();
+        let file = dir.write("a.log", LINE);
         let (session, changes, waker) = reloading(&file);
-        fs::remove_file(&file.0).unwrap();
+        fs::remove_file(&file).unwrap();
 
         changes.send(()).unwrap();
         assert!(until(|| waker.count() == 1));
@@ -351,7 +330,7 @@ mod tests {
         assert!(message.contains("a.log"), "{message}");
 
         // Still reading: the file can come back, and a rotated one does.
-        file.write(LINE);
+        dir.write("a.log", LINE);
         changes.send(()).unwrap();
         assert!(until(|| events(&session) == 1));
     }
@@ -361,14 +340,15 @@ mod tests {
         // The race `open` and `close` leave behind: a reread of the old files
         // already under way when the input is switched lands after it, and
         // would put the old files' events back over the new ones.
-        let file = TempFile::new(LINE);
+        let dir = TempDir::new();
+        let file = dir.write("a.log", LINE);
         let session = Mutex::new(Session::new(
-            InputSource::Files(vec![file.0.clone()]),
+            InputSource::Files(vec![file.clone()]),
             Model::new(),
             None,
         ));
         session.lock().unwrap().input_generation = 1;
-        let mut input = FileInput::new(vec![file.0.clone()]).unwrap();
+        let mut input = FileInput::new(vec![file.clone()]).unwrap();
 
         assert!(!reload(&session, &mut input, 0), "woken for a stale read");
         assert_eq!(events(&session), 0);
@@ -379,7 +359,8 @@ mod tests {
 
     #[test]
     fn the_thread_ends_when_the_watch_is_dropped() {
-        let file = TempFile::new(LINE);
+        let dir = TempDir::new();
+        let file = dir.write("a.log", LINE);
         let (session, changes, _waker) = reloading(&file);
         drop(changes);
 

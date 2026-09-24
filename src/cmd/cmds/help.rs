@@ -43,15 +43,16 @@ fn complete_arg(
 fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let view = &mut session.view_state;
     let sidebar = match args.first() {
-        Some(
-            arg @ ParsedArg {
-                kind: ParsedArgKind::Atom(Atom { text: n, .. }),
-                ..
-            },
-        ) => {
-            let Ok(cmd) = lookup_cmd(n) else {
-                return Err(arg.error(format!("Unknown command: {n}")));
-            };
+        Some(ParsedArg {
+            kind: ParsedArgKind::Atom(Atom {
+                text: n, position, ..
+            }),
+            ..
+        }) => {
+            // Found the way the command word of a line is, so what the
+            // lookup says about the word -- the commands an ambiguous one
+            // could be -- is moved along to where it was typed.
+            let cmd = lookup_cmd(n).map_err(|e| e.shift(*position as usize))?;
             let mut text = format!("`{}`:\n\n> ", cmd.name);
             text.push_str(&cmd.signature);
             text.push_str("\n\n");
@@ -181,7 +182,22 @@ mod tests {
             panic!("the word is in the line: {error:?}");
         };
         assert_eq!(e.span(), (0, 3));
-        assert_eq!(error.message(), "Unknown command: zzz");
+        assert_eq!(error.message(), "no command matches `zzz`");
+    }
+
+    #[test]
+    fn a_word_which_names_several_commands_lists_them() {
+        // As the command word of a line does, so that `help hi` says which
+        // commands `hi` could be rather than that it is none of them.
+        let Err(UserError::InputError(e)) = exec_args(&Command::help(), " hi") else {
+            panic!("`hi` is ambiguous");
+        };
+        assert_eq!(e.span(), (1, 2));
+        assert_eq!(e.message(), "`hi` is ambiguous");
+        assert_eq!(
+            e.suggestion_line().as_deref(),
+            Some("- could be any of: highlight, history")
+        );
     }
 
     #[test]

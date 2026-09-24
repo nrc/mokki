@@ -141,12 +141,13 @@ fn shorthand(input: &str) -> Option<ParsedCmd> {
     })
 }
 
-/// Where the character at `position` starts, in bytes.
+/// Where the character at `position` starts, in bytes, or the end of `text`
+/// for a position past its last character.
 ///
 /// Positions are counted in characters, which is what the caret under the line
-/// needs; a completion cuts the line in two at the argument it is rewriting,
-/// and slicing a `str` needs bytes.
-fn byte_offset(text: &str, position: usize) -> usize {
+/// and the cursor in the prompt need; cutting a line in two at one needs
+/// bytes.
+pub(crate) fn byte_offset(text: &str, position: usize) -> usize {
     text.char_indices()
         .nth(position)
         .map_or(text.len(), |(offset, _)| offset)
@@ -233,26 +234,16 @@ mod tests {
         assert_eq!(shorthand_arg("  `foo"), Some(("foo".to_owned(), true, 3)));
     }
 
-    /// Where each of a line's arguments starts, groups flattened.
+    /// Where each atom of a line starts, groups flattened.
     fn positions(input: &str) -> Vec<usize> {
-        fn walk(args: &[ParsedArg], out: &mut Vec<usize>) {
-            for a in args {
-                match &a.kind {
-                    ParsedArgKind::Atom(a) => out.push(a.position as usize),
-                    ParsedArgKind::Group(g) => walk(g, out),
-                    ParsedArgKind::Call(a, args) => {
-                        out.push(a.position as usize);
-                        walk(args, out);
-                    }
-                    ParsedArgKind::Path(p) => out.push(p.segments[0].position as usize),
-                    ParsedArgKind::Pair(..) => {}
-                }
-            }
-        }
-
-        let mut out = Vec::new();
-        walk(&parse(input).unwrap().unwrap().args, &mut out);
-        out
+        parse(input)
+            .unwrap()
+            .unwrap()
+            .args
+            .iter()
+            .flat_map(ParsedArg::atoms)
+            .map(|a| a.position as usize)
+            .collect()
     }
 
     #[test]

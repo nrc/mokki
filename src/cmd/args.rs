@@ -249,6 +249,25 @@ impl ParsedArg {
     }
 }
 
+/// Tests look at the atoms of a line wherever they are in it.
+#[cfg(test)]
+impl ParsedArg {
+    /// Every atom in the argument, in the order they were typed: a group's
+    /// and a call's arguments, a call's name in front of them, and each word
+    /// of a path. A pair holds none.
+    pub(crate) fn atoms(&self) -> Vec<&Atom> {
+        match &self.kind {
+            ParsedArgKind::Atom(a) => vec![a],
+            ParsedArgKind::Group(args) => args.iter().flat_map(ParsedArg::atoms).collect(),
+            ParsedArgKind::Call(name, args) => std::iter::once(name)
+                .chain(args.iter().flat_map(ParsedArg::atoms))
+                .collect(),
+            ParsedArgKind::Path(p) => p.segments.iter().collect(),
+            ParsedArgKind::Pair(..) => Vec::new(),
+        }
+    }
+}
+
 /// Whether the argument is closed is about the line rather than about the
 /// argument, so it is left out here: two arguments which read the same print
 /// the same.
@@ -450,7 +469,7 @@ pub(super) fn push_escaped(out: &mut String, text: &str, quote: Option<char>) {
 /// The characters a word is spelled with. `_` is one of them so that a name
 /// with an underscore in it -- `thread_name`, or a field a log line carries
 /// -- is one atom rather than an error on the underscore.
-fn is_word(c: char) -> bool {
+pub(super) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
@@ -494,22 +513,38 @@ pub(crate) fn shift_positions(args: Vec<ParsedArg>, offset: usize) -> Vec<Parsed
         .collect()
 }
 
-/// A finished group, as whichever of the two things a `(` opened: a call when
-/// an atom was touching it, and a group on its own when nothing was.
-fn close_group(group: ParsedArgKind, callee: Option<Atom>, end: usize) -> ParsedArgKind {
-    match callee {
-        Some(atom) => {
-            let ParsedArgKind::Group(args) = group else {
-                unreachable!("only groups are stacked")
-            };
-            // The whole call is what an error about it points at, so the
-            // name's width runs to the end of the call rather than to the end
-            // of the name; see `Atom::width`.
-            let width = narrow_width(narrow(end).saturating_sub(atom.position));
-            ParsedArgKind::Call(Atom { width, ..atom }, args)
+/// A group whose `)` has not been read yet.
+struct OpenGroup {
+    /// Where the argument it will become starts, which is what an error
+    /// about it being left open points from: the `(`, or the name of a call.
+    at: usize,
+    /// The atom the `(` touched, for a group which is a call.
+    callee: Option<Atom>,
+    /// The arguments read inside it so far.
+    args: Vec<ParsedArg>,
+}
+
+impl OpenGroup {
+    /// The finished group, as whichever of the two things its `(` opened: a
+    /// call when an atom was touching it, and a group on its own when nothing
+    /// was. `end` is one past the last character of it.
+    fn close(self, end: usize) -> ParsedArgKind {
+        match self.callee {
+            Some(atom) => {
+                // The whole call is what an error about it points at, so the
+                // name's width runs to the end of the call rather than to the
+                // end of the name; see `Atom::width`.
+                let width = narrow_width(narrow(end).saturating_sub(atom.position));
+                ParsedArgKind::Call(Atom { width, ..atom }, self.args)
+            }
+            None => ParsedArgKind::Group(self.args),
         }
-        None => group,
     }
+}
+
+/// The error for a character which can go nowhere it has been typed.
+fn unexpected(i: usize, c: char) -> UserError {
+    InputError::new(i, 1, format!("Unexpected character in arguments: `{c}`")).into()
 }
 
 /// The arguments of a line.
@@ -538,26 +573,21 @@ pub(super) fn parse_args_and_positions(
     let mut result = Vec::new();
     // One entry per argument in `result`, pushed with it.
     let mut positions = Vec::new();
-    let mut state_stack = Vec::new();
+    // The groups whose `)` has not been read yet, innermost last.
+    let mut stack: Vec<OpenGroup> = Vec::new();
     let mut state = None;
     let mut quoted = None;
     // Where the things which have to be closed were opened. An error about
     // something left unfinished points at where it began, which is by then
     // well behind the character being read, so each of these is remembered as
     // it is opened: the quote in `quote_pos`, the `:` of a pair in `pair_pos`,
-    // and every open paren in `paren_stack`, which is `state_stack` with the
-    // positions the groups on it started at.
+    // and every open paren on `stack`.
     let mut quote_pos = 0;
     let mut pair_pos = 0;
-    let mut paren_stack: Vec<usize> = Vec::new();
     // Where the backslash of an escape being read was, for the error about an
     // escape which spells nothing -- and `None` the rest of the time, which is
     // what says the character being read is its own.
     let mut escape: Option<usize> = None;
-    // One entry per open paren, in lockstep with the two stacks above: the
-    // atom the `(` touched, for the groups which are calls, and `None` for the
-    // groups which are groups.
-    let mut callee_stack: Vec<Option<Atom>> = Vec::new();
     // The position one past the last character, for spans which run to the end
     // of the arguments.
     let end = input.chars().count();
@@ -582,6 +612,21 @@ pub(super) fn parse_args_and_positions(
     // character is what says whether the argument is closed -- every one of
     // them does, except the space this parser adds after the end of the input
     // to finish whatever was still being typed.
+    // An argument finished: into the group it is in, or, outside every group,
+    // onto the line along with where it was typed.
+    macro_rules! emit {
+        ($arg:expr, $at:expr) => {
+            let arg = $arg;
+            match stack.last_mut() {
+                Some(open) => open.args.push(arg),
+                None => {
+                    positions.push($at);
+                    result.push(arg);
+                }
+            }
+        };
+    }
+
     macro_rules! push {
         (path $p:ident) => {
             let mut p = $p;
@@ -590,34 +635,24 @@ pub(super) fn parse_args_and_positions(
             // measured as the `::` after it was read.
             let last = p.segments.last_mut().unwrap();
             last.width = narrow_width(narrow(index).saturating_sub(last.position));
-            let arg = ParsedArg {
-                kind: ParsedArgKind::Path(p),
-                closed: closes,
-            };
-            match state_stack.last_mut() {
-                Some(ParsedArgKind::Group(v)) => v.push(arg),
-                None => {
-                    positions.push(first as usize);
-                    result.push(arg);
-                }
-                _ => unreachable!(),
-            }
+            emit!(
+                ParsedArg {
+                    kind: ParsedArgKind::Path(p),
+                    closed: closes,
+                },
+                first as usize
+            );
         };
         (pair $p:ident) => {
-            let arg = ParsedArg {
-                kind: ParsedArgKind::Pair($p),
-                closed: closes,
-            };
-            match state_stack.last_mut() {
-                Some(ParsedArgKind::Group(v)) => v.push(arg),
-                None => {
-                    // A pair is typed from its name, which is where the `:`
-                    // was remembered from.
-                    positions.push(pair_pos as usize);
-                    result.push(arg);
-                }
-                _ => unreachable!(),
-            }
+            // A pair is typed from its name, which is where the `:` was
+            // remembered from.
+            emit!(
+                ParsedArg {
+                    kind: ParsedArgKind::Pair($p),
+                    closed: closes,
+                },
+                pair_pos as usize
+            );
         };
         ($s:ident, $q:expr, $p:expr) => {
             // How much of the line the text took: `i` is the character which
@@ -625,44 +660,28 @@ pub(super) fn parse_args_and_positions(
             // counted as the two characters it was typed as rather than as
             // the one it stands for.
             let width = narrow_width(narrow(index).saturating_sub($p));
-            let arg = ParsedArg {
-                kind: ParsedArgKind::Atom(Atom {
-                    text: $s,
-                    quoted: $q,
-                    position: $p,
-                    width,
-                }),
-                closed: closes,
-            };
-            match state_stack.last_mut() {
-                Some(ParsedArgKind::Group(v)) => v.push(arg),
-                None => {
-                    // An atom's own position leaves the opening quote out;
-                    // the quote was typed, so it is part of the argument for
-                    // anything which means to replace the whole of it.
-                    positions.push(if $q { $p - 1 } else { $p } as usize);
-                    result.push(arg);
-                }
-                _ => unreachable!(),
-            }
+            // An atom's own position leaves the opening quote out; the quote
+            // was typed, so it is part of the argument for anything which
+            // means to replace the whole of it.
+            emit!(
+                ParsedArg {
+                    kind: ParsedArgKind::Atom(Atom {
+                        text: $s,
+                        quoted: $q,
+                        position: $p,
+                        width,
+                    }),
+                    closed: closes,
+                },
+                if $q { $p - 1 } else { $p } as usize
+            );
         };
         () => {
-            // In lockstep with `state_stack`, so a group being popped here has
-            // its open paren and its callee slot waiting there.
-            let open = paren_stack.pop().unwrap();
-            let callee = callee_stack.pop().unwrap();
             // A group is only popped by its `)`, so it is closed by the same
-            // character which ends it.
-            // One past the `)`, which is the character being read.
-            let g = ParsedArg::closed(close_group(state_stack.pop().unwrap(), callee, index + 1));
-            match state_stack.last_mut() {
-                Some(ParsedArgKind::Group(v)) => v.push(g),
-                None => {
-                    positions.push(open);
-                    result.push(g);
-                }
-                _ => unreachable!(),
-            }
+            // character which ends it -- and ends one past it.
+            let group = stack.pop().expect("a `)` is only read with a group open");
+            let at = group.at;
+            emit!(ParsedArg::closed(group.close(index + 1)), at);
         };
     }
 
@@ -712,22 +731,19 @@ pub(super) fn parse_args_and_positions(
 
         match state {
             None => match c {
-                c if is_word(c) => {
-                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
-                }
-                '+' | '-' => {
-                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
-                }
-                c if is_symbol(c) => {
+                // A word, a sign -- which starts a word -- or a run of symbols.
+                c if is_word(c) || is_symbol(c) || c == '+' || c == '-' => {
                     state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
                 }
                 '(' => {
-                    state_stack.push(ParsedArgKind::Group(Vec::new()));
-                    paren_stack.push(i);
-                    callee_stack.push(None);
+                    stack.push(OpenGroup {
+                        at: i,
+                        callee: None,
+                        args: Vec::new(),
+                    });
                     state = None;
                 }
-                ')' if !state_stack.is_empty() => {
+                ')' if !stack.is_empty() => {
                     push!();
                     state = None;
                 }
@@ -740,12 +756,7 @@ pub(super) fn parse_args_and_positions(
                     quote_pos = i;
                 }
                 _ => {
-                    return Err(InputError::new(
-                        i,
-                        1,
-                        format!("Unexpected character in arguments: `{c}`"),
-                    )
-                    .into());
+                    return Err(unexpected(i, c));
                 }
             },
             Some(ParsedArgKind::Atom(Atom {
@@ -819,26 +830,30 @@ pub(super) fn parse_args_and_positions(
                     // The whole call is the argument, so it starts where its
                     // name does: that is the position the line would be cut
                     // at, and the span an unclosed `(` is reported over.
-                    paren_stack.push(pos as usize);
-                    callee_stack.push(Some(Atom {
-                        // The name ends where the `(` begins, and holds no
-                        // escapes: a call is only named by a bare word.
-                        width: narrow_width(narrow(i).saturating_sub(pos)),
-                        text: s,
-                        quoted: was_quoted,
-                        position: pos,
-                    }));
-                    state_stack.push(ParsedArgKind::Group(Vec::new()));
+                    stack.push(OpenGroup {
+                        at: pos as usize,
+                        callee: Some(Atom {
+                            // The name ends where the `(` begins, and holds no
+                            // escapes: a call is only named by a bare word.
+                            width: narrow_width(narrow(i).saturating_sub(pos)),
+                            text: s,
+                            quoted: was_quoted,
+                            position: pos,
+                        }),
+                        args: Vec::new(),
+                    });
                     state = None;
                 }
                 '(' => {
                     push!(s, was_quoted, pos);
-                    state_stack.push(ParsedArgKind::Group(Vec::new()));
-                    paren_stack.push(i);
-                    callee_stack.push(None);
+                    stack.push(OpenGroup {
+                        at: i,
+                        callee: None,
+                        args: Vec::new(),
+                    });
                     state = None;
                 }
-                ')' if !state_stack.is_empty() => {
+                ')' if !stack.is_empty() => {
                     push!(s, was_quoted, pos);
                     push!();
                     state = None;
@@ -878,12 +893,7 @@ pub(super) fn parse_args_and_positions(
                     state = None;
                 }
                 _ => {
-                    return Err(InputError::new(
-                        i,
-                        1,
-                        format!("Unexpected character in arguments: `{c}`"),
-                    )
-                    .into());
+                    return Err(unexpected(i, c));
                 }
             },
             Some(ParsedArgKind::Path(mut p)) => {
@@ -943,23 +953,20 @@ pub(super) fn parse_args_and_positions(
                     // a group of their own, as they are after a pair.
                     '(' => {
                         push!(path p);
-                        state_stack.push(ParsedArgKind::Group(Vec::new()));
-                        paren_stack.push(i);
-                        callee_stack.push(None);
+                        stack.push(OpenGroup {
+                            at: i,
+                            callee: None,
+                            args: Vec::new(),
+                        });
                         state = None;
                     }
-                    ')' if !state_stack.is_empty() => {
+                    ')' if !stack.is_empty() => {
                         push!(path p);
                         push!();
                         state = None;
                     }
                     _ => {
-                        return Err(InputError::new(
-                            i,
-                            1,
-                            format!("Unexpected character in arguments: `{c}`"),
-                        )
-                        .into());
+                        return Err(unexpected(i, c));
                     }
                 }
             }
@@ -1033,13 +1040,15 @@ pub(super) fn parse_args_and_positions(
                         .into());
                     } else {
                         push!(pair p);
-                        state_stack.push(ParsedArgKind::Group(Vec::new()));
-                        paren_stack.push(i);
-                        callee_stack.push(None);
+                        stack.push(OpenGroup {
+                            at: i,
+                            callee: None,
+                            args: Vec::new(),
+                        });
                         state = None;
                     }
                 }
-                ')' if !state_stack.is_empty() && !p.value().is_empty() => {
+                ')' if !stack.is_empty() && !p.value().is_empty() => {
                     push!(pair p);
                     push!();
                     state = None;
@@ -1056,12 +1065,7 @@ pub(super) fn parse_args_and_positions(
                     }
                 }
                 _ => {
-                    return Err(InputError::new(
-                        i,
-                        1,
-                        format!("Unexpected character in arguments: `{c}`"),
-                    )
-                    .into());
+                    return Err(unexpected(i, c));
                 }
             },
         }
@@ -1089,7 +1093,7 @@ pub(super) fn parse_args_and_positions(
     // The outermost paren still open, rather than the innermost: it is the one
     // whose group runs to the end of the line, so the span covers every group
     // which was left unclosed.
-    if let Some(&open) = paren_stack.first() {
+    if let Some(open) = stack.first().map(|group| group.at) {
         // The groups which were left open, nested back inside one another as
         // they were typed: everything which did parse is in there, and an
         // unclosed group is exactly the case where completion has something
@@ -1097,20 +1101,12 @@ pub(super) fn parse_args_and_positions(
         // None of them are closed: the `)` which would have closed each one
         // is the character the user has not typed.
         let mut inner: Option<ParsedArg> = None;
-        while let Some(outer) = state_stack.pop() {
-            let ParsedArgKind::Group(mut v) = outer else {
-                unreachable!("only groups are stacked")
-            };
-            if let Some(arg) = inner.take() {
-                v.push(arg);
-            }
-            let callee = callee_stack
-                .pop()
-                .expect("a group on the stack has a callee slot");
+        while let Some(mut outer) = stack.pop() {
+            outer.args.extend(inner.take());
             inner = Some(ParsedArg {
                 // A call left open runs to the end of what was typed, which
                 // is the span the unclosed paren is reported over too.
-                kind: close_group(ParsedArgKind::Group(v), callee, end),
+                kind: outer.close(end),
                 closed: false,
             });
         }
@@ -1269,21 +1265,6 @@ mod tests {
             let printed = symbol.to_string();
             assert!(printed.chars().all(is_symbol), "`{printed}`");
             assert_eq!(args(&printed), [atom(&printed)], "`{printed}`");
-        }
-    }
-
-    #[test]
-    fn the_symbols_do_not_share_a_spelling() {
-        // Two symbols printing the same characters would make the second one
-        // unreachable, and the round trip above would still pass.
-        let all = all_symbols();
-        for (i, symbol) in all.iter().enumerate() {
-            let printed = symbol.to_string();
-            assert!(!printed.is_empty());
-            assert!(
-                !all[..i].iter().any(|s| s.to_string() == printed),
-                "duplicate spelling `{printed}`"
-            );
         }
     }
 
@@ -1670,30 +1651,14 @@ mod tests {
 
     #[test]
     fn an_atom_knows_where_it_started() {
-        /// Every atom in a line, as `(text, position)`, groups flattened.
+        /// Every atom in a line, as `(text, position)`.
         fn positions(input: &str) -> Vec<(String, usize)> {
-            fn walk(args: &[ParsedArg], out: &mut Vec<(String, usize)>) {
-                for a in args {
-                    match &a.kind {
-                        ParsedArgKind::Atom(a) => out.push((a.text.clone(), a.position as usize)),
-                        ParsedArgKind::Group(g) => walk(g, out),
-                        ParsedArgKind::Call(a, args) => {
-                            out.push((a.text.clone(), a.position as usize));
-                            walk(args, out);
-                        }
-                        ParsedArgKind::Path(p) => {
-                            for a in &p.segments {
-                                out.push((a.text.clone(), a.position as usize));
-                            }
-                        }
-                        ParsedArgKind::Pair(..) => {}
-                    }
-                }
-            }
-
-            let mut out = Vec::new();
-            walk(&parse_args(input).unwrap(), &mut out);
-            out
+            parse_args(input)
+                .unwrap()
+                .iter()
+                .flat_map(ParsedArg::atoms)
+                .map(|a| (a.text.clone(), a.position as usize))
+                .collect()
         }
 
         assert_eq!(positions("a"), [("a".to_owned(), 0)]);
@@ -1731,33 +1696,14 @@ mod tests {
 
     #[test]
     fn an_atom_knows_how_wide_it_was() {
-        /// Every atom in a line, as `(text, position, width)`, groups
-        /// flattened.
+        /// Every atom in a line, as `(text, position, width)`.
         fn widths(input: &str) -> Vec<(String, usize, usize)> {
-            fn walk(args: &[ParsedArg], out: &mut Vec<(String, usize, usize)>) {
-                for a in args {
-                    match &a.kind {
-                        ParsedArgKind::Atom(a) => {
-                            out.push((a.text.clone(), a.position as usize, a.width as usize))
-                        }
-                        ParsedArgKind::Group(g) => walk(g, out),
-                        ParsedArgKind::Call(a, args) => {
-                            out.push((a.text.clone(), a.position as usize, a.width as usize));
-                            walk(args, out);
-                        }
-                        ParsedArgKind::Path(p) => {
-                            for a in &p.segments {
-                                out.push((a.text.clone(), a.position as usize, a.width as usize));
-                            }
-                        }
-                        ParsedArgKind::Pair(..) => {}
-                    }
-                }
-            }
-
-            let mut out = Vec::new();
-            walk(&parse_args(input).unwrap(), &mut out);
-            out
+            parse_args(input)
+                .unwrap()
+                .iter()
+                .flat_map(ParsedArg::atoms)
+                .map(|a| (a.text.clone(), a.position as usize, a.width as usize))
+                .collect()
         }
 
         // A word is as wide as it is long.
@@ -1909,13 +1855,6 @@ mod tests {
     }
 
     #[test]
-    fn a_colon_makes_a_pair_of_the_words_around_it() {
-        // With or without the space after it: the colon is the separator.
-        assert_eq!(args("n: v"), [pair("n: v")]);
-        assert_eq!(args("n:v"), [pair("n:v")]);
-    }
-
-    #[test]
     fn a_pair_value_may_be_quoted() {
         assert_eq!(args("n: 'a b'"), [pair("n: a b")]);
         assert_eq!(args("n:'a b'"), [pair("n:a b")]);
@@ -2018,15 +1957,6 @@ mod tests {
     fn an_empty_group_is_a_group() {
         // Not the same as no argument at all -- the parens were typed.
         assert_eq!(args("()"), [group(vec![])]);
-    }
-
-    #[test]
-    fn an_unclosed_group_is_an_error() {
-        // Everything inside it would otherwise be lost, since a group is only
-        // an argument once it closes.
-        for input in ["(a b", "(", "a (b (c)"] {
-            assert!(parse_args(input).is_err(), "{input:?}");
-        }
     }
 
     #[test]

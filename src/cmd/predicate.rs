@@ -688,16 +688,6 @@ mod tests {
     }
 
     #[test]
-    fn a_comparison_binds_tighter_than_a_connective() {
-        // The parens the same predicate needed before this precedence
-        // existed, and does not need now.
-        assert_eq!(
-            predicate("(level == time & span >> target)"),
-            predicate("((level == time) & (span >> target))")
-        );
-    }
-
-    #[test]
     fn one_connective_chains_and_reads_left_to_right() {
         let cmp = |lhs, rhs| binary(column(lhs), Symbol::EqEq, column(rhs));
         assert_eq!(

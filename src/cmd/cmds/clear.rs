@@ -64,12 +64,7 @@ mod tests {
             view_state: view,
             ..
         } = cleared("").unwrap();
-        let default = State::default();
-        assert_eq!(state.columns, default.columns);
-        assert_eq!(state.sort, default.sort);
-        assert_eq!(state.filter, default.filter);
-        assert_eq!(state.sort_filters, default.sort_filters);
-        assert_eq!(state.search, default.search);
+        assert_eq!(state, State::default());
         assert!(!view.terminate);
     }
 

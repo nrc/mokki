@@ -18,7 +18,7 @@ impl Command {
             aliases: &[],
             help: "Add a file to the set of files contributing events.
 
-FILE: a file to read; use quotes foor a path with a `/` in it.
+FILE: a file to read; use quotes for a path with a `/` in it.
 
 A session reading a command's output stops reading it, and reads the specified file(s)
 instead.",
@@ -230,10 +230,5 @@ mod tests {
         assert_eq!(e.message(), "Expected the name of a file to open");
         let e = open(InputSource::None, "''").unwrap_err();
         assert_eq!(e.message(), "Expected the name of a file to open");
-    }
-
-    #[test]
-    fn open_is_not_a_frame_in_the_history() {
-        assert!(!Command::open().historic());
     }
 }

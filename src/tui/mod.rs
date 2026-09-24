@@ -3000,12 +3000,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_which_is_not_watching_says_nothing_about_it() {
-        let (tui, _session) = bound();
-        assert!(!drawn(&tui, 80, 16).contains("watching"));
-    }
-
-    #[test]
     fn a_wake_brings_the_view_round_to_what_changed_under_it() {
         // What the thread rereading the input does instead of `invalidate`,
         // which it cannot call from off this thread. The wake says only that

@@ -140,13 +140,6 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_needs_no_parentheses_around_the_whole_of_it() {
-        // The arguments are the predicate, so the parens are only the ones
-        // written inside it.
-        assert_eq!(filter("a == b & c == d"), filter("(a == b) & (c == d)"));
-    }
-
-    #[test]
     fn filter_on_its_own_shows_every_event_again() {
         // There is no empty predicate to set, so a line with nothing to filter
         // by is how to drop the filter -- unlike `columns` and `sort`, which

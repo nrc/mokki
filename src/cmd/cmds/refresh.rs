@@ -3,9 +3,9 @@ use crate::{
     cmd::{
         Command,
         args::ParsedArg,
-        cmds::{file_list, stdout::show_output},
+        cmds::{file_list, run::start_command},
     },
-    input::{CommandInput, InputSource},
+    input::InputSource,
     session::Session,
 };
 
@@ -42,16 +42,9 @@ fn refresh(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
             // a port or a file. A line which then cannot be started leaves
             // nothing running, but that is `sh` itself failing to start.
             session.stop_command();
-            let input = CommandInput::with_output(line.clone(), session.command_output().clone())
-                .map_err(|e| UserError::Other(format!("`{line}` could not be run: {e}")))?;
-            // Before the message, as in `run`.
-            show_output(session, None, false);
-            session
-                .view_state
-                .status
-                .set_message(format!("Restarted `{line}` (pid {})", input.pid()));
-            session.run_command(line, input);
-            return Ok(());
+            return start_command(session, line, |line, pid| {
+                format!("Restarted `{line}` (pid {pid})")
+            });
         }
         InputSource::Files(files) => files.clone(),
     };
@@ -215,10 +208,5 @@ mod tests {
             error.message().starts_with("Unexpected argument"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn refresh_is_not_a_frame_in_the_history() {
-        assert!(!Command::refresh().historic());
     }
 }

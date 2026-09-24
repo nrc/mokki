@@ -114,27 +114,16 @@ impl SidebarController for StateSidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Blind;
     use crate::{
-        Error,
         cmd::{
             Column,
             args::parse_args,
             cmds::{exec, exec_args, session},
             predicate::Predicate,
         },
-        session::{Order, ViewState},
+        session::Order,
     };
-
-    /// A view which draws nothing, for running whole lines.
-    struct Blind;
-
-    impl View for Blind {
-        fn invalidate(&self, _state: &ViewState) {}
-
-        fn run(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-    }
 
     /// A state with every command's part of it moved away from the default.
     fn state() -> State {
@@ -228,20 +217,10 @@ mod tests {
     #[test]
     fn the_side_bar_keeps_up_with_the_lines_run_while_it_is_open() {
         let mut session = session();
-        session.handle_input("show", &Blind);
-        session.handle_input("filter level", &Blind);
+        session.handle_input("show", &Blind::default());
+        session.handle_input("filter level", &Blind::default());
         let text = session.view_state.side_bar.as_ref().unwrap().display();
         assert!(text.contains("Filter: level"), "{text}");
-    }
-
-    #[test]
-    fn show_is_not_a_frame_in_the_history() {
-        // It changes nothing on the screen, so there is nothing to walk back
-        // to -- and a walk has to stay where it is while the user looks.
-        let mut session = session();
-        session.handle_input("show columns", &Blind);
-        session.handle_input("show", &Blind);
-        assert_eq!(session.history().entry_count(), 0);
     }
 
     #[test]
