@@ -74,7 +74,7 @@ Worth knowing before touching commands:
   might be typing -- so it offers all three.
 - `Command::historic` says whether running it puts a frame in the history. The
   commands which leave the session showing what it was showing (`help`, `history`,
-  `exit`, `show`, `clear`) are left out, and a walk through the frames stays where it
+  `exit`, `show`, `clear`, `stdout`) are left out, and a walk through the frames stays where it
   is when one of them runs.
 
 Worth knowing before touching the history:
@@ -105,10 +105,9 @@ Worth knowing before touching the side panel:
 ## Current state
 
 The line is read, parsed, dispatched and drawn: `filter`, `search`, `sort`, `columns`,
-`history`, `targets`, `dirs`, `spans`, `clear`, `show`, `reset`, `open`, `close`, `help` and `exit` do
-something, and `run`, `stdout` and `highlight` are named but empty --
-each is a file in `cmd/cmds/` waiting to be written, and `cmds::assert_does_nothing`
-is the test they share until then.
+`history`, `targets`, `dirs`, `spans`, `clear`, `show`, `reset`, `open`, `close`, `run`, `stdout`,
+`help` and `exit` do something, and `highlight` is named but empty -- a file in
+`cmd/cmds/` waiting to be written, with `cmds::assert_does_nothing` as its test until then.
 
 `cargo build` prints about 8 dead-code warnings, for the parts not yet reached:
 reloading the input as it grows (`Input::refresh`) and the session file.

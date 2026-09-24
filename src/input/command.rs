@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use super::Input;
@@ -13,17 +14,108 @@ use crate::{Error, unless_errors};
 /// The command is passed to `sh -c`, so shell syntax (quoting, pipes,
 /// redirection) works. Its stdout and stderr are each read on their own
 /// thread; lines that parse as tracing events are queued, and anything else is
-/// discarded, since a program's ordinary output is interleaved with its logs.
+/// kept apart in an [`Output`] as the program's ordinary output, which is
+/// interleaved with its logs.
 ///
 /// [`next_event`](Input::next_event) never blocks. `None` means nothing has
 /// arrived *yet*, not that the input is finished -- later calls return events
 /// the command has produced in the meantime.
 pub struct CommandInput {
-    cmd_line: String,
     child: Child,
     /// Lines already read off the pipes but not yet handed out.
     queue: VecDeque<Event>,
     receiver: Receiver<Message>,
+    output: Output,
+}
+
+/// How many lines of ordinary output are kept, stdout and stderr together. A
+/// command which runs for as long as it is watched can print without end, so
+/// the oldest go.
+pub const OUTPUT_LIMIT: usize = 1000;
+
+/// The pipe a line of output came down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pipe {
+    Stdout,
+    Stderr,
+}
+
+/// The ordinary output of whichever command was last started into it: the
+/// lines which were not events, oldest first.
+///
+/// A handle, shared: a clone is the same lines. Filled by the reader threads
+/// themselves rather than sent down the channel, since the channel is only
+/// drained while the session reads events -- and output printed after that is
+/// still wanted.
+///
+/// One outlives the commands started into it, so that whatever shows it goes
+/// on showing the command run in place of the last; starting one empties it.
+#[derive(Clone, Default)]
+pub struct Output(Arc<Mutex<OutputLines>>);
+
+/// What an [`Output`] holds.
+#[derive(Default)]
+pub struct OutputLines {
+    /// Which command the lines are from, counted up as each is started.
+    ///
+    /// A command which has been replaced is killed, but its reader threads can
+    /// still be emptying its pipes; a line from one of them carries the count
+    /// its command was started with, and one which is out of date is dropped.
+    generation: usize,
+    pid: Option<u32>,
+    lines: VecDeque<(Pipe, String)>,
+    notify: Option<Notify>,
+}
+
+/// Called as a line of output arrives, from the thread which read it.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+impl Output {
+    pub fn lock(&self) -> MutexGuard<'_, OutputLines> {
+        // A reader thread which panicked mid-push has left the lines whole, so
+        // a poisoned lock is as good as any other.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl OutputLines {
+    /// The process id of the command the lines are from, or `None` before
+    /// one has been started into it.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn lines(&self) -> impl Iterator<Item = (Pipe, &str)> {
+        self.lines.iter().map(|(pipe, line)| (*pipe, line.as_str()))
+    }
+
+    /// Be told as each line arrives, from then on.
+    pub fn set_notify(&mut self, notify: Notify) {
+        self.notify = Some(notify);
+    }
+
+    /// Empty the lines for the command `pid`, and the count its lines are to
+    /// carry.
+    fn restart(&mut self, pid: u32) -> usize {
+        self.generation += 1;
+        self.pid = Some(pid);
+        self.lines.clear();
+        self.generation
+    }
+
+    /// Keep `line`, unless it is from a command which has been replaced. What
+    /// to call to say so, if it was kept -- once the lock is let go, since
+    /// whatever is told may well come and look.
+    fn push(&mut self, generation: usize, pipe: Pipe, line: String) -> Option<Notify> {
+        if generation != self.generation {
+            return None;
+        }
+        if self.lines.len() == OUTPUT_LIMIT {
+            self.lines.pop_front();
+        }
+        self.lines.push_back((pipe, line));
+        self.notify.clone()
+    }
 }
 
 /// What a reader thread sends back: an event, or a problem reading the pipe.
@@ -33,8 +125,18 @@ enum Message {
 }
 
 impl CommandInput {
-    /// Spawns `cmd_line` under `sh -c` and starts reading its output.
+    /// Spawns `cmd_line` under `sh -c` and starts reading its output, into an
+    /// [`Output`] of its own.
     pub fn new(cmd_line: impl Into<String>) -> Result<CommandInput, Error> {
+        CommandInput::with_output(cmd_line, Output::default())
+    }
+
+    /// Spawns `cmd_line` as [`new`](CommandInput::new) does, keeping its
+    /// ordinary output in `output` in place of whatever was there.
+    ///
+    /// `output` is only emptied once the command has started, so one which
+    /// cannot be leaves it as it was.
+    pub fn with_output(cmd_line: impl Into<String>, output: Output) -> Result<CommandInput, Error> {
         let cmd_line = cmd_line.into();
 
         let mut child = Command::new("sh")
@@ -51,15 +153,33 @@ impl CommandInput {
         // so the reader threads own them for as long as they run.
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
-        spawn_reader(stdout, "stdout", sender.clone(), &cmd_line);
-        spawn_reader(stderr, "stderr", sender, &cmd_line);
+        let generation = output.lock().restart(child.id());
+        let reader = |pipe| Reader {
+            pipe,
+            sender: sender.clone(),
+            output: output.clone(),
+            generation,
+        };
+        spawn_reader(stdout, reader(Pipe::Stdout));
+        spawn_reader(stderr, reader(Pipe::Stderr));
 
         Ok(CommandInput {
-            cmd_line,
             child,
             queue: VecDeque::new(),
             receiver,
+            output,
         })
+    }
+
+    /// Where the command's ordinary output is kept.
+    pub fn output(&self) -> &Output {
+        &self.output
+    }
+
+    /// The process id of the shell the command runs in, which is the
+    /// command's own when `sh` execs a simple one rather than forking it.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Whether the command has finished. Events it already produced may still
@@ -88,21 +208,38 @@ impl CommandInput {
     }
 }
 
-/// Reads one pipe line by line, forwarding anything that looks like an event.
-fn spawn_reader(
-    pipe: impl Read + Send + 'static,
-    _name: &str,
+/// Where a reader thread puts what it reads.
+struct Reader {
+    pipe: Pipe,
     sender: Sender<Message>,
-    _cmd: &str,
-) {
+    output: Output,
+    /// The count its command was started with; see [`OutputLines::generation`].
+    generation: usize,
+}
+
+/// Reads one pipe line by line, forwarding anything that looks like an event
+/// and keeping the rest as output.
+fn spawn_reader(pipe: impl Read + Send + 'static, reader: Reader) {
+    let Reader {
+        pipe: name,
+        sender,
+        output,
+        generation,
+    } = reader;
     thread::spawn(move || {
         for line in BufReader::new(pipe).lines() {
             let message = match line {
                 Ok(line) => match serde_json::from_str::<Event>(&line) {
-                    // Not every line is a log line, so non-events are dropped
-                    // rather than reported.
                     Ok(event) if event.is_event_like() => Message::Event(Box::new(event)),
-                    _ => continue,
+                    // Not every line is a log line, so non-events are kept as
+                    // output rather than reported.
+                    _ => {
+                        let notify = output.lock().push(generation, name, line);
+                        if let Some(notify) = notify {
+                            notify();
+                        }
+                        continue;
+                    }
                 },
                 Err(e) => Message::Error(e.into()),
             };
@@ -342,6 +479,115 @@ mod tests {
         // whatever the timestamps say.
         assert_eq!(input.next_event().unwrap().message(), Some("one"));
         assert_eq!(input.next_event().unwrap().message(), Some("two"));
+    }
+
+    /// The output `input` has kept, as its lines and the pipe of each.
+    fn output(input: &CommandInput) -> Vec<(Pipe, String)> {
+        let output = input.output().lock();
+        output.lines().map(|(p, l)| (p, l.to_owned())).collect()
+    }
+
+    fn out(line: &str) -> (Pipe, String) {
+        (Pipe::Stdout, line.to_owned())
+    }
+
+    fn err(line: &str) -> (Pipe, String) {
+        (Pipe::Stderr, line.to_owned())
+    }
+
+    /// Output arrives on the reader threads, as events do, so wait for it.
+    fn wait_for_output(input: &CommandInput, lines: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while input.output().lock().lines().count() < lines {
+            assert!(Instant::now() < deadline, "timed out waiting for output");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn output_which_is_not_an_event_is_kept_with_its_pipe() {
+        // Written one after the other, so that the order they land in is the
+        // order they were written: the two pipes are read on two threads.
+        let mut input = CommandInput::new(format!(
+            "printf '%s\\n' 'out one' '{ONE}'; sleep 0.2; echo err >&2; sleep 0.2; echo 'out two'"
+        ))
+        .unwrap();
+        wait_for_exit(&mut input);
+        // The event is in the queue, not the output: it is kept once.
+        assert_eq!(output(&input), [out("out one"), err("err"), out("out two")]);
+        assert_eq!(input.next_event().unwrap().message(), Some("one"));
+        assert_eq!(input.output().lock().pid(), Some(input.pid()));
+    }
+
+    #[test]
+    fn output_is_kept_without_the_events_being_read() {
+        // The session stops reading a command's events after the first read,
+        // and what it prints after that must still be kept.
+        let input = CommandInput::new("echo out").unwrap();
+        wait_for_output(&input, 1);
+        assert_eq!(output(&input), [out("out")]);
+    }
+
+    #[test]
+    fn only_the_last_lines_of_output_are_kept_whichever_pipe_they_came_down() {
+        // One more line than is kept, the last of them on stderr: the limit is
+        // on the two together, so the first line is the one to go.
+        let mut input =
+            CommandInput::new(format!("seq 1 {OUTPUT_LIMIT}; sleep 0.2; echo err >&2")).unwrap();
+        wait_for_exit(&mut input);
+        let lines = output(&input);
+        assert_eq!(lines.len(), OUTPUT_LIMIT);
+        assert_eq!(lines[0], out("2"));
+        assert_eq!(lines[OUTPUT_LIMIT - 1], err("err"));
+    }
+
+    #[test]
+    fn a_command_started_into_an_output_empties_it() {
+        let first = CommandInput::new("echo first; sleep 5").unwrap();
+        wait_for_output(&first, 1);
+
+        let second = CommandInput::with_output("echo second", first.output().clone()).unwrap();
+        wait_for_output(&second, 1);
+        assert_eq!(output(&second), [out("second")]);
+        assert_eq!(second.output().lock().pid(), Some(second.pid()));
+    }
+
+    #[test]
+    fn a_replaced_command_s_output_is_not_kept() {
+        // The first command is still printing when the second is started into
+        // its output, and its reader goes on reading until it is killed.
+        let first = CommandInput::new("while true; do echo first; sleep 0.01; done").unwrap();
+        wait_for_output(&first, 1);
+        let second = CommandInput::with_output("sleep 5", first.output().clone()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(output(&second).is_empty(), "{:?}", output(&second));
+    }
+
+    #[test]
+    fn a_command_which_cannot_start_leaves_the_output_alone() {
+        let first = CommandInput::new("echo first").unwrap();
+        wait_for_output(&first, 1);
+        // An interior nul cannot be passed as an argument, so `sh` never runs.
+        assert!(CommandInput::with_output("a\0b", first.output().clone()).is_err());
+        assert_eq!(output(&first), [out("first")]);
+    }
+
+    #[test]
+    fn a_line_of_output_is_told_of() {
+        let output = Output::default();
+        let told = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&told);
+        output
+            .lock()
+            .set_notify(Arc::new(move || *counter.lock().unwrap() += 1));
+        let input = CommandInput::with_output("echo a; echo b", output).unwrap();
+        wait_for_output(&input, 2);
+        // Told after the line is kept, so the count can trail it for a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while *told.lock().unwrap() < 2 {
+            assert!(Instant::now() < deadline, "not told of the output");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

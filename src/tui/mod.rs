@@ -179,10 +179,15 @@ pub struct Tui {
     /// The first line of the side panel's text which is drawn: what the side
     /// bar's controller asks to be moved while that panel has the focus.
     ///
+    /// `None` until it has been moved, which is the top of the text -- or the
+    /// end of it, for a side bar which [tails](SidebarController::tails) its
+    /// text, and which is kept at the end as the text grows until it is moved
+    /// away from there.
+    ///
     /// In a `Cell` because the asking comes back through [`View`], whose
     /// methods take `&self`: the controller is reached with the session
     /// locked, so it cannot be handed a `&mut Tui`.
-    scroll_side: Cell<usize>,
+    scroll_side: Cell<Option<usize>>,
     /// The row of the side panel's text drawn as selected, which the panel is
     /// scrolled to keep in the middle of; `None` while the side bar shown has
     /// nothing selected.
@@ -200,14 +205,8 @@ pub struct Tui {
     side_extent: Cell<(usize, u16)>,
     /// What the session last said to draw; see [`Shown`].
     shown: RefCell<Shown>,
-    /// Whether the input may be reread as it changes, which the event loop
-    /// waits differently for.
-    ///
-    /// Whether it is being reread now is the status bar's to say, and comes
-    /// from the session: `open` and `close` can start and stop the watch.
-    watching: bool,
-    /// Set by whatever is rereading the input to say the session has moved
-    /// under us; see [`Woken`].
+    /// Set by whatever is rereading the input, or a command printing, to say
+    /// the session has moved under us; see [`Woken`].
     woken: Arc<Woken>,
     /// Where in the session's history the user has walked to: the line which
     /// ran that frame, its one-based position, and how many frames there are.
@@ -264,6 +263,7 @@ impl Shown {
                 text: side_bar.display(),
                 overflow: side_bar.overflow(),
                 marked: side_bar.marked(),
+                tails: side_bar.tails(),
             }),
             input_message: state.input_message.clone(),
         }
@@ -282,6 +282,9 @@ struct SideBar {
     overflow: SidebarOverflow,
     /// The lines drawn picked out; see [`SidebarController::marked`].
     marked: Vec<usize>,
+    /// Whether it starts at the end of its text; see
+    /// [`SidebarController::tails`].
+    tails: bool,
 }
 
 /// What the status bar's input line says before the input's own name.
@@ -323,8 +326,7 @@ impl ViewWaker for Woken {
 /// has been woken.
 ///
 /// How long the screen can be out of date for, rather than how often anything
-/// is done: a tick with nothing waiting does nothing at all. Only a session
-/// which is watching its input ticks; see [`Tui::event_loop`].
+/// is done: a tick with nothing waiting does nothing at all.
 const TICK: Duration = Duration::from_millis(100);
 
 /// Which panel the user's keys go to.
@@ -360,9 +362,7 @@ impl Focus {
 }
 
 impl Tui {
-    /// `watching` says whether something may reread the input as it changes,
-    /// which is why the loop cannot simply wait for a key.
-    pub fn new(session: Arc<Mutex<Session>>, watching: bool) -> Tui {
+    pub fn new(session: Arc<Mutex<Session>>) -> Tui {
         // Taken now rather than left empty until the first command: the first
         // frame is drawn before any event arrives, and the session already has
         // the model it was built around.
@@ -375,12 +375,11 @@ impl Tui {
             // the one a user who has not asked for anything else wants.
             focus: Focus::Input,
             scroll: 0,
-            scroll_side: Cell::new(0),
+            scroll_side: Cell::new(None),
             sidebar_selection: RefCell::new(None),
             side_extent: Cell::new((0, 0)),
             body_height: Cell::new(0),
             shown: RefCell::new(shown),
-            watching,
             woken: Arc::new(Woken::default()),
             history: None,
         }
@@ -400,15 +399,14 @@ impl Tui {
 
     /// Draw, wait for an event, repeat, until the user quits.
     ///
-    /// A session which is not watching anything waits for a key and nothing
-    /// else, which is all there is to wait for. One which is has a reload
-    /// landing on another thread at any moment, and a terminal read cannot be
-    /// interrupted to be told about it, so that one waits in slices and looks
-    /// between them; see [`TICK`] and [`Woken`].
+    /// A reload, or a line a command prints, can land on another thread at
+    /// any moment, and a terminal read cannot be interrupted to be told about
+    /// it, so the loop waits in slices and looks between them; see [`TICK`]
+    /// and [`Woken`]. Any session can be woken, since any can `run` a command.
     fn event_loop(&mut self, mut terminal: DefaultTerminal) -> io::Result<()> {
         while !self.terminated() {
             terminal.draw(|frame| self.draw(frame))?;
-            if self.watching && !self.wait_for_key()? {
+            if !self.wait_for_key()? {
                 // Woken rather than typed at: round again to draw what the
                 // reload left, without a key to handle.
                 continue;
@@ -581,7 +579,7 @@ impl Tui {
                     .line
                     .saturating_sub(usize::from(inner.height) / 2)
                     .min(lines.saturating_sub(usize::from(inner.height))),
-                None => self.scroll_side.get().min(lines.saturating_sub(1)),
+                None => self.side_offset(side_bar.tails, lines, inner.height),
             };
             let offset = u16::try_from(offset).unwrap_or(u16::MAX);
             frame.render_widget(
@@ -712,8 +710,31 @@ impl Tui {
     /// only here -- the text is wrapped and the panel measured while drawing.
     fn scroll_side(&self, by: Scroll) {
         let (lines, height) = self.side_extent.get();
+        let tails = self
+            .shown
+            .borrow()
+            .side_bar
+            .as_ref()
+            .is_some_and(|s| s.tails);
+        let offset = scrolled(self.side_offset(tails, lines, height), by, height, lines);
+        // Moved back to the end is moved back to following it.
+        let end = lines.saturating_sub(usize::from(height));
         self.scroll_side
-            .set(scrolled(self.scroll_side.get(), by, height, lines));
+            .set((!tails || offset < end).then_some(offset));
+    }
+
+    /// The first line of the side panel's text to draw, of `lines` in a panel
+    /// `height` rows tall, when nothing is selected.
+    ///
+    /// Clamped here rather than only where the keys move it: the side bar's
+    /// text can shrink under it -- a command's output is emptied as it is run
+    /// again -- which would otherwise leave the panel empty.
+    fn side_offset(&self, tails: bool, lines: usize, height: u16) -> usize {
+        match self.scroll_side.get() {
+            Some(offset) => offset.min(lines.saturating_sub(1)),
+            None if tails => lines.saturating_sub(usize::from(height)),
+            None => 0,
+        }
     }
 
     fn handle_event(&mut self, event: Event) {
@@ -738,8 +759,16 @@ impl Tui {
         // asking takes the flag, so a side bar left open does not take the
         // focus back from every key after it.
         let opened_sidebar = session.take_sidebar_opened();
+        let new_sidebar = session.take_sidebar_new();
         drop(session);
         self.history = history;
+
+        // The next side bar is a fresh piece of text, and starts at the top of
+        // it -- or the end -- rather than wherever the last one was left,
+        // whether that one was closed first or shown over.
+        if new_sidebar {
+            self.scroll_side.set(None);
+        }
 
         // A panel which has gone cannot keep the focus: the side bar can be
         // closed by the very key aimed at it, and by a command as well. Read
@@ -748,9 +777,7 @@ impl Tui {
             if self.focus == Focus::Side {
                 self.focus = Focus::Input;
             }
-            // The next side bar is a fresh piece of text, and starts at the top
-            // of it rather than wherever the last one was left.
-            self.scroll_side.set(0);
+            self.scroll_side.set(None);
         } else if opened_sidebar {
             // A side bar which has just opened is what the user asked for, so
             // the keys go to it -- the arrows read it rather than the table
@@ -794,6 +821,18 @@ impl Tui {
                 _ => {}
             }
         }
+
+        // A bare q closes the side bar as esc does, as it would a pager -- but
+        // only while the bar has the focus, since at the prompt it is a letter
+        // of a command.
+        let key = if self.focus == Focus::Side
+            && key.code == KeyCode::Char('q')
+            && key.modifiers.is_empty()
+        {
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        } else {
+            key
+        };
 
         // Everything else goes to the side bar's controller while its panel has
         // the focus -- modifiers and all, since what a side bar does with a key
@@ -1063,7 +1102,7 @@ mod tests {
     /// both sides of the seam.
     fn bound() -> (Tui, Arc<Mutex<Session>>) {
         let session = session();
-        (Tui::new(Arc::clone(&session), false), session)
+        (Tui::new(Arc::clone(&session)), session)
     }
 
     /// A [`Tui`] over an empty session, for the tests which never look at it.
@@ -1154,6 +1193,72 @@ mod tests {
             };
             view.scroll_sidebar(by);
         }
+    }
+
+    /// A side bar which tails its text, as the output of a command does, with
+    /// the text shared so that a test can add to it while it is shown.
+    struct TailSidebar(Arc<Mutex<String>>);
+
+    impl SidebarController for TailSidebar {
+        fn command(&self) -> &'static str {
+            "tail"
+        }
+
+        fn title(&self) -> String {
+            "tail".to_owned()
+        }
+
+        fn display(&self) -> String {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn tails(&self) -> bool {
+            true
+        }
+
+        fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
+            let by = match key.key {
+                Key::Up => Scroll::Up,
+                Key::Down => Scroll::Down,
+                _ => return,
+            };
+            view.scroll_sidebar(by);
+        }
+    }
+
+    /// Show a [`TailSidebar`] of `lines` numbered lines, with the side panel
+    /// given the focus: what it holds, to be added to.
+    fn show_tail_side_bar(
+        tui: &mut Tui,
+        session: &Arc<Mutex<Session>>,
+        lines: usize,
+    ) -> Arc<Mutex<String>> {
+        let text = Arc::new(Mutex::new(String::new()));
+        for _ in 0..lines {
+            add_line(&text);
+        }
+        let mut locked = session.lock().unwrap();
+        locked.show_sidebar(Box::new(TailSidebar(Arc::clone(&text))), tui);
+        taken_as_new(tui, &mut locked);
+        drop(locked);
+        tui.focus = Focus::Side;
+        text
+    }
+
+    /// Put another numbered line on the end of a [`TailSidebar`]'s text.
+    fn add_line(text: &Mutex<String>) {
+        let mut text = text.lock().unwrap();
+        let n = text.lines().count() + 1;
+        if n > 1 {
+            text.push('\n');
+        }
+        text.push_str(&format!("line{n}"));
+    }
+
+    /// Draw the side panel of what `session` now shows, as a wake would.
+    fn side_panel_now(tui: &Tui, session: &Arc<Mutex<Session>>) -> Vec<String> {
+        tui.invalidate(session.lock().unwrap().view_state());
+        side_panel(tui, 40, 18)
     }
 
     /// A side bar which does nothing with the keys it is given, to show that
@@ -1298,9 +1403,19 @@ mod tests {
         let keys = Arc::clone(&side_bar.keys);
         let mut session = session.lock().unwrap();
         session.show_sidebar(Box::new(side_bar), tui);
-        tui.invalidate(session.view_state());
+        taken_as_new(tui, &mut session);
 
         keys
+    }
+
+    /// Hand the view a side bar just shown, as the event which ran the command
+    /// showing it would: without this the side bar would still be new to the
+    /// next event, which would scroll it back to where it starts.
+    fn taken_as_new(tui: &Tui, session: &mut Session) {
+        tui.invalidate(session.view_state());
+        if session.take_sidebar_new() {
+            tui.scroll_side.set(None);
+        }
     }
 
     /// Show a side bar whose text is a list, as the history's is, with its
@@ -1313,7 +1428,7 @@ mod tests {
     ) {
         let mut session = session.lock().unwrap();
         session.show_sidebar(Box::new(FakeSidebar::listing("list", text, line)), tui);
-        tui.invalidate(session.view_state());
+        taken_as_new(tui, &mut session);
     }
 
     /// Draw a frame and then feed a key press, in the order the event loop
@@ -1813,6 +1928,23 @@ mod tests {
     }
 
     #[test]
+    fn q_closes_the_side_bar_only_while_it_has_the_focus() {
+        // At the prompt q is a letter of a command, and typing `quit` must not
+        // close the side bar on its first key.
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "text");
+        tui.handle_event(press(KeyCode::Char('q')));
+        assert_eq!(tui.prompt.input, "q");
+        assert!(session.lock().unwrap().has_sidebar());
+
+        tui.focus = Focus::Side;
+        tui.handle_event(press(KeyCode::Char('q')));
+        assert_eq!(tui.focus, Focus::Input);
+        assert!(!session.lock().unwrap().has_sidebar());
+        assert_eq!(tui.prompt.input, "q");
+    }
+
+    #[test]
     fn tab_walks_the_candidates_once_a_cycle_is_open() {
         // Tab is what opened the cycle, so it is what the user presses again
         // for the next candidate. Taking the one on show and completing that
@@ -2232,6 +2364,86 @@ mod tests {
     }
 
     #[test]
+    fn a_side_bar_which_tails_its_text_opens_at_the_end_of_it() {
+        // Four lines fit.
+        let (mut tui, session) = bound();
+        show_tail_side_bar(&mut tui, &session, 6);
+        assert_eq!(
+            side_panel(&tui, 40, 18),
+            ["line3", "line4", "line5", "line6"]
+        );
+    }
+
+    #[test]
+    fn a_side_bar_which_tails_its_text_keeps_the_newest_line_in_view() {
+        let (mut tui, session) = bound();
+        let text = show_tail_side_bar(&mut tui, &session, 6);
+        side_panel(&tui, 40, 18);
+        add_line(&text);
+        add_line(&text);
+        assert_eq!(
+            side_panel_now(&tui, &session),
+            ["line5", "line6", "line7", "line8"]
+        );
+    }
+
+    #[test]
+    fn a_side_bar_scrolled_away_from_its_end_stays_put_as_it_grows() {
+        // The user is reading something further up; the lines arriving under
+        // it must not drag it away.
+        let (mut tui, session) = bound();
+        let text = show_tail_side_bar(&mut tui, &session, 6);
+        side_panel(&tui, 40, 18);
+        tui.handle_event(press(KeyCode::Up));
+        assert_eq!(side_panel(&tui, 40, 18)[0], "line2");
+
+        add_line(&text);
+        assert_eq!(side_panel_now(&tui, &session)[0], "line2");
+    }
+
+    #[test]
+    fn a_side_bar_scrolled_back_to_its_end_follows_it_again() {
+        let (mut tui, session) = bound();
+        let text = show_tail_side_bar(&mut tui, &session, 6);
+        side_panel(&tui, 40, 18);
+        tui.handle_event(press(KeyCode::Up));
+        side_panel(&tui, 40, 18);
+        tui.handle_event(press(KeyCode::Down));
+
+        add_line(&text);
+        assert_eq!(
+            side_panel_now(&tui, &session),
+            ["line4", "line5", "line6", "line7"]
+        );
+    }
+
+    #[test]
+    fn a_side_bar_which_tails_a_text_that_fits_starts_at_the_top() {
+        let (mut tui, session) = bound();
+        show_tail_side_bar(&mut tui, &session, 2);
+        assert_eq!(side_panel(&tui, 40, 18)[..2], ["line1", "line2"]);
+    }
+
+    #[test]
+    fn a_side_bar_shown_over_another_starts_where_it_starts() {
+        // Shown by a command while the last one is still open, so the panel
+        // is never closed in between to put the scroll back.
+        let (mut tui, session) = bound();
+        show_side_bar(&tui, &session, "help", "one\ntwo\nthree\nfour\nfive\nsix");
+        tui.focus = Focus::Side;
+        side_panel(&tui, 40, 18);
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(side_panel(&tui, 40, 18)[0], "two");
+
+        session
+            .lock()
+            .unwrap()
+            .show_sidebar(Box::new(FakeSidebar::new("other", "alpha\nbeta")), &tui);
+        tui.handle_event(Event::FocusGained);
+        assert_eq!(side_panel(&tui, 40, 18)[0], "alpha");
+    }
+
+    #[test]
     fn esc_closes_the_side_bar_from_whichever_panel_has_the_focus() {
         // The status bar says `<esc> to hide side bar` without saying where to
         // stand to press it.
@@ -2291,6 +2503,7 @@ mod tests {
                 text: "the help text".to_owned(),
                 overflow: SidebarOverflow::WRAP,
                 marked: Vec::new(),
+                tails: false,
             })
         );
 
@@ -2347,7 +2560,7 @@ mod tests {
             .lock()
             .unwrap()
             .set_content(table(&["head"], &[&["already here"]]));
-        let tui = Tui::new(Arc::clone(&session), false);
+        let tui = Tui::new(Arc::clone(&session));
 
         assert!(drawn(&tui, 40, 16).contains("already here"));
     }
@@ -2653,7 +2866,7 @@ mod tests {
         );
         session.set_watching(true);
         let session = Arc::new(Mutex::new(session));
-        (Tui::new(Arc::clone(&session), true), session)
+        (Tui::new(Arc::clone(&session)), session)
     }
 
     #[test]
@@ -3109,6 +3322,7 @@ mod tests {
             text: "side bar text".to_owned(),
             overflow: SidebarOverflow::WRAP,
             marked: vec![0],
+            tails: false,
         };
         // Both ways of fitting the text, and the panel pinned to the end of a
         // text there is no room for at all.

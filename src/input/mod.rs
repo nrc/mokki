@@ -8,7 +8,7 @@ pub mod command;
 pub mod file;
 pub mod watch;
 
-pub use command::CommandInput;
+pub use command::{CommandInput, Output, Pipe};
 pub use file::FileInput;
 pub use watch::Watcher;
 

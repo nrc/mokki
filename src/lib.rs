@@ -22,7 +22,8 @@ pub fn run_tui(opts: Options) -> Result<(), Error> {
 
     let watch = opts.watch;
     let (session, input) = session::Session::init(opts)?;
-    let mut view = Tui::new(Arc::clone(&session), watch);
+    let mut view = Tui::new(Arc::clone(&session));
+    session::wake_on_output(&session.lock().expect("session lock poisoned"), &view);
     if watch {
         session::start_reloader(&session, &view, input);
     }

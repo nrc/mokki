@@ -17,7 +17,7 @@ use crate::{
         quote,
     },
     data::{display::Cache, json, model::Model},
-    input::{FileInput, Input, InputSource, Watcher},
+    input::{CommandInput, FileInput, Input, InputSource, Output, Watcher},
     session::{
         history::Snapshot,
         persist::{SessionFile, SessionFileRef},
@@ -43,7 +43,13 @@ pub use view::{
 
 use view::StatusMessage;
 
-pub fn start_reloader(session: &Arc<Mutex<Session>>, view: &dyn View, input: Box<dyn Input>) {
+/// `input` is `None` when the session holds its input itself -- a command,
+/// which is not reread -- rather than handing it on.
+pub fn start_reloader(
+    session: &Arc<Mutex<Session>>,
+    view: &dyn View,
+    input: Option<Box<dyn Input>>,
+) {
     // The input goes to the thread which rereads it, and is not seen again
     // here: once the view has the terminal, the session is the only way to
     // anything. A view with no waker is one which could not be told about
@@ -68,7 +74,9 @@ pub fn start_reloader(session: &Arc<Mutex<Session>>, view: &dyn View, input: Box
 
         let mut reloader = Reloader::new(Arc::downgrade(&session), waker);
 
-        if let Some((watcher, changes)) = watch {
+        if let Some((watcher, changes)) = watch
+            && let Some(input) = input
+        {
             reloader.keep(watcher);
             reloader.start(input, changes, locked.input_generation);
         }
@@ -76,6 +84,24 @@ pub fn start_reloader(session: &Arc<Mutex<Session>>, view: &dyn View, input: Box
         locked.reloader = Some(reloader);
     }
 }
+
+/// Have the view woken as a command the session runs prints, so that a side
+/// bar showing its output keeps up with it.
+///
+/// Apart from [`start_reloader`], since output is shown whether or not the
+/// input is watched.
+pub fn wake_on_output(session: &Session, view: &dyn View) {
+    if let Some(waker) = view.waker() {
+        session
+            .output
+            .lock()
+            .set_notify(Arc::new(move || waker.wake()));
+    }
+}
+
+/// A session and the input for [`start_reloader`] to reread, which is `None`
+/// for a command: the session keeps that itself, to keep it running.
+pub(crate) type Started = (Arc<Mutex<Session>>, Option<Box<dyn Input>>);
 
 /// What a reread of the input found, for [`Session::input_changed`].
 ///
@@ -128,6 +154,20 @@ pub struct Session {
     /// reread which finds it has moved on is of files which are no longer
     /// being read; see `reload::reload`.
     input_generation: usize,
+    /// The command being read, whether it was named at startup or started by
+    /// `run`, kept only so that it keeps running: its child is killed when
+    /// this is dropped, which is what happens when the input is switched
+    /// again.
+    ///
+    /// Nothing reads it after the first look yet, so the events it prints
+    /// later are not shown.
+    command: Option<CommandInput>,
+    /// What the commands the session runs print which is not an event.
+    ///
+    /// The same one for every command, emptied as each starts, so that a side
+    /// bar showing it goes on showing the command started in place of the
+    /// last. Not saved: it is the output of a process which will be gone.
+    output: Output,
 }
 
 impl Session {
@@ -145,6 +185,8 @@ impl Session {
             out_file,
             reloader: None,
             input_generation: 0,
+            command: None,
+            output: Output::default(),
         }
     }
 
@@ -206,12 +248,14 @@ impl Session {
             out_file,
             reloader: None,
             input_generation: 0,
+            command: None,
+            output: Output::default(),
         }
     }
 
     /// The session `opts` asks for, and the view to show it in, without
     /// showing it yet.
-    pub(crate) fn init(opts: Options) -> Result<(Arc<Mutex<Session>>, Box<dyn Input>), Error> {
+    pub(crate) fn init(opts: Options) -> Result<Started, Error> {
         let session_file = opts.in_session_file();
         Session::init_from(opts, session_file)
     }
@@ -224,10 +268,7 @@ impl Session {
     /// directory, and a test which means to find nothing there cannot empty
     /// the working directory -- it points this at a directory of its own
     /// instead.
-    fn init_from(
-        opts: Options,
-        (path, named): (PathBuf, bool),
-    ) -> Result<(Arc<Mutex<Session>>, Box<dyn Input>), Error> {
+    fn init_from(opts: Options, (path, named): (PathBuf, bool)) -> Result<Started, Error> {
         // A session file which cannot be read is only worth complaining about
         // if this one was asked for: the default name is a guess at what might
         // be lying in the working directory, and a guess which comes to
@@ -249,9 +290,23 @@ impl Session {
             (source, _) => source,
         };
 
-        let mut input = source.clone().open()?;
+        // A command is opened as itself rather than as any input, since the
+        // session keeps it running, as `run` does, and says its pid.
+        let (model, input, command) = match &source {
+            InputSource::CommandLine(line) => {
+                let mut command = CommandInput::new(line.clone())?;
+                (
+                    parse_input(&mut command),
+                    None,
+                    Some((line.clone(), command)),
+                )
+            }
+            _ => {
+                let mut input = source.clone().open()?;
+                (parse_input(&mut input), Some(input), None)
+            }
+        };
 
-        let model = parse_input(&mut input);
         // A file the user named and which could not be read is left alone
         // rather than written over: whatever is in it is theirs, and the first
         // command would otherwise throw it away without even a backup.
@@ -264,6 +319,18 @@ impl Session {
             Some(saved) => Session::from_file(source, model, out_file, saved),
             None => Session::new(source, model, out_file),
         };
+        if let Some((line, command)) = command {
+            // Said before any problem with the session file, which is said
+            // over it.
+            session
+                .view_state
+                .status
+                .set_message(format!("Running `{line}` (pid {})", command.pid()));
+            // Taken from the command rather than started into, since the
+            // session is made from what the command has printed.
+            session.output = command.output().clone();
+            session.command = Some(command);
+        }
         if let Some(error) = error {
             session.view_state.status.message = StatusMessage::Error(format!(
                 "The session file could not be read; this session will not be saved: {error}"
@@ -457,10 +524,12 @@ impl Session {
         // way as this runs is of files the session is leaving, and must not
         // land on the model built here.
         self.input_generation += 1;
+        self.command = None;
         let paths = match &source {
             InputSource::Files(paths) => paths.clone(),
             // `open` switches to files, and `close` leaves files or nothing;
-            // a command line is never switched to.
+            // a command line is switched to by `run_command` instead, since
+            // it has to be started before the line is sure to run.
             InputSource::None | InputSource::CommandLine(_) => Vec::new(),
         };
 
@@ -495,6 +564,45 @@ impl Session {
         if !errors.is_empty() {
             self.view_state.status.message = StatusMessage::Error(joined(&errors));
         }
+    }
+
+    /// Read the output of `input`, a command already started from `line`, in
+    /// place of whatever the session was reading, for `run`.
+    ///
+    /// The model is what the command has printed by now, which is usually
+    /// nothing: its output is not read again after this.
+    pub(crate) fn run_command(&mut self, line: String, mut input: CommandInput) {
+        // As in `switch_input`: a reread of the files being left must not
+        // land on the model built here, and they are no longer watched.
+        self.input_generation += 1;
+        if let Some(reloader) = &mut self.reloader {
+            reloader.stop();
+        }
+
+        self.model = parse_input(&mut input);
+        // Replacing a command which is still running kills it.
+        self.command = Some(input);
+
+        let source = InputSource::CommandLine(line);
+        self.history.input = source.clone();
+        self.view_state.status.set_source(source);
+        self.view_state.status.watching = self.is_watching();
+    }
+
+    /// Kill the command the session is reading, if it is reading one, for
+    /// `refresh` to start it again.
+    ///
+    /// The input is left naming it: the line only stops it so that the one
+    /// started in its place does not have to share anything with it -- a
+    /// server's port, say -- and `run_command` is what says what is read.
+    pub(crate) fn stop_command(&mut self) {
+        self.command = None;
+    }
+
+    /// Where the output of the commands the session runs is kept, to start
+    /// one into and to show.
+    pub(crate) fn command_output(&self) -> &Output {
+        &self.output
     }
 
     /// What the session is reading.
@@ -667,6 +775,12 @@ impl Session {
     /// moves the focus, not the side bar being there.
     pub fn take_sidebar_opened(&mut self) -> bool {
         take(&mut self.view_state.sidebar_opened)
+    }
+
+    /// Whether a side bar has been shown since this was last called, whether or
+    /// not it takes the focus; see [`ViewState::sidebar_new`].
+    pub fn take_sidebar_new(&mut self) -> bool {
+        take(&mut self.view_state.sidebar_new)
     }
 
     /// The frames the session has been through, for a side bar which shows
@@ -1130,6 +1244,15 @@ pub trait SidebarController: Send {
     /// without to be object safe -- the session holds its side bar as a
     /// `Box<dyn SidebarController>`.
     fn takes_focus(&self) -> bool {
+        false
+    }
+
+    /// Whether the view shows the end of the text as the side bar opens, and
+    /// keeps showing it as the text grows, rather than starting at the top --
+    /// until the user scrolls away from the end, and again once they scroll
+    /// back to it. For a side bar whose newest lines are at the bottom and
+    /// are what it is open to watch.
+    fn tails(&self) -> bool {
         false
     }
 
@@ -2602,6 +2725,46 @@ mod tests {
         // The command's events go with it: the model is the files' alone.
         assert_eq!(session.model.event_count(), 1);
         assert_eq!(session.history.input, InputSource::Files(vec![a]));
+    }
+
+    #[test]
+    fn a_command_line_named_at_startup_is_kept_running() {
+        // As one started by `run`: letting go of it would kill it, and the
+        // user asked for it to be run.
+        let opts = Options {
+            cmd_line: Some("sleep 5".to_owned()),
+            ..opts(None, Vec::new())
+        };
+        let dir = crate::TempDir::new();
+        let session = started_from(opts, (dir.path("none.json"), false));
+
+        let command = session.command.as_ref().unwrap();
+        assert_eq!(
+            session.view_state.status.message(),
+            format!("Running `sleep 5` (pid {})", command.pid())
+        );
+    }
+
+    #[test]
+    fn a_command_run_is_kept_until_the_input_is_switched_again() {
+        // Dropping the input is what kills the command, so it has to be held
+        // for as long as it is the input -- and let go of once it is not.
+        let dir = crate::TempDir::new();
+        let a = dir.path("a.log");
+        fs::write(&a, log(&["one"])).unwrap();
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        let view = Recorder::default();
+
+        session.handle_input("run sleep 5", &view);
+        assert!(session.command.is_some());
+        assert_eq!(
+            session.history.input,
+            InputSource::CommandLine("sleep 5".to_owned())
+        );
+
+        session.handle_input(&format!("open {}", quoted(&a)), &view);
+        assert!(session.command.is_none());
+        assert_eq!(session.model.event_count(), 1);
     }
 
     #[test]

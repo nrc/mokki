@@ -33,6 +33,11 @@ pub struct ViewState {
     /// be told once rather than on every frame, so asking takes the flag; see
     /// [`Session::take_sidebar_opened`](crate::session::Session::take_sidebar_opened).
     pub(crate) sidebar_opened: bool,
+    /// Whether a side bar has been shown since the view last asked, whether
+    /// or not it takes the focus: the view starts a new one at the top of its
+    /// text, or the end, rather than where the last one was scrolled to; see
+    /// [`Session::take_sidebar_new`](crate::session::Session::take_sidebar_new).
+    pub(crate) sidebar_new: bool,
     /// The command whose side bar is not to be put back, if it is the one
     /// taken out while a line runs; see [`ViewState::close_sidebar_of`].
     close_sidebar_of: Option<&'static str>,
@@ -123,6 +128,7 @@ impl ViewState {
 
     pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>) {
         self.sidebar_opened = sidebar.takes_focus();
+        self.sidebar_new = true;
         self.side_bar = Some(sidebar);
         self.sidebar_hidden = false;
         if !self.shown_init_sidebar_msg {

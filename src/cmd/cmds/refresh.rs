@@ -1,7 +1,11 @@
 use crate::{
     UserError,
-    cmd::{Command, args::ParsedArg, cmds::file_list},
-    input::InputSource,
+    cmd::{
+        Command,
+        args::ParsedArg,
+        cmds::{file_list, stdout::show_output},
+    },
+    input::{CommandInput, InputSource},
     session::Session,
 };
 
@@ -10,7 +14,8 @@ impl Command {
         Command {
             name: "refresh",
             aliases: &[],
-            help: "Re-read all inputs and rebuild all internal data.",
+            help: "Re-read all inputs and rebuild all internal data. A command being run is killed and run again,
+and the `stdout` side bar opened to show what it prints.",
             signature: "refresh",
             historic: false,
             state: None,
@@ -26,12 +31,30 @@ fn refresh(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
         return Err(arg.error(format!("Unexpected argument: {arg}")));
     }
 
-    // A command's output is gone once it has been read, so there is nothing
-    // to read again.
-    let InputSource::Files(files) = session.input() else {
-        return Ok(());
+    let files = match session.input() {
+        InputSource::None => return Ok(()),
+        // A command's output is gone once it has been read, so it is run
+        // again from the start, as `run` would run it.
+        InputSource::CommandLine(line) => {
+            let line = line.clone();
+            // Killed before the new one is started rather than when it is
+            // replaced, so the two are never running at once to fight over
+            // a port or a file. A line which then cannot be started leaves
+            // nothing running, but that is `sh` itself failing to start.
+            session.stop_command();
+            let input = CommandInput::with_output(line.clone(), session.command_output().clone())
+                .map_err(|e| UserError::Other(format!("`{line}` could not be run: {e}")))?;
+            // Before the message, as in `run`.
+            show_output(session, None, false);
+            session
+                .view_state
+                .status
+                .set_message(format!("Restarted `{line}` (pid {})", input.pid()));
+            session.run_command(line, input);
+            return Ok(());
+        }
+        InputSource::Files(files) => files.clone(),
     };
-    let files = files.clone();
 
     // Switched to the files it is already reading: that is what builds the
     // model again from scratch, and starts the watch over on them -- a file
@@ -47,6 +70,8 @@ fn refresh(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::{TempDir, cmd::cmds::exec, data::model::Model};
 
@@ -92,26 +117,92 @@ mod tests {
     }
 
     #[test]
-    fn refresh_of_a_command_line_does_nothing() {
+    fn refresh_of_a_command_line_runs_it_again() {
+        // Each run of the command leaves its pid in `runs`, and then keeps
+        // going, as a server would.
+        let dir = TempDir::new();
+        let runs = dir.path("runs");
+        let line = format!("echo $$ >> '{}'; sleep 5", runs.display());
+
+        // The command runs on its own time, so is waited for.
+        let pids = || {
+            std::fs::read_to_string(&runs)
+                .map(|runs| runs.lines().map(str::to_owned).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let wait_for = |n| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pids().len() < n && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(pids().len(), n);
+        };
+
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        exec(&mut session, &Command::run(), &format!("\"{line}\"")).unwrap();
+        // Or it could be killed before it had said it ran.
+        wait_for(1);
+
+        exec(&mut session, &Command::refresh(), "").unwrap();
+        assert_eq!(session.input(), &InputSource::CommandLine(line.clone()));
+        wait_for(2);
+        // The pid said is the new command's, not the one it replaced.
+        let pids = pids();
+        assert_ne!(pids[0], pids[1]);
+        assert_eq!(
+            session.view_state.status.message(),
+            format!("Restarted `{line}` (pid {})", pids[1])
+        );
+    }
+
+    #[test]
+    fn refresh_of_a_command_line_shows_both_pipes_of_the_output() {
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        exec(&mut session, &Command::run(), "true").unwrap();
+        exec(&mut session, &Command::stdout(), "out").unwrap();
+
+        exec(&mut session, &Command::refresh(), "").unwrap();
+        let side_bar = session.view_state.side_bar.as_ref().expect("a side bar");
+        assert_eq!(side_bar.command(), "stdout");
+        assert!(
+            side_bar.title().starts_with("stdout and stderr"),
+            "{}",
+            side_bar.title()
+        );
+        assert!(
+            session
+                .view_state
+                .status
+                .message()
+                .starts_with("Restarted `true`"),
+            "{}",
+            session.view_state.status.message()
+        );
+    }
+
+    #[test]
+    fn refresh_of_files_opens_no_side_bar() {
+        // Files have no output to show.
+        let dir = TempDir::new();
+        let session = reading(vec![dir.write("a.log", LINE)]);
+        assert!(session.view_state.side_bar.is_none());
+    }
+
+    #[test]
+    fn refresh_of_a_command_line_throws_away_what_it_printed() {
+        // Built again from what the new command prints, as the files are
+        // built again from what they hold now.
         let mut session = Session::new(
-            InputSource::CommandLine("cargo run".to_owned()),
+            InputSource::CommandLine("true".to_owned()),
             Model::new(),
             None,
         );
         session
             .model
             .extend([serde_json::from_str::<crate::data::json::Event>(LINE).unwrap()]);
-        let message = session.view_state.status.message();
 
         exec(&mut session, &Command::refresh(), "").unwrap();
-        // The events already read are kept: there is no reading them again,
-        // so a model built from scratch would be an empty one.
-        assert_eq!(session.model.event_count(), 1);
-        assert_eq!(
-            session.input(),
-            &InputSource::CommandLine("cargo run".to_owned())
-        );
-        assert_eq!(session.view_state.status.message(), message);
+        assert_eq!(session.model.event_count(), 0);
     }
 
     #[test]
