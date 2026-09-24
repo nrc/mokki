@@ -110,8 +110,17 @@ fn selected_line(history: &History) -> usize {
 }
 
 impl SidebarController for HistorySidebar {
-    fn refresh(&mut self, history: &History, state: &State, view: &dyn View) {
-        self.text = render(history, state);
+    /// Drawn from the newest state rather than the one on the screen, so that
+    /// walking does not rewrite the entry the walk started from.
+    fn refresh(
+        &mut self,
+        _model: &Model,
+        history: &History,
+        newest: &State,
+        _shown: &State,
+        view: &dyn View,
+    ) {
+        self.text = render(history, newest);
         // The entry's number is what is marked, padding and all, so that the
         // mark is a block in the column the numbers make rather than a ragged
         // one around each of them.

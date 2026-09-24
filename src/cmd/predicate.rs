@@ -275,6 +275,9 @@ impl Predicate {
                     Err(message) => Err(arg.error(message)),
                 }
             }
+            // A module path, as `target == app::db` compares the target with:
+            // the string it would be quoted.
+            ParsedArgKind::Path(p) => Ok(Predicate::Atom(Atom::String(p.text()))),
             ParsedArgKind::Pair(..) => Err(arg.error(format!("expected a predicate, found {arg}"))),
         }
     }
@@ -330,6 +333,7 @@ fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
         | Symbol::Gte
         | Symbol::Lte
         | Symbol::Contains
+        | Symbol::StartsWith
         | Symbol::And
         | Symbol::Or => Ok(symbol),
         Symbol::At | Symbol::RightArrow | Symbol::Not => {
@@ -408,6 +412,14 @@ mod tests {
             Err(UserError::InputError(e) | UserError::UnclosedParen(e, _)) => Some(e.span()),
             Err(UserError::Other(_)) => None,
         }
+    }
+
+    #[test]
+    fn a_module_path_is_the_string_it_would_be_quoted() {
+        assert_eq!(
+            predicate("target >>> app::db"),
+            predicate(r#"target >>> "app::db""#)
+        );
     }
 
     #[test]
@@ -581,6 +593,22 @@ mod tests {
             not_a_predicate("message contains target").contains("expected an operator"),
             "{}",
             not_a_predicate("message contains target")
+        );
+    }
+
+    #[test]
+    fn starting_with_text_is_one_operator_not_holding_text_and_a_stray_symbol() {
+        assert_eq!(
+            predicate("message>>>target"),
+            binary(
+                column(Column::Message),
+                Symbol::StartsWith,
+                column(Column::Target)
+            )
+        );
+        assert_eq!(
+            predicate("message >>> x & level").to_string(),
+            "(message >>> \"x\") & level"
         );
     }
 

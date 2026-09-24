@@ -25,6 +25,10 @@ pub struct Model {
     /// so this is what `field(name)` can be asked for and what the `fields`
     /// command lists; see [`Model::field_names`].
     field_names: Vec<String>,
+    /// Every target the events carry, in alphabetical order, for the `targets`
+    /// command to list. Kept as the events arrive for the same reason as
+    /// `field_names`.
+    targets: Vec<String>,
 
     /// Interning tables, keyed as described on the `*_key` functions below.
     span_ids: HashMap<SpanKey, SpanId>,
@@ -80,6 +84,7 @@ impl Model {
             // same has the same field names -- the interning tables are left
             // out for the same reason.
             field_names: _,
+            targets: _,
             span_ids: _,
             file_ids: _,
             thread_ids: _,
@@ -302,6 +307,7 @@ impl Model {
             by_thread: Vec::new(),
             root_spans: Vec::new(),
             field_names: Vec::new(),
+            targets: Vec::new(),
             span_ids: HashMap::new(),
             file_ids: HashMap::new(),
             thread_ids: HashMap::new(),
@@ -329,6 +335,12 @@ impl Model {
     /// [`Model::field_names`](Self::field_names) on the struct.
     pub fn field_names(&self) -> &[String] {
         &self.field_names
+    }
+
+    /// Every target the events carry, in alphabetical order; see
+    /// [`Model::targets`](Self::targets) on the struct.
+    pub fn targets(&self) -> &[String] {
+        &self.targets
     }
 
     /// How many events the model holds.
@@ -361,6 +373,11 @@ impl Model {
             {
                 self.field_names.insert(at, name.clone());
             }
+        }
+        if let Some(target) = &event.target
+            && let Err(at) = self.targets.binary_search(target)
+        {
+            self.targets.insert(at, target.clone());
         }
 
         self.events.push(Event {
@@ -795,6 +812,17 @@ mod tests {
         );
 
         assert!(model(&[]).field_names().is_empty());
+    }
+
+    #[test]
+    fn the_targets_are_gathered_as_the_events_are_read() {
+        // Once each, in alphabetical order however the events arrived; an
+        // event with no target adds nothing, rather than an empty name.
+        let other = r#"{"level":"INFO","target":"app::db","fields":{"message":"m"}}"#;
+        let targets = model(&[NESTED, MINIMAL, other, NESTED]);
+        assert_eq!(targets.targets(), ["app::db", "demo"].map(str::to_owned));
+
+        assert!(model(&[MINIMAL]).targets().is_empty());
     }
 
     #[test]

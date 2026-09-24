@@ -167,6 +167,13 @@ fn matches(model: &Model, event: &Event, predicate: &Predicate) -> bool {
                     _ => false,
                 }
             }
+            // Read as `>>` reads, the text on the screen.
+            (Symbol::StartsWith, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
+                match (atom_text(model, lhs, event), atom_text(model, rhs, event)) {
+                    (Some(text), Some(sought)) => text.starts_with(&sought),
+                    _ => false,
+                }
+            }
             (symbol, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
                 let ordering = match (atom_value(model, lhs, event), atom_value(model, rhs, event))
                 {
@@ -201,7 +208,7 @@ fn atom_value(model: &Model, atom: &Atom, event: &Event) -> Option<ColumnValue> 
     }
 }
 
-/// The text an operand reads as, for `>>`. A column reads as the
+/// The text an operand reads as, for `>>` and `>>>`. A column reads as the
 /// text it is drawn with, which is not the text it compares as: `time` is
 /// one instant and `09:00:00.000000` is how it looks.
 fn atom_text(model: &Model, atom: &Atom, event: &Event) -> Option<String> {
@@ -353,6 +360,24 @@ mod tests {
         // is to search: the value itself is one instant.
         assert_eq!(
             filtered(&model, "time >> '07:04:38.000002'"),
+            ["job failed"]
+        );
+    }
+
+    #[test]
+    fn starting_with_text_asks_for_it_at_the_front_only() {
+        let model = model(&[WARNING, FAILURE, NOTE, UNTIMED]);
+
+        assert_eq!(filtered(&model, "message >> query"), ["slow query"]);
+        assert!(filtered(&model, "message >>> query").is_empty());
+        assert_eq!(filtered(&model, "message >>> slow"), ["slow query"]);
+        // A prefix need not end at a `::`, and the whole text is a prefix of
+        // itself.
+        assert_eq!(filtered(&model, "target >>> 'demo::serv'"), ["listening"]);
+        assert_eq!(filtered(&model, "target >>> demo").len(), 4);
+        // Read as it is drawn, like `>>`.
+        assert_eq!(
+            filtered(&model, "time >>> '07:04:38.000002'"),
             ["job failed"]
         );
     }

@@ -244,6 +244,7 @@ mod tests {
                         out.push(a.position as usize);
                         walk(args, out);
                     }
+                    ParsedArgKind::Path(p) => out.push(p.segments[0].position as usize),
                     ParsedArgKind::Pair(..) => {}
                 }
             }

@@ -263,6 +263,7 @@ impl Shown {
                 title: side_bar.title(),
                 text: side_bar.display(),
                 overflow: side_bar.overflow(),
+                marked: side_bar.marked(),
             }),
             input_message: state.input_message.clone(),
         }
@@ -279,6 +280,8 @@ struct SideBar {
     text: String,
     /// What to do with a line too wide for the panel.
     overflow: SidebarOverflow,
+    /// The lines drawn picked out; see [`SidebarController::marked`].
+    marked: Vec<usize>,
 }
 
 /// What the status bar's input line says before the input's own name.
@@ -582,7 +585,7 @@ impl Tui {
             };
             let offset = u16::try_from(offset).unwrap_or(u16::MAX);
             frame.render_widget(
-                Paragraph::new(highlighted(&text, selection.as_ref()))
+                Paragraph::new(highlighted(&text, selection.as_ref(), &side_bar.marked))
                     .block(block)
                     .scroll((offset, 0)),
                 area,
@@ -859,36 +862,41 @@ fn scrolled(offset: usize, by: Scroll, height: u16, total: usize) -> usize {
     }
 }
 
-/// The side panel's text as lines, with the selected row's columns picked out.
+/// The side panel's text as lines, with the selected row's columns picked out
+/// and the marked rows in bold.
 ///
 /// The columns are counted in characters of the line as the side bar wrote it,
 /// which is what a line cut short by [`truncate`] keeps the start of -- a side
 /// bar which has a selection marks the front of its lines, where nothing is
 /// ever cut from.
-fn highlighted(text: &str, selection: Option<&Selection>) -> Vec<Line<'static>> {
-    let Some(selection) = selection else {
-        return text.lines().map(|l| Line::raw(l.to_owned())).collect();
-    };
-
+fn highlighted(text: &str, selection: Option<&Selection>, marked: &[usize]) -> Vec<Line<'static>> {
     text.lines()
         .enumerate()
         .map(|(i, line)| {
-            if i != selection.line {
-                return Line::raw(line.to_owned());
+            let line = match selection {
+                Some(selection) if i == selection.line => selected_line(line, selection),
+                _ => Line::raw(line.to_owned()),
+            };
+            match marked.contains(&i) {
+                true => line.bold(),
+                false => line,
             }
-            // Split by characters rather than bytes, as every other width here
-            // is counted; a row shorter than the selection is marked as far as
-            // it goes.
-            let chars: Vec<char> = line.chars().collect();
-            let start = selection.columns.start.min(chars.len());
-            let end = selection.columns.end.min(chars.len());
-            Line::from(vec![
-                Span::raw(chars[..start].iter().collect::<String>()),
-                Span::raw(chars[start..end].iter().collect::<String>()).reversed(),
-                Span::raw(chars[end..].iter().collect::<String>()),
-            ])
         })
         .collect()
+}
+
+/// One line of the side panel with the selection's columns reversed.
+fn selected_line(line: &str, selection: &Selection) -> Line<'static> {
+    // Split by characters rather than bytes, as every other width here is
+    // counted; a row shorter than the selection is marked as far as it goes.
+    let chars: Vec<char> = line.chars().collect();
+    let start = selection.columns.start.min(chars.len());
+    let end = selection.columns.end.min(chars.len());
+    Line::from(vec![
+        Span::raw(chars[..start].iter().collect::<String>()),
+        Span::raw(chars[start..end].iter().collect::<String>()).reversed(),
+        Span::raw(chars[end..].iter().collect::<String>()),
+    ])
 }
 
 impl View for Tui {
@@ -1091,7 +1099,14 @@ mod tests {
             }
         }
 
-        fn refresh(&mut self, _history: &History, _state: &State, view: &dyn View) {
+        fn refresh(
+            &mut self,
+            _model: &crate::data::model::Model,
+            _history: &History,
+            _newest: &State,
+            _shown: &State,
+            view: &dyn View,
+        ) {
             view.set_sidebar_selection(self.listing.map(|line| Selection {
                 line,
                 columns: 0..4,
@@ -2111,6 +2126,26 @@ mod tests {
     }
 
     #[test]
+    fn marked_lines_are_bold_and_the_selection_is_still_drawn_over_one() {
+        // A marked line can be the one the keys are on too -- a target which
+        // is in the filter and is selected -- and has to show as both.
+        let selection = Selection {
+            line: 1,
+            columns: 0..1,
+        };
+        let lines = highlighted("a\nb\nc", Some(&selection), &[1, 2]);
+        assert!(!lines[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(lines[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(lines[2].style.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            lines[1].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
     fn a_selection_near_either_end_stops_rather_than_leaving_the_panel_empty() {
         // The middle is only where the selection sits while there is text both
         // sides of it; at the ends the panel stays full, since empty rows say
@@ -2229,6 +2264,7 @@ mod tests {
                 title: "help".to_owned(),
                 text: "the help text".to_owned(),
                 overflow: SidebarOverflow::Wrap,
+                marked: Vec::new(),
             })
         );
 
@@ -3010,6 +3046,7 @@ mod tests {
             title: "a long side bar title".to_owned(),
             text: "side bar text".to_owned(),
             overflow: SidebarOverflow::Wrap,
+            marked: vec![0],
         };
         // Both ways of fitting the text, and the panel pinned to the end of a
         // text there is no room for at all.

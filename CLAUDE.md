@@ -97,14 +97,16 @@ Worth knowing before touching the side panel:
   whether its lines are wrapped or cut short, and what it has selected. The view
   fits the text to the panel, since only the view knows how wide the panel is.
 - `Session::refresh_sidebar` is called after anything which changes the session, and
-  hands the controller the frames and the state at the *newest* end of them -- a walk
-  is a look back, so the entry the walk started from must not follow the screen.
+  hands the controller the frames, the state at the *newest* end of them and the state
+  on the screen. They differ during a walk: the history side bar reads the newest --
+  the entry the walk started from must not follow the screen -- and `targets` reads
+  what is shown, since a pick runs from there.
 
 ## Current state
 
 The line is read, parsed, dispatched and drawn: `filter`, `search`, `sort`, `columns`,
-`history`, `clear`, `open`, `close`, `help` and `exit` do something, and `show`, `reset`,
-`run`, `stdout`, `highlight`, `target`, `dirs` and `spans` are named but empty --
+`history`, `targets`, `clear`, `open`, `close`, `help` and `exit` do something, and `show`,
+`reset`, `run`, `stdout`, `highlight`, `dirs` and `spans` are named but empty --
 each is a file in `cmd/cmds/` waiting to be written, and `cmds::assert_does_nothing`
 is the test they share until then.
 

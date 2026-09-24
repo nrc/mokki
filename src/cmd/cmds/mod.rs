@@ -53,7 +53,7 @@ mod show;
 mod sort;
 mod spans;
 mod stdout;
-mod target;
+mod targets;
 
 #[rustfmt::skip]
 pub const COMMANDS: [Command; 20] = [
@@ -67,7 +67,7 @@ pub const COMMANDS: [Command; 20] = [
     Command::fields(),
     Command::highlight(),
     Command::spans(),
-    Command::target(),
+    Command::targets(),
     Command::dirs(),
 
     Command::history(),

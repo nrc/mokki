@@ -181,7 +181,7 @@ fn sort(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
             }
             state.sort = cols.into_iter().map(|(col, _, _)| col).collect();
         }
-        Some(p @ ParsedArgKind::Pair(_)) => {
+        Some(p @ (ParsedArgKind::Pair(_) | ParsedArgKind::Path(_))) => {
             return Err(UserError::Other(format!("Unexpected argument: `{p}`")));
         }
     }

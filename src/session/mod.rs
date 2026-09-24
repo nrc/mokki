@@ -33,6 +33,7 @@ use crate::data::display;
 mod history;
 mod persist;
 mod reload;
+pub mod tree;
 mod view;
 
 pub use history::History;
@@ -644,18 +645,17 @@ impl Session {
         // whatever this side bar has just said: one with no selection -- the
         // help -- would otherwise be drawn with the last one's.
         view.set_sidebar_selection(None);
-        // The state at the newest end of the session rather than the one on
+        // The state at the newest end of the session as well as the one on
         // the screen: a walk through the history is a look back, and the
-        // session's own state is kept in `entry_zero` to come back to -- so
-        // walking must not rewrite the entry the walk started from. Read from
-        // the fields rather than through a method of its own, so that the side
-        // bar can be borrowed out of the view state beside it.
-        let state = self
+        // session's own state is kept in `entry_zero` to come back to. Read
+        // from the fields rather than through a method of its own, so that the
+        // side bar can be borrowed out of the view state beside it.
+        let newest = self
             .entry_zero
             .as_ref()
             .map_or(&self.state, |zero| &zero.state);
         if let Some(side_bar) = self.view_state.side_bar.as_mut() {
-            side_bar.refresh(&self.history, state, view);
+            side_bar.refresh(&self.model, &self.history, newest, &self.state, view);
         }
     }
 
@@ -1088,15 +1088,29 @@ pub trait SidebarController: Send {
     /// there now rather than what was there when it opened. A side bar of
     /// fixed text has nothing to do here.
     ///
-    /// `state` is the state at the newest end of the session, which is what it
-    /// is showing unless the history is being walked: a walk is a look back,
-    /// and what it puts on the screen is a frame's state rather than a new one
-    /// of the session's.
+    /// `newest` is the state at the newest end of the session, and `shown` the
+    /// one on the screen. They are the same unless the history is being
+    /// walked: a walk is a look back, and what it puts on the screen is a
+    /// frame's state rather than a new one of the session's. A side bar about
+    /// the session's history wants the first -- the entry the walk started
+    /// from must not follow the screen -- and one about what is on the screen
+    /// wants the second.
+    ///
+    /// `model` is everything read so far, for a side bar which lists what is
+    /// in the input -- which grows under it as the input is reread.
     ///
     /// The view is here for [`View::set_sidebar_selection`]: a side bar which
     /// has a selection works out where it is from the session, and this is
     /// where it says so.
-    fn refresh(&mut self, _history: &History, _state: &State, _view: &dyn View) {}
+    fn refresh(
+        &mut self,
+        _model: &Model,
+        _history: &History,
+        _newest: &State,
+        _shown: &State,
+        _view: &dyn View,
+    ) {
+    }
 
     /// What the view does with a line of [`display`](Self::display) too wide
     /// for the panel.
@@ -1117,6 +1131,16 @@ pub trait SidebarController: Send {
     /// `Box<dyn SidebarController>`.
     fn takes_focus(&self) -> bool {
         false
+    }
+
+    /// The lines of [`display`](Self::display) drawn picked out, apart from
+    /// the selection: the things in a list which are chosen, where the
+    /// selection is the one the keys are on.
+    ///
+    /// Counted in the lines as written, so it is only for a side bar whose
+    /// lines are cut short rather than wrapped. None by default.
+    fn marked(&self) -> Vec<usize> {
+        Vec::new()
     }
 
     fn title(&self) -> String;

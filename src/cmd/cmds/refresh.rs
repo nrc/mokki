@@ -10,14 +10,8 @@ impl Command {
         Command {
             name: "refresh",
             aliases: &[],
-            help: "Read the input files again from disk.
-
-Everything is read from the start, so a file which has been rewritten or cut short shows
-what it holds now. Does nothing when the input is a command's output.",
+            help: "Re-read all inputs and rebuild all internal data.",
             signature: "refresh",
-            // What is read is not something to walk back through, as for
-            // `open` and `close`: the frames are shown from whatever the
-            // session is reading now.
             historic: false,
             shorthand: crate::cmd::Shorthand::default(),
             exec: refresh,

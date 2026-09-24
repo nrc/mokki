@@ -157,7 +157,7 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
                     .collect::<Result<Vec<Column>, UserError>>()?;
                 state.columns = cols;
             }
-            ParsedArgKind::Pair(_) => {
+            ParsedArgKind::Pair(_) | ParsedArgKind::Path(_) => {
                 return Err(arg.error(format!("Unexpected argument: {arg}")));
             }
         },

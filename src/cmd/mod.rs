@@ -176,7 +176,7 @@ pub(crate) fn column_text(arg: &ParsedArg) -> Option<(String, usize, usize)> {
                 (name.width as usize).max(1),
             ))
         }
-        ParsedArgKind::Group(_) | ParsedArgKind::Pair(..) => None,
+        ParsedArgKind::Group(_) | ParsedArgKind::Pair(..) | ParsedArgKind::Path(_) => None,
     }
 }
 

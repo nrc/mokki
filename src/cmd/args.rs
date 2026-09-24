@@ -29,6 +29,8 @@ pub enum ParsedArgKind {
     /// and the group it was before there were calls. A run of symbols is no
     /// name either, so `!(level)` is still `!` applied to a group.
     Call(Atom, Vec<ParsedArg>),
+    /// Words joined by `::`: `app::db::pool`; see [`Path`].
+    Path(Path),
 }
 
 /// A position or an offset in the line, as an argument or an error stores it.
@@ -137,6 +139,32 @@ impl Pair {
     }
 }
 
+/// Words joined by `::`, typed without quotes: `app::db::pool`.
+///
+/// A module path is what a target is, and quoting one to get it past the `:`
+/// of a pair is a chore; `::` is never the start of a pair's value, so it is
+/// free to mean this instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Path {
+    /// One atom per word, each where it was typed, and none of them quoted.
+    ///
+    /// The last is empty in a path which ends on `::`, which only the end of
+    /// the arguments can leave: that is a path still being typed, and a prefix
+    /// of the ones it could be finished as.
+    pub segments: Vec<Atom>,
+}
+
+impl Path {
+    /// The path as it was typed: the words and the `::` between them.
+    pub fn text(&self) -> String {
+        self.segments
+            .iter()
+            .map(|a| a.text.as_str())
+            .collect::<Vec<_>>()
+            .join("::")
+    }
+}
+
 impl ParsedArgKind {
     /// An atom argument, which is what most of them are.
     ///
@@ -198,6 +226,15 @@ impl ParsedArg {
             // A call is pointed at by its name, which is what an error about
             // one is about; the arguments point at themselves.
             ParsedArgKind::Call(a, _) => Some((a.position as usize, (a.width as usize).max(1))),
+            // From the first word to the end of the last, `::`s and all.
+            ParsedArgKind::Path(p) => {
+                let (first, last) = (p.segments.first()?, p.segments.last()?);
+                let end = last.position as usize + last.width as usize;
+                Some((
+                    first.position as usize,
+                    end.saturating_sub(first.position as usize).max(1),
+                ))
+            }
             ParsedArgKind::Group(_) | ParsedArgKind::Pair(..) => None,
         }
     }
@@ -251,6 +288,7 @@ impl fmt::Display for ParsedArgKind {
                 }
                 f.write_str(")`")
             }
+            ParsedArgKind::Path(p) => write!(f, "path argument: `{}`", shown(&p.text())),
         }
     }
 }
@@ -267,6 +305,7 @@ pub enum Symbol {
     At,
     Not,
     Contains,
+    StartsWith,
     And,
     Or,
     /// A run of symbol characters which spells none of the above, kept as it
@@ -287,6 +326,7 @@ impl fmt::Display for Symbol {
             Symbol::At => "@",
             Symbol::Not => "!",
             Symbol::Contains => ">>",
+            Symbol::StartsWith => ">>>",
             Symbol::And => "&",
             Symbol::Or => "|",
             Symbol::Unknown(s) => s,
@@ -313,6 +353,7 @@ impl FromStr for Symbol {
             "@" => Symbol::At,
             "!" => Symbol::Not,
             ">>" => Symbol::Contains,
+            ">>>" => Symbol::StartsWith,
             "&" => Symbol::And,
             "|" => Symbol::Or,
             _ => Symbol::Unknown(s.to_owned()),
@@ -374,7 +415,7 @@ fn escape_char(c: char, quote: Option<char>) -> Option<char> {
 /// is keeping a newline in an argument from becoming a newline in the message
 /// about it -- which would take the carets drawn above it out of line, and
 /// put half the sentence somewhere the user is not looking.
-pub(super) fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     push_escaped(&mut result, text, None);
     result
@@ -423,6 +464,16 @@ pub(crate) fn shift_positions(args: Vec<ParsedArg>, offset: usize) -> Vec<Parsed
                     },
                     shift_positions(args, offset),
                 ),
+                ParsedArgKind::Path(p) => ParsedArgKind::Path(Path {
+                    segments: p
+                        .segments
+                        .into_iter()
+                        .map(|a| Atom {
+                            position: a.position.saturating_add(narrow(offset)),
+                            ..a
+                        })
+                        .collect(),
+                }),
                 // A pair carries no position to move.
                 p @ ParsedArgKind::Pair(..) => p,
             },
@@ -498,6 +549,12 @@ pub(super) fn parse_args_and_positions(
     // The position one past the last character, for spans which run to the end
     // of the arguments.
     let end = input.chars().count();
+    // For the one place a character is read before it is reached: whether a
+    // `:` is the first half of a `::`.
+    let chars: Vec<char> = input.chars().collect();
+    // Set on the first `:` of a `::`, which reads both: the second is passed
+    // over.
+    let mut skip = false;
 
     // Whether the character being read closes what it ends. Everything the
     // user typed does; the only one which does not is the space added after
@@ -514,6 +571,26 @@ pub(super) fn parse_args_and_positions(
     // them does, except the space this parser adds after the end of the input
     // to finish whatever was still being typed.
     macro_rules! push {
+        (path $p:ident) => {
+            let mut p = $p;
+            let first = p.segments[0].position;
+            // Only the last word is still open: each of the others was
+            // measured as the `::` after it was read.
+            let last = p.segments.last_mut().unwrap();
+            last.width = narrow_width(narrow(index).saturating_sub(last.position));
+            let arg = ParsedArg {
+                kind: ParsedArgKind::Path(p),
+                closed: closes,
+            };
+            match state_stack.last_mut() {
+                Some(ParsedArgKind::Group(v)) => v.push(arg),
+                None => {
+                    positions.push(first as usize);
+                    result.push(arg);
+                }
+                _ => unreachable!(),
+            }
+        };
         (pair $p:ident) => {
             let arg = ParsedArg {
                 kind: ParsedArgKind::Pair($p),
@@ -580,6 +657,10 @@ pub(super) fn parse_args_and_positions(
     for (i, c) in input.chars().chain([' ']).enumerate() {
         closes = i < end;
         index = i;
+        if skip {
+            skip = false;
+            continue;
+        }
 
         // A character behind a backslash is text whatever it would otherwise
         // have been -- the quote which would have closed the argument
@@ -690,6 +771,27 @@ pub(super) fn parse_args_and_positions(
                     s.push(c);
                     state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                 }
+                // A word and a `::` touching it start a path rather than a
+                // pair, which would have nothing to do with the second `:`.
+                // Only a word: a sign or a run of symbols names no module.
+                ':' if chars.get(i + 1) == Some(&':') && s.starts_with(is_word) => {
+                    skip = true;
+                    let first = Atom {
+                        width: narrow_width(narrow(i).saturating_sub(pos)),
+                        text: s,
+                        quoted: false,
+                        position: pos,
+                    };
+                    let next = Atom {
+                        text: String::new(),
+                        quoted: false,
+                        position: narrow(i + 2),
+                        width: 0,
+                    };
+                    state = Some(ParsedArgKind::Path(Path {
+                        segments: vec![first, next],
+                    }));
+                }
                 ':' => {
                     pair_pos = pos;
                     let mut p = Pair::new(s);
@@ -772,6 +874,83 @@ pub(super) fn parse_args_and_positions(
                     .into());
                 }
             },
+            Some(ParsedArgKind::Path(mut p)) => {
+                let last = p.segments.last_mut().unwrap();
+                match c {
+                    c if is_word(c) => {
+                        last.text.push(c);
+                        state = Some(ParsedArgKind::Path(p));
+                    }
+                    // A word of a path is a word as an atom is: `.` carries
+                    // one on but does not start one.
+                    '.' if !last.text.is_empty() => {
+                        last.text.push(c);
+                        state = Some(ParsedArgKind::Path(p));
+                    }
+                    ':' if !last.text.is_empty() && chars.get(i + 1) == Some(&':') => {
+                        skip = true;
+                        last.width = narrow_width(narrow(i).saturating_sub(last.position));
+                        p.segments.push(Atom {
+                            text: String::new(),
+                            quoted: false,
+                            position: narrow(i + 2),
+                            width: 0,
+                        });
+                        state = Some(ParsedArgKind::Path(p));
+                    }
+                    // The end of the arguments, after a `::`: a path still
+                    // being typed; see `Path::segments`.
+                    _ if last.text.is_empty() && !closes => {
+                        push!(path p);
+                        state = None;
+                    }
+                    _ if last.text.is_empty() => {
+                        // At the `::`, which is what wants a word after it.
+                        return Err(InputError::new(
+                            last.position as usize - 2,
+                            2,
+                            format!("Expected a name after `::`, found `{c}`"),
+                        )
+                        .into());
+                    }
+                    c if c.is_whitespace() || c == ',' => {
+                        push!(path p);
+                        state = None;
+                    }
+                    c if is_symbol(c) => {
+                        push!(path p);
+                        state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
+                    }
+                    '\'' | '"' => {
+                        push!(path p);
+                        state = Some(ParsedArgKind::atom(String::new(), true, narrow(i + 1)));
+                        quoted = Some(c);
+                        quote_pos = i;
+                    }
+                    // A path names no call, so the parens which touch it are
+                    // a group of their own, as they are after a pair.
+                    '(' => {
+                        push!(path p);
+                        state_stack.push(ParsedArgKind::Group(Vec::new()));
+                        paren_stack.push(i);
+                        callee_stack.push(None);
+                        state = None;
+                    }
+                    ')' if !state_stack.is_empty() => {
+                        push!(path p);
+                        push!();
+                        state = None;
+                    }
+                    _ => {
+                        return Err(InputError::new(
+                            i,
+                            1,
+                            format!("Unexpected character in arguments: `{c}`"),
+                        )
+                        .into());
+                    }
+                }
+            }
             // Neither is ever what is being read: a group is only ever on
             // the stack, and a call is made out of one as its `)` pops it.
             Some(ParsedArgKind::Group(_) | ParsedArgKind::Call(..)) => unreachable!(),
@@ -961,6 +1140,9 @@ mod tests {
                     ParsedArgKind::Atom(a) => ParsedArgKind::Atom(flat(a)),
                     ParsedArgKind::Group(g) => ParsedArgKind::Group(normalized(g)),
                     ParsedArgKind::Call(a, args) => ParsedArgKind::Call(flat(a), normalized(args)),
+                    ParsedArgKind::Path(p) => ParsedArgKind::Path(Path {
+                        segments: p.segments.into_iter().map(flat).collect(),
+                    }),
                     p @ ParsedArgKind::Pair(..) => p,
                 },
                 closed: true,
@@ -1049,6 +1231,7 @@ mod tests {
             Symbol::At,
             Symbol::Not,
             Symbol::Contains,
+            Symbol::StartsWith,
             Symbol::And,
             Symbol::Or,
             Symbol::Unknown("&&".to_owned()),
@@ -1483,6 +1666,11 @@ mod tests {
                             out.push((a.text.clone(), a.position as usize));
                             walk(args, out);
                         }
+                        ParsedArgKind::Path(p) => {
+                            for a in &p.segments {
+                                out.push((a.text.clone(), a.position as usize));
+                            }
+                        }
                         ParsedArgKind::Pair(..) => {}
                     }
                 }
@@ -1541,6 +1729,11 @@ mod tests {
                         ParsedArgKind::Call(a, args) => {
                             out.push((a.text.clone(), a.position as usize, a.width as usize));
                             walk(args, out);
+                        }
+                        ParsedArgKind::Path(p) => {
+                            for a in &p.segments {
+                                out.push((a.text.clone(), a.position as usize, a.width as usize));
+                            }
                         }
                         ParsedArgKind::Pair(..) => {}
                     }
@@ -1849,5 +2042,112 @@ mod tests {
         for input in [")", "a)", "(a))"] {
             assert!(parse_args(input).is_err(), "{input:?}");
         }
+    }
+
+    fn path(words: &[&str]) -> ParsedArg {
+        ParsedArg::closed(ParsedArgKind::Path(Path {
+            segments: words
+                .iter()
+                .map(|w| Atom {
+                    text: (*w).to_owned(),
+                    quoted: false,
+                    position: 0,
+                    width: 0,
+                })
+                .collect(),
+        }))
+    }
+
+    #[test]
+    fn words_joined_by_double_colons_are_one_path() {
+        assert_eq!(args("a::b"), [path(&["a", "b"])]);
+        assert_eq!(
+            args("app::db::pool x"),
+            [path(&["app", "db", "pool"]), atom("x")]
+        );
+        // A word of a path is a word as an atom's is: `.` and `_` carry it
+        // on, and a digit starts one.
+        assert_eq!(args("a_b::v1.2::3"), [path(&["a_b", "v1.2", "3"])]);
+        assert_eq!(
+            path(&["a", "b", "c"]).to_string(),
+            "path argument: `a::b::c`"
+        );
+    }
+
+    #[test]
+    fn a_path_ends_where_an_atom_would() {
+        assert_eq!(
+            args("target==a::b"),
+            [atom("target"), atom("=="), path(&["a", "b"])]
+        );
+        assert_eq!(
+            args("a::b>>>c"),
+            [path(&["a", "b"]), atom(">>>"), atom("c")]
+        );
+        assert_eq!(args("(a::b)"), [group(vec![path(&["a", "b"])])]);
+        assert_eq!(args("a::b,c"), [path(&["a", "b"]), atom("c")]);
+        assert_eq!(args("a::b'c'"), [path(&["a", "b"]), quoted("c")]);
+        // It names no call: the parens touching it are a group of their own.
+        assert_eq!(args("a::b(c)"), [path(&["a", "b"]), group(vec![atom("c")])]);
+    }
+
+    #[test]
+    fn a_single_colon_is_still_a_pair() {
+        assert_eq!(args("a: b"), [pair("a: b")]);
+        assert_eq!(args("a:b"), [pair("a:b")]);
+        // And quoted, a path is only text.
+        assert_eq!(args("'a::b'"), [quoted("a::b")]);
+    }
+
+    #[test]
+    fn a_path_is_made_of_words_only() {
+        // A sign or a run of symbols names no module, so its `:` is still a
+        // pair's -- whose value then cannot start with a second one.
+        assert!(parse_args("-a::b").is_err());
+        assert!(parse_args("==::b").is_err());
+        assert!(parse_args("::a").is_err());
+        assert!(parse_args("a:::b").is_err());
+        assert!(parse_args("a::b:c").is_err());
+    }
+
+    #[test]
+    fn a_path_ending_on_double_colons_is_only_one_still_being_typed() {
+        // At the end of the arguments it is a path with an empty last word,
+        // and open, as the last argument of a half-typed line is.
+        let parsed = parse_args("x a::").unwrap();
+        assert_eq!(normalized(parsed.clone())[1], path(&["a", ""]));
+        assert!(!parsed[1].closed);
+        // Anywhere else, the `::` is pointed at for the word it is missing.
+        for (input, found) in [("a:: b", " "), ("a::)", ")"), ("a::==", "=")] {
+            let Err(UserError::InputError(error)) = parse_args(input) else {
+                panic!("`{input}` parsed");
+            };
+            assert_eq!(error.span(), (1, 2), "{input}");
+            assert_eq!(
+                error.message(),
+                format!("Expected a name after `::`, found `{found}`")
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_knows_where_it_was_typed() {
+        let parsed = parse_args("  ab::c::de").unwrap();
+        assert_eq!(parsed[0].span(), Some((2, 9)));
+        let ParsedArgKind::Path(p) = &parsed[0].kind else {
+            panic!("a path");
+        };
+        let words: Vec<_> = p
+            .segments
+            .iter()
+            .map(|a| (a.text.as_str(), a.position, a.width))
+            .collect();
+        assert_eq!(words, [("ab", 2, 2), ("c", 6, 1), ("de", 9, 2)]);
+        // Where it starts, for rewriting the argument.
+        let (_, positions) = parse_args_and_positions("x  ab::c").unwrap();
+        assert_eq!(positions, [0, 3]);
+        // And moved along with the rest of the line.
+        let shifted = shift_positions(parsed, 4);
+        assert_eq!(shifted[0].span(), Some((6, 9)));
     }
 }
