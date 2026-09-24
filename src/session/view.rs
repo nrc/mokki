@@ -314,12 +314,24 @@ impl fmt::Display for StatusMessage {
 /// What the view does with a side bar's line which is too wide for the panel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SidebarOverflow {
-    /// Wrap it, with the rest of it indented under the line it carries on.
-    Wrap,
+    /// Wrap it, with the rest of it indented by `indent` columns under the
+    /// line it carries on.
+    Wrap { indent: usize },
     /// Cut it short, ending it with `...` in place of what was dropped. For a
     /// side bar whose lines are a list, where a line wrapped onto the next
     /// would read as an entry of its own.
     Truncate,
+}
+
+impl SidebarOverflow {
+    /// The indent most side bars want on a wrapped line's continuations:
+    /// enough to set one apart from the start of a line, and no more.
+    pub const INDENT: usize = 2;
+
+    /// Wrapping with the usual [`INDENT`](Self::INDENT).
+    pub const WRAP: SidebarOverflow = SidebarOverflow::Wrap {
+        indent: Self::INDENT,
+    };
 }
 
 /// The row of a side bar's text which is shown as selected.

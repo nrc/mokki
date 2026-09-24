@@ -23,8 +23,8 @@ COL: the name of a column.
 +COL: adds a column from the displayed set,
 -COL: removes a column from the displayed set,
 (COL,*): sets the displayed columns.
-If used with no arguments, displays the current set of displayed columns.
 
+If used with no arguments, displays the current set of displayed columns.
 ",
                 available_columns!()
             ),

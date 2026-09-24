@@ -8,7 +8,7 @@ use std::mem;
 
 /// The indent on the continuation lines of a wrapped line, so that they read
 /// as part of the line above rather than as another line of their own.
-const INDENT: &str = "  ";
+const INDENT: usize = 2;
 
 /// Break `text` into lines of at most `width` columns, indenting the
 /// continuations of any line which had to be split.
@@ -17,6 +17,13 @@ const INDENT: &str = "  ";
 /// counts them: one column per character, until wide characters are worth
 /// handling.
 pub(super) fn wrap(text: &str, width: u16) -> String {
+    wrap_with(text, width, INDENT)
+}
+
+/// [`wrap`], with the continuations indented by `indent` columns: a side bar
+/// can line them up with something in the line they carry on, or not indent
+/// them at all.
+pub(super) fn wrap_with(text: &str, width: u16, indent: usize) -> String {
     // Nothing fits in no columns at all, and every rule below would divide
     // that nothing up further.
     if width == 0 {
@@ -25,14 +32,14 @@ pub(super) fn wrap(text: &str, width: u16) -> String {
 
     let mut lines = Vec::new();
     for line in text.split('\n') {
-        wrap_line(line, usize::from(width), &mut lines);
+        wrap_line(line, usize::from(width), indent, &mut lines);
     }
 
     lines.join("\n")
 }
 
 /// Wrap one line, pushing the lines it becomes onto `out`.
-fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
+fn wrap_line(line: &str, width: usize, indent: usize, out: &mut Vec<String>) {
     // A line which fits is passed on as it stands, with nothing to decide.
     if line.chars().count() <= width {
         out.push(line.to_owned());
@@ -41,11 +48,7 @@ fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
 
     // The indent has to leave room for a character after it, so a panel as
     // narrow as the indent goes without one.
-    let indent = if width > INDENT.chars().count() {
-        INDENT
-    } else {
-        ""
-    };
+    let indent = if width > indent { indent } else { 0 };
 
     let before = out.len();
     let mut current = String::new();
@@ -98,8 +101,8 @@ fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
             if !current.is_empty() {
                 out.push(mem::take(&mut current));
             }
-            current.push_str(indent);
-            len = indent.chars().count();
+            current.extend(std::iter::repeat_n(' ', indent));
+            len = indent;
             started = false;
             gap = "";
         }
@@ -268,6 +271,22 @@ mod tests {
         assert_eq!(wrap("abcd", 2), "ab\ncd");
         // The first width with room for the indent and a character after it.
         assert_eq!(wrap("abcd", 3), "abc\n  d");
+    }
+
+    #[test]
+    fn the_continuations_take_the_indent_they_are_given() {
+        // The help list lines them up with the descriptions, a column in from
+        // the command names, and a page of help does not indent them at all.
+        assert_eq!(wrap_with("`a` one two", 7, 4), "`a` one\n    two");
+        assert_eq!(wrap_with("aaa bbb ccc", 7, 0), "aaa bbb\nccc");
+    }
+
+    #[test]
+    fn an_indent_which_leaves_no_room_is_dropped() {
+        // A wide indent meets a narrow panel sooner than the usual one does,
+        // and the same rule holds: a character has to fit after it.
+        assert_eq!(wrap_with("ab cde", 4, 4), "ab\ncde");
+        assert_eq!(wrap_with("ab cde", 5, 4), "ab\n    c\n    d\n    e");
     }
 
     #[test]

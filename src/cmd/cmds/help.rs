@@ -64,12 +64,14 @@ fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserErro
                     text.push_str("`\n");
                 }
             }
-            help_sidebar(text)
+            // Not indented: the page is prose, and a continuation of it is
+            // not set apart from the line it carries on.
+            help_sidebar(text).with_indent(0)
         }
         Some(a) => {
             return Err(a.error(format!("Expected command name: found {a}")));
         }
-        None => help_sidebar(HELP_TEXT.clone()),
+        None => help_sidebar(HELP_TEXT.clone()).with_indent(DESCRIPTION_COLUMN),
     };
     view.show_sidebar(Box::new(sidebar));
 
@@ -88,6 +90,15 @@ fn help_sidebar(text: String) -> TextSidebar {
     TextSidebar::new("help", "Help".to_owned(), text)
 }
 
+/// How wide a command's name is padded to in the list of commands, so that
+/// the descriptions after them line up.
+const NAME_WIDTH: usize = 10;
+
+/// The column the descriptions in the list of commands start at: the padded
+/// name and the backticks around it. A description which wraps is indented to
+/// here, so it carries on under itself rather than under the names.
+const DESCRIPTION_COLUMN: usize = NAME_WIDTH + 2;
+
 fn help_msg() -> String {
     let mut result = "Use `ctrl + tab` to cycle focus between panels.\n\nUse `tab` for autocomplete.\n\nUse `shift` + `up`/`down` to browse history.\n\nCommands:\n\n".to_owned();
     for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
@@ -95,7 +106,7 @@ fn help_msg() -> String {
         result.push_str(c.name);
         result.push('`');
         if let Some(summary) = c.help.lines().next() {
-            for _ in 0..10usize.saturating_sub(c.name.len()) {
+            for _ in 0..NAME_WIDTH.saturating_sub(c.name.len()) {
                 result.push(' ');
             }
             result.push_str(summary);
@@ -119,7 +130,9 @@ mod tests {
         cmd::cmds::exec_args,
         data::model::Model,
         input::InputSource,
-        session::{Key, KeyPress, Scroll, Session, SidebarController, View, ViewState},
+        session::{
+            Key, KeyPress, Scroll, Session, SidebarController, SidebarOverflow, View, ViewState,
+        },
     };
 
     /// A view which records what the side bar asks it to scroll, so that a
@@ -226,6 +239,33 @@ mod tests {
         assert_eq!(press(Key::Char('j')), []);
         assert_eq!(press(Key::Enter), []);
         assert_eq!(press(Key::Home), []);
+    }
+
+    #[test]
+    fn a_wrapped_description_in_the_list_carries_on_under_itself() {
+        // Under the names it would read as a command of its own.
+        let view = exec_args(&Command::help(), "").unwrap().view_state;
+        let sidebar = view.side_bar.as_ref().expect("the side bar it opens");
+        let summary = Command::filter().help.lines().next().unwrap();
+        let text = sidebar.display();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("`filter`"))
+            .expect("`filter` is listed");
+        assert_eq!(
+            sidebar.overflow(),
+            SidebarOverflow::Wrap {
+                indent: line.find(summary).expect("the summary is on its line"),
+            },
+            "{line:?}"
+        );
+    }
+
+    #[test]
+    fn a_detailed_page_wraps_without_an_indent() {
+        let view = exec_args(&Command::help(), "filter").unwrap().view_state;
+        let sidebar = view.side_bar.as_ref().expect("the side bar it opens");
+        assert_eq!(sidebar.overflow(), SidebarOverflow::Wrap { indent: 0 });
     }
 
     #[test]

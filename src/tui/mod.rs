@@ -55,7 +55,7 @@ mod wrap;
 
 use prompt::{Action, Prompt};
 use screen::{Screen, panel_block, panel_title};
-use wrap::{truncate, wrap};
+use wrap::{truncate, wrap_with};
 
 /// The columns left blank between one table column and the next.
 const COLUMN_GAP: u16 = 2;
@@ -562,7 +562,7 @@ impl Tui {
                 panel_block().title(panel_title(&side_bar.title, self.focus == Focus::Side));
             let inner = block.inner(area);
             let text = match side_bar.overflow {
-                SidebarOverflow::Wrap => wrap(&side_bar.text, inner.width),
+                SidebarOverflow::Wrap { indent } => wrap_with(&side_bar.text, inner.width, indent),
                 SidebarOverflow::Truncate => truncate(&side_bar.text, inner.width),
             };
             let lines = text.lines().count();
@@ -1117,7 +1117,7 @@ mod tests {
             if self.listing.is_some() {
                 SidebarOverflow::Truncate
             } else {
-                SidebarOverflow::Wrap
+                SidebarOverflow::WRAP
             }
         }
 
@@ -2289,7 +2289,7 @@ mod tests {
             Some(SideBar {
                 title: "help".to_owned(),
                 text: "the help text".to_owned(),
-                overflow: SidebarOverflow::Wrap,
+                overflow: SidebarOverflow::WRAP,
                 marked: Vec::new(),
             })
         );
@@ -3107,7 +3107,7 @@ mod tests {
             // Longer than the panel is wide, so the title is squeezed too.
             title: "a long side bar title".to_owned(),
             text: "side bar text".to_owned(),
-            overflow: SidebarOverflow::Wrap,
+            overflow: SidebarOverflow::WRAP,
             marked: vec![0],
         };
         // Both ways of fitting the text, and the panel pinned to the end of a

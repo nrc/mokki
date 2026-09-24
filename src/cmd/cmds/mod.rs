@@ -9,7 +9,9 @@ use crate::{
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Key, KeyPress, Scroll, Session, SidebarController, View},
+    session::{
+        Completion, Key, KeyPress, Scroll, Session, SidebarController, SidebarOverflow, View,
+    },
 };
 
 /// The list of columns at the foot of the help of every command which takes a
@@ -67,6 +69,7 @@ pub const COMMANDS: [Command; 20] = [
     Command::columns(),
     Command::fields(),
     Command::highlight(),
+
     Command::spans(),
     Command::targets(),
     Command::dirs(),
@@ -88,7 +91,8 @@ pub const COMMANDS: [Command; 20] = [
 #[rustfmt::skip]
 pub const CMD_HELP_BREAKS: [bool; 20] = [
     false, true,
-    false, false, false, false, false, false, false, false, true,
+    false, false, false, false, false, true,
+    false, false, true,
     false, false, false, true,
     false, false, false, false, false,
 ];
@@ -104,6 +108,8 @@ pub struct TextSidebar {
     command: &'static str,
     title: String,
     text: String,
+    /// How far a wrapped line's continuations are indented.
+    indent: usize,
 }
 
 impl TextSidebar {
@@ -112,7 +118,14 @@ impl TextSidebar {
             command,
             title,
             text,
+            indent: SidebarOverflow::INDENT,
         }
+    }
+
+    /// Indent a wrapped line's continuations by `indent` columns rather than
+    /// the usual amount.
+    pub(super) fn with_indent(self, indent: usize) -> TextSidebar {
+        TextSidebar { indent, ..self }
     }
 }
 
@@ -127,6 +140,12 @@ impl SidebarController for TextSidebar {
 
     fn display(&self) -> String {
         self.text.clone()
+    }
+
+    fn overflow(&self) -> SidebarOverflow {
+        SidebarOverflow::Wrap {
+            indent: self.indent,
+        }
     }
 
     fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {

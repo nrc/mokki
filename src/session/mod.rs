@@ -1115,7 +1115,7 @@ pub trait SidebarController: Send {
     /// What the view does with a line of [`display`](Self::display) too wide
     /// for the panel.
     fn overflow(&self) -> SidebarOverflow {
-        SidebarOverflow::Wrap
+        SidebarOverflow::WRAP
     }
 
     /// Whether opening this side bar moves the focus onto it.
