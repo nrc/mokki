@@ -54,9 +54,9 @@ fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserErro
             // could be -- is moved along to where it was typed.
             let cmd = lookup_cmd(n).map_err(|e| e.shift(*position as usize))?;
             let mut text = format!("`{}`:\n\n> ", cmd.name);
-            text.push_str(&cmd.signature);
+            text.push_str(cmd.signature);
             text.push_str("\n\n");
-            text.push_str(&cmd.help);
+            text.push_str(cmd.help);
             if !cmd.aliases.is_empty() {
                 text.push_str("\n\nAliases:\n");
                 for a in cmd.aliases {

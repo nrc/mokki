@@ -72,7 +72,7 @@ pub fn start_reloader(
             locked.view_state.status.message = StatusMessage::Error(error.to_string());
         }
 
-        let mut reloader = Reloader::new(Arc::downgrade(&session), waker);
+        let mut reloader = Reloader::new(Arc::downgrade(session), waker);
 
         if let Some((watcher, changes)) = watch
             && let Some(input) = input
