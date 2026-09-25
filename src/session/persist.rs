@@ -256,6 +256,7 @@ mod tests {
             )),
             sort_filters: vec![Column::Span],
             search: Some("boom".to_owned()),
+            highlight: Some("bang".to_owned()),
         }
     }
 

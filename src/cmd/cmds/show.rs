@@ -139,6 +139,7 @@ mod tests {
             ),
             sort_filters: vec![Column::Span],
             search: Some("it's".to_owned()),
+            highlight: Some("fail".to_owned()),
         }
     }
 
@@ -213,7 +214,8 @@ mod tests {
             "Filter: level >= \"warn\"\n\
              Search: \"it's\"\n\
              Sort order: -level, span!\n\
-             Columns: message, level"
+             Columns: message, level\n\
+             Highlight: \"fail\""
         );
     }
 

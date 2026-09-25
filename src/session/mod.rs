@@ -1144,6 +1144,9 @@ pub struct State {
     /// [`State::filter_predicate`] and narrow the table as one.
     pub sort_filters: Vec<Column>,
     pub search: Option<String>,
+    /// A term drawn in bold wherever it is found, as the search term is, but
+    /// which leaves every event in the table.
+    pub highlight: Option<String>,
 }
 
 impl State {
@@ -1197,6 +1200,7 @@ impl Default for State {
             filter: None,
             sort_filters: Vec::new(),
             search: None,
+            highlight: None,
         }
     }
 }

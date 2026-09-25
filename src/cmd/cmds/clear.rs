@@ -52,6 +52,7 @@ mod tests {
             filter: None,
             sort_filters: vec![Column::Span],
             search: Some("warn".to_owned()),
+            highlight: Some("fail".to_owned()),
         };
         exec(&mut session, &Command::clear(), args)?;
         Ok(session)

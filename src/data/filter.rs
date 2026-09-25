@@ -14,7 +14,9 @@ use crate::{
     session::State,
 };
 
-/// Whether an event is drawn.
+/// Whether an event is drawn, and if it is, where the search and highlighted
+/// terms were found in it: `None` for an event left out, and no places at all
+/// for one shown with no term to find in it.
 ///
 /// The filter, the columns a `sort` line required and the search term narrow
 /// the table for reasons of their own, so an event has to pass all of them
@@ -23,11 +25,11 @@ use crate::{
 /// The filter and the required columns are read one after the other rather
 /// than as the one predicate [`State::filter_predicate`] puts them into: this
 /// runs for every event, and that builds a predicate to do it.
-pub(super) fn shown(model: &Model, event: &Event, state: &State) -> bool {
+pub(super) fn shown(model: &Model, event: &Event, state: &State) -> Option<Vec<Found>> {
     if let Some(predicate) = &state.filter
         && !matches(model, event, predicate)
     {
-        return false;
+        return None;
     }
 
     // A required column is the atomic-column test written out: the event has
@@ -37,39 +39,50 @@ pub(super) fn shown(model: &Model, event: &Event, state: &State) -> bool {
         .iter()
         .any(|c| c.value(event, model).is_none())
     {
-        return false;
+        return None;
     }
 
-    match &state.search {
+    let mut found = match &state.search {
         // A term of no text is in every event and nowhere in particular, so
         // there is nothing to find and nothing to leave out.
-        Some(term) if term.is_empty() => true,
-        Some(term) => !find_text(model, event, term).is_empty(),
-        None => true,
+        Some(term) if term.is_empty() => Vec::new(),
+        Some(term) => {
+            let found = find_text(model, event, term);
+            if found.is_empty() {
+                return None;
+            }
+            found
+        }
+        None => Vec::new(),
+    };
+
+    // Only marked: a highlighted term leaves every event where it was.
+    if let Some(term) = &state.highlight {
+        found.extend(find_text(model, event, term));
     }
+    Some(found)
 }
 
-/// Where a search term was found in an event.
-///
-/// Nothing reads this yet -- [`shown`] asks only whether the list is empty --
-/// so it is carried rather than used: where the term is, is what a mark drawn
-/// under it in the table will be placed from, and here is where it is known.
+/// Where a search or highlighted term was found in an event, which is where
+/// the table draws it in bold.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code, reason = "kept for highlighting")]
 pub(super) struct Found {
     /// The column whose text holds the term.
     pub column: Column,
     /// Where the term starts in that column's text, counted in characters
     /// rather than bytes so that it lines up with the cell as it is drawn.
     pub position: usize,
+    /// How long the term is, in characters: the search and highlighted terms
+    /// are found in one event, so a place has to say which of them it is.
+    pub length: usize,
 }
 
 /// Every place `term` is found in an event, which is what `search` keeps an
-/// event for.
+/// event for and what `highlight` marks in it.
 ///
 /// Every one of them rather than the first: a term can be in more than one
 /// column, and more than once in one of them, and every one of those is
-/// somewhere a mark will have to go.
+/// drawn in bold.
 ///
 /// A column is read as the text it is drawn with, as `>>` reads it, so
 /// `09:00` finds an hour of events. Every column is searched, not only the
@@ -88,6 +101,7 @@ fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
         return Vec::new();
     }
 
+    let length = term.chars().count();
     let mut found = Vec::new();
     for column in &Column::ALL {
         let Some(value) = column.value(event, model) else {
@@ -97,6 +111,7 @@ fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
         found.extend(occurrences(&text, term).map(|position| Found {
             column: column.clone(),
             position,
+            length,
         }));
     }
 
@@ -110,6 +125,7 @@ fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
             found.extend(occurrences(&text, term).map(|position| Found {
                 column: Column::Field(name.clone()),
                 position,
+                length,
             }));
         }
     }
@@ -371,6 +387,7 @@ mod tests {
             }),
             sort_filters: required.to_vec(),
             search: search.map(str::to_owned),
+            highlight: None,
         }
     }
 
@@ -575,6 +592,7 @@ mod tests {
             filter: Some(Predicate::parse(&args, &Model::new()).unwrap()),
             sort_filters: Vec::new(),
             search: None,
+            highlight: None,
         };
         let Data::Table(table) = Cache::new().render(&model, &state) else {
             panic!("not a table");
@@ -817,8 +835,7 @@ mod tests {
 
     #[test]
     fn a_search_says_where_it_found_the_term() {
-        // Nothing reads this yet; it is kept for the mark which will be drawn
-        // under the term in the table.
+        // Where the term is drawn in bold in the table.
         assert_eq!(found(WITH_FIELDS, "demo"), [(Column::Target, 0)]);
         assert_eq!(
             found(WITH_FIELDS, "/api/users"),
@@ -844,7 +861,7 @@ mod tests {
     #[test]
     fn a_search_finds_every_occurrence_and_not_only_the_first() {
         // Twice in one column, and in more than one column, all of them
-        // somewhere a mark will have to go.
+        // drawn in bold.
         const REPEATED: &str =
             r#"{"level":"INFO","fields":{"message":"ab ab","tag":"ab"},"target":"ab"}"#;
         assert_eq!(

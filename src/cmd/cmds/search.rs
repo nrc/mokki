@@ -14,27 +14,7 @@ use crate::{
 impl Command {
     pub const fn search() -> Self {
         fn search(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-            let state = &mut session.state;
-            state.search = match args.as_slice() {
-                [] => None,
-                [
-                    ParsedArg {
-                        kind: ParsedArgKind::Atom(Atom { text: term, .. }),
-                        ..
-                    },
-                ] => Some(term.clone()),
-                [arg] => {
-                    return Err(arg.error(format!(
-                        "Unexpected argument: `{arg}`, expected a search term"
-                    )));
-                }
-                _ => {
-                    return Err(UserError::Other(
-                        "Expected a single search term: quote a term with spaces in it".to_owned(),
-                    ));
-                }
-            };
-
+            session.state.search = term(&args, "search term")?;
             Ok(())
         }
 
@@ -71,7 +51,26 @@ Backtick (`) is a shorthand for search. The rest of the input is treated as the 
     }
 }
 
-fn complete_arg(
+/// The one term a line names, or none for a line with no argument, which is
+/// how `search` and `highlight` are cleared. `what` is the term as an error
+/// names it.
+pub(super) fn term(args: &[ParsedArg], what: &str) -> Result<Option<String>, UserError> {
+    match args {
+        [] => Ok(None),
+        [
+            ParsedArg {
+                kind: ParsedArgKind::Atom(Atom { text: term, .. }),
+                ..
+            },
+        ] => Ok(Some(term.clone())),
+        [arg] => Err(arg.error(format!("Unexpected argument: `{arg}`, expected a {what}"))),
+        _ => Err(UserError::Other(format!(
+            "Expected a single {what}: quote a term with spaces in it"
+        ))),
+    }
+}
+
+pub(super) fn complete_arg(
     _model: &Model,
     _input: &InputSource,
     _before: &[ParsedArg],

@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
     hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
     sync::Arc,
 };
 
@@ -9,7 +10,7 @@ use jiff::Timestamp;
 use crate::{
     cmd::Column,
     data::{
-        filter::shown,
+        filter::{Found, shown},
         json::Level,
         model::{Event, Model, Thread, Value},
     },
@@ -126,6 +127,10 @@ fn hash(model: &Model, state: &State) -> u64 {
 pub struct Table {
     pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// Where the search term is in each row, as the index of a column and the
+    /// characters of its cell the term covers. A row for each of `rows`, or
+    /// none at all for a table which marks nothing.
+    pub found: Vec<Vec<(usize, Range<usize>)>>,
 }
 
 /// Draw a model as the state says to: the columns it asks for, in the order it
@@ -136,21 +141,46 @@ pub struct Table {
 /// table with no rows, since there is nothing yet to put headings over.
 fn render(model: &Model, state: &State) -> Data {
     let (columns, sort) = columns_to_read(state);
-    let mut rows: Vec<Vec<Option<ColumnValue>>> = model
+    let mut rows: Vec<(Vec<Option<ColumnValue>>, Vec<Found>)> = model
         .events()
         .iter()
-        .filter(|e| shown(model, e, state))
-        .map(|e| columns.iter().map(|c| c.value(e, model)).collect())
+        .filter_map(|e| {
+            let found = shown(model, e, state)?;
+            Some((columns.iter().map(|c| c.value(e, model)).collect(), found))
+        })
         .collect();
-    rows.sort_by(|a, b| compare_rows(a, b, &sort));
+    rows.sort_by(|(a, _), (b, _)| compare_rows(a, b, &sort));
+
+    let (rows, found) = rows
+        .into_iter()
+        .map(|(values, found)| {
+            (
+                stringify_row(values, &state.columns),
+                found_cells(found, &state.columns),
+            )
+        })
+        .unzip();
 
     Data::Table(Arc::new(Table {
         headers: headers(state),
-        rows: rows
-            .into_iter()
-            .map(|row| stringify_row(row, &state.columns))
-            .collect(),
+        rows,
+        found,
     }))
+}
+
+/// Where in a row's cells the search and highlighted terms were found.
+///
+/// A place in a column which is not on show has no cell to be drawn in, and
+/// is dropped: the term was found there, which is why the row is shown, but
+/// there is nothing on the screen to mark.
+fn found_cells(found: Vec<Found>, columns: &[Column]) -> Vec<(usize, Range<usize>)> {
+    found
+        .into_iter()
+        .filter_map(|f| {
+            let column = columns.iter().position(|c| *c == f.column)?;
+            Some((column, f.position..f.position + f.length))
+        })
+        .collect()
 }
 
 /// The heading over each displayed column.
@@ -450,6 +480,7 @@ mod tests {
             filter: None,
             sort_filters: Vec::new(),
             search: None,
+            highlight: None,
         };
         match Cache::new().render(model, &state) {
             Data::Table(table) => table,
@@ -913,5 +944,96 @@ mod tests {
             Data::None
         ));
         assert!(cache.entries.is_empty());
+    }
+
+    /// The table a search renders to, showing `columns` in message order.
+    fn searched(model: &Model, columns: &[Column], term: &str) -> Arc<Table> {
+        let state = State {
+            columns: columns.to_vec(),
+            sort: vec![(Column::Message, Order::Ascending)],
+            filter: None,
+            sort_filters: Vec::new(),
+            highlight: None,
+            search: Some(term.to_owned()),
+        };
+        match Cache::new().render(model, &state) {
+            Data::Table(table) => table,
+            other => panic!("not a table: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn where_the_term_was_found_moves_with_its_row() {
+        // Read in one order and drawn in another, so a mark left where its
+        // event was read would land on the wrong row.
+        const LATER: &str = r#"{"level":"INFO","fields":{"message":"z ab ab"}}"#;
+        const EARLIER: &str = r#"{"level":"INFO","fields":{"message":"ab"}}"#;
+        let model = Model::from_lines([LATER, EARLIER]);
+        let table = searched(&model, &[Column::Level, Column::Message], "ab");
+
+        assert_eq!(table.rows[0][1], "ab");
+        assert_eq!(table.found, [vec![(1, 0..2)], vec![(1, 2..4), (1, 5..7)]]);
+    }
+
+    #[test]
+    fn where_the_term_was_found_is_counted_in_characters() {
+        // A cell is drawn a character to a column, so a byte offset would put
+        // the mark after an accent somewhere to the right of the term.
+        const ACCENTED: &str = r#"{"level":"INFO","fields":{"message":"déjà vu"}}"#;
+        let model = Model::from_lines([ACCENTED]);
+        let table = searched(&model, &[Column::Message], "vu");
+
+        assert_eq!(table.found, [vec![(0, 5..7)]]);
+    }
+
+    #[test]
+    fn a_highlighted_term_is_marked_without_leaving_any_row_out() {
+        // Marked as a search term is, and beside it -- the two are different
+        // lengths, so each place has to carry its own.
+        const HAS_BOTH: &str = r#"{"level":"INFO","fields":{"message":"ab cde"}}"#;
+        const HAS_ONE: &str = r#"{"level":"INFO","fields":{"message":"ab"}}"#;
+        let model = Model::from_lines([HAS_BOTH, HAS_ONE]);
+        let highlighted = |search: Option<&str>| {
+            let state = State {
+                columns: vec![Column::Message],
+                sort: vec![(Column::Message, Order::Ascending)],
+                highlight: Some("cde".to_owned()),
+                search: search.map(str::to_owned),
+                ..State::default()
+            };
+            match Cache::new().render(&model, &state) {
+                Data::Table(table) => table,
+                other => panic!("not a table: {other:?}"),
+            }
+        };
+
+        let table = highlighted(None);
+        assert_eq!(column(&table), ["ab", "ab cde"]);
+        assert_eq!(table.found, [vec![], vec![(0, 3..6)]]);
+
+        let table = highlighted(Some("ab"));
+        assert_eq!(column(&table), ["ab", "ab cde"]);
+        assert_eq!(table.found, [vec![(0, 0..2)], vec![(0, 0..2), (0, 3..6)]]);
+
+        // The search still narrows the table, and the highlight does not
+        // widen it again.
+        let table = highlighted(Some("cde"));
+        assert_eq!(column(&table), ["ab cde"]);
+    }
+
+    #[test]
+    fn a_term_found_only_off_the_screen_marks_nothing() {
+        // The row is shown because its target holds the term, but the target
+        // is not a column on show, and a field of the same text as the
+        // message is not the message's column.
+        const EVENT: &str = r#"{"level":"INFO","fields":{"message":"plain"},"target":"demo::db"}"#;
+        let model = Model::from_lines([EVENT]);
+
+        let table = searched(&model, &[Column::Message], "db");
+        assert_eq!(column(&table), ["plain"]);
+        assert_eq!(table.found, [Vec::new()]);
+
+        let table = searched(&model, &[Column::Message], "plain");
+        assert_eq!(table.found, [vec![(0, 0..5)]]);
     }
 }

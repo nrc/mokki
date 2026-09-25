@@ -257,26 +257,6 @@ fn exec_args(command: &Command, args: &str) -> Result<Session, UserError> {
     Ok(session)
 }
 
-/// Run a command which is not written yet, and check that it really does
-/// nothing: a name which is taken but blows up when it is typed would be worse
-/// than no name at all.
-///
-/// Here rather than in each of their files, since every one of them is checked
-/// the same way -- and it goes when the last of them is written.
-#[cfg(test)]
-fn assert_does_nothing(command: &Command) {
-    use crate::session::State;
-
-    let name = command.name;
-    let mut session = session();
-    exec(&mut session, command, "").unwrap();
-    let (state, view) = (session.state, session.view_state);
-
-    assert_eq!(state, State::default(), "{name}");
-    assert!(view.side_bar.is_none(), "{name}");
-    assert!(!view.terminate, "{name}");
-}
-
 fn no_args_complete(
     _model: &Model,
     _input: &InputSource,

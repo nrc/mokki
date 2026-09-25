@@ -39,7 +39,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Margin, Rect};
 use ratatui::style::Stylize;
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
 };
@@ -680,10 +680,14 @@ impl Tui {
 
         let widths = column_widths(table, inner.width).map(Constraint::Length);
         let header = Row::new(table.headers.iter().map(String::as_str)).bold();
-        let rows = table
-            .rows
-            .iter()
-            .map(|row| Row::new(row.iter().map(String::as_str)));
+        let rows = table.rows.iter().enumerate().map(|(i, row)| {
+            let found = table.found.get(i).map_or(&[][..], Vec::as_slice);
+            Row::new(
+                row.iter()
+                    .enumerate()
+                    .map(|(column, cell)| found_cell(cell, column, found)),
+            )
+        });
 
         let mut state = TableState::new().with_offset(offset);
         frame.render_stateful_widget(
@@ -971,8 +975,26 @@ fn highlighted(
         .collect()
 }
 
-/// One line of the side panel with the columns in `reversed` reversed and the
-/// ones in `bold` bold, each run of characters styled alike its own span.
+/// A cell of the main panel's table, with the search term in bold wherever
+/// `found` says it is in this column.
+///
+/// Cut at its first line break, as a row a line tall would draw it anyway:
+/// a break left in the middle of a line of spans is not a break at all, and
+/// the text after it would be drawn on the end of the first line.
+fn found_cell<'a>(cell: &'a str, column: usize, found: &[(usize, Range<usize>)]) -> Text<'a> {
+    let bold: Vec<Range<usize>> = found
+        .iter()
+        .filter(|(at, _)| *at == column)
+        .map(|(_, range)| range.clone())
+        .collect();
+    match bold.is_empty() {
+        true => Text::raw(cell),
+        false => styled_line(cell.lines().next().unwrap_or(""), None, &bold).into(),
+    }
+}
+
+/// One line with the columns in `reversed` reversed and the ones in `bold`
+/// bold, each run of characters styled alike its own span.
 fn styled_line(
     line: &str,
     reversed: Option<&Range<usize>>,
@@ -1383,6 +1405,7 @@ mod tests {
                 .iter()
                 .map(|row| row.iter().map(|c| (*c).to_owned()).collect())
                 .collect(),
+            found: Vec::new(),
         }))
     }
 
@@ -1393,6 +1416,7 @@ mod tests {
         Data::Table(Arc::new(display::Table {
             headers: vec!["head".to_owned()],
             rows,
+            found: Vec::new(),
         }))
     }
 
@@ -2272,6 +2296,72 @@ mod tests {
             tui.handle_event(press(KeyCode::Down));
         }
         assert_eq!(side_panel(&tui, 40, 18), ["three", "four", "five", "six"]);
+    }
+
+    /// The bold runs of each line of the screen which has any, the header's
+    /// among them.
+    fn bold_runs(tui: &Tui, width: u16, height: u16) -> Vec<Vec<String>> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| tui.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let mut runs = Vec::new();
+                let mut run = String::new();
+                for x in 0..width {
+                    let cell = &buffer[(x, y)];
+                    if cell.modifier.contains(Modifier::BOLD) {
+                        run.push_str(cell.symbol());
+                    } else if !run.is_empty() {
+                        runs.push(std::mem::take(&mut run));
+                    }
+                }
+                if !run.is_empty() {
+                    runs.push(run);
+                }
+                runs
+            })
+            .filter(|runs: &Vec<String>| !runs.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn the_search_term_is_drawn_bold_where_it_was_found() {
+        // Every place in a row, each in the column it was found in, and a cell
+        // cut short by its column keeps what is left of a mark.
+        let (tui, session) = bound();
+        let content = Data::Table(Arc::new(display::Table {
+            headers: vec!["h".to_owned(), "message".to_owned()],
+            rows: vec![
+                vec!["x".to_owned(), "ab and ab".to_owned()],
+                vec!["ab".to_owned(), "none".to_owned()],
+                vec!["x".to_owned(), "plain".to_owned()],
+            ],
+            found: vec![vec![(1, 0..2), (1, 7..9)], vec![(0, 0..2)], Vec::new()],
+        }));
+        show_content(&tui, &session, content);
+
+        // The header is bold whatever was searched for, and the row with
+        // nothing found in it has nothing in bold.
+        let runs = bold_runs(&tui, 60, 20);
+        assert_eq!(runs[1..], [vec!["ab", "ab"], vec!["ab"]]);
+    }
+
+    #[test]
+    fn a_marked_cell_is_cut_at_its_first_line_break() {
+        // A row is a line tall, so the text after the break would be run on
+        // to the end of the first line if it were drawn at all.
+        let (tui, session) = bound();
+        let content = Data::Table(Arc::new(display::Table {
+            headers: vec!["message".to_owned()],
+            rows: vec![vec!["ab\nafter".to_owned()]],
+            found: vec![vec![(0, 0..2)]],
+        }));
+        show_content(&tui, &session, content);
+
+        let screen = drawn(&tui, 60, 20);
+        assert!(!screen.contains("after"), "{screen}");
+        assert_eq!(bold_runs(&tui, 60, 20)[1], ["ab"]);
     }
 
     #[test]

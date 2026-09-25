@@ -105,11 +105,9 @@ Worth knowing before touching the side panel:
 
 ## Current state
 
-The line is read, parsed, dispatched and drawn: `filter`, `search`, `sort`, `columns`,
-`fields`, `history`, `navigate`, `clear`, `show`, `reset`, `open`, `close`,
-`refresh`, `run`, `stdout`, `help` and `exit` do something, and `highlight` is named but
-empty -- a file in `cmd/cmds/` waiting to be written, with `cmds::assert_does_nothing` as
-its test until then.
+The line is read, parsed, dispatched and drawn: `filter`, `search`, `highlight`, `sort`,
+`columns`, `fields`, `history`, `navigate`, `clear`, `show`, `reset`, `open`, `close`,
+`refresh`, `run`, `stdout`, `help` and `exit` all do something.
 
 `cargo build` prints two `unexpected cfg` warnings, which come from the `errare` derive
 rather than from this crate.
