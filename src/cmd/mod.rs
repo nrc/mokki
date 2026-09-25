@@ -383,8 +383,14 @@ fn squeeze(text: &str) -> String {
 pub type CmdFn = fn(&mut Session, Vec<ParsedArg>) -> Result<(), UserError>;
 
 /// What a command offers for an argument being typed: given the model and the
-/// input, which argument it is, and what has been typed of it.
-pub type CompleteFn = fn(&Model, &InputSource, usize, Option<&ParsedArg>) -> Completion;
+/// input, the arguments before it, which argument it is, and what has been
+/// typed of it.
+///
+/// The arguments before it are there for a command whose first argument says
+/// what the rest are -- `navigate spans` is finished with a span, and
+/// `navigate targets` with a target.
+pub type CompleteFn =
+    fn(&Model, &InputSource, &[ParsedArg], usize, Option<&ParsedArg>) -> Completion;
 
 pub struct Command {
     name: &'static str,
@@ -629,7 +635,8 @@ impl Command {
             }
         };
 
-        match (self.complete_arg)(model, source, index, arg) {
+        let before = &parsed.args[..index];
+        match (self.complete_arg)(model, source, before, index, arg) {
             Completion::None => Completion::None,
             Completion::Suggestions(s) => {
                 result.extend(s.into_iter().map(|a| format!("{prefix}{a}")));

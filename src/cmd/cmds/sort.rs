@@ -47,6 +47,7 @@ Use `!` after a column name to filter out rows where the column is missing.
 fn complete_arg(
     model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {

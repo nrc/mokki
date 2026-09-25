@@ -114,6 +114,7 @@ Starting the predicate with `&=` or `|=` adds it to the filter already set rathe
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {

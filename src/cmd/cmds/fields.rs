@@ -49,19 +49,18 @@ const EVENT: &str = "event";
 /// The name of an argument, or nothing but the shape of one: `event` after
 /// `by`, if that is how the argument starts, and the placeholder for the
 /// filter in an empty first place.
-///
-/// Whether the argument before was `by` is not something a completion is
-/// told, so `event` is offered to any argument after the first which starts
-/// it -- which anywhere but after `by` is an error either way.
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
     match arg.map(|a| &a.kind) {
         Some(ParsedArgKind::Atom(a))
-            if index > 0 && !a.quoted && EVENT.starts_with(a.text.as_str()) =>
+            if before.last().and_then(unquoted) == Some(BY)
+                && !a.quoted
+                && EVENT.starts_with(a.text.as_str()) =>
         {
             Completion::Suggestions(vec![format!("{EVENT} ")])
         }
@@ -1028,14 +1027,21 @@ mod tests {
         // After `by` wherever it is, since the filter can come first.
         for line in ["by ev", "ro by ev"] {
             let args = crate::cmd::args::parse_args(line).unwrap();
+            let (last, before) = args.split_last().unwrap();
             assert_eq!(
-                complete_arg(&model(), &InputSource::None, args.len() - 1, args.last()),
+                complete_arg(
+                    &model(),
+                    &InputSource::None,
+                    before,
+                    before.len(),
+                    Some(last)
+                ),
                 Completion::Suggestions(vec!["event ".to_owned()]),
                 "{line}"
             );
         }
         assert_eq!(
-            complete_arg(&model(), &InputSource::None, 0, None),
+            complete_arg(&model(), &InputSource::None, &[], 0, None),
             Completion::Placeholder("<FILTER?>".to_owned(), 9)
         );
     }

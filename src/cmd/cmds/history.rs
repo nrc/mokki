@@ -41,6 +41,7 @@ FRAME: jump to this frame in history",
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {

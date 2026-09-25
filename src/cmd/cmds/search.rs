@@ -74,6 +74,7 @@ Backtick (`) is a shorthand for search. The rest of the input is treated as the 
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {

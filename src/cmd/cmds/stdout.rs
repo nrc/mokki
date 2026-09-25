@@ -89,6 +89,7 @@ fn pipe(arg: &ParsedArg) -> Result<Pipe, UserError> {
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
@@ -318,7 +319,7 @@ mod tests {
     fn the_argument_completes_to_out_or_err() {
         let complete = |text: &str| {
             let args = crate::cmd::args::parse_args(text).unwrap();
-            complete_arg(&Model::new(), &InputSource::None, 0, args.first())
+            complete_arg(&Model::new(), &InputSource::None, &[], 0, args.first())
         };
         assert_eq!(
             complete(""),

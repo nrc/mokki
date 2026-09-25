@@ -13,8 +13,8 @@ use crate::{
     },
 };
 
-/// One of the columns a side bar lists the values of as a tree -- `targets`,
-/// `dirs` and `spans` -- and everything which differs between the three.
+/// One of the columns `navigate` lists the values of as a tree -- spans,
+/// files and targets -- and everything which differs between the three.
 pub(super) struct Axis {
     pub(super) column: Column,
     /// What goes between one level of a value and the next.
@@ -28,8 +28,6 @@ pub(super) struct Axis {
     /// Whether a value can be typed as a module path -- words joined by `::`,
     /// unquoted -- as well as a word or a quoted string.
     pub(super) paths: bool,
-    /// The command which opens the side bar: `targets`.
-    pub(super) command: &'static str,
     /// What the panel is called: `Targets`.
     pub(super) title: &'static str,
     /// What the values are, in the plural and lower case: `targets`.
@@ -68,7 +66,7 @@ impl Axis {
     }
 }
 
-/// What the side bars of `targets`, `dirs` and `spans` list: every value of a
+/// What the side bars of `navigate` list: every value of a
 /// column which starts with the prefix, and every level above one, and what
 /// picking one does to the filter.
 ///
@@ -81,8 +79,8 @@ struct ColumnTree {
     filtered: Vec<String>,
 }
 
-/// Run the command which opens `axis`'s side bar: its one argument, which it
-/// can do without, is the prefix of the values to list.
+/// Open `axis`'s side bar, for `navigate`: its one argument after the tree,
+/// which it can do without, is the prefix of the values to list.
 pub(super) fn open(
     session: &mut Session,
     args: &[ParsedArg],
@@ -119,7 +117,7 @@ fn tree_of(values: &[String], separator: &str) -> Vec<String> {
     paths
 }
 
-/// The values the argument of `axis`'s command could be finished as: those it
+/// The values the prefix argument for `axis` could be finished as: those it
 /// begins, each typed as one argument.
 ///
 /// The argument is a prefix rather than a whole value, but a whole value is
@@ -155,7 +153,7 @@ impl TreeSource for ColumnTree {
     }
 
     fn command(&self) -> &'static str {
-        self.axis.command
+        "navigate"
     }
 
     fn title(&self) -> String {
@@ -419,7 +417,7 @@ mod tests {
     use super::*;
     use crate::cmd::{
         args::parse_args,
-        cmds::{dirs::FILES, spans::SPANS, targets::TARGETS},
+        cmds::navigate::{FILES, SPANS, TARGETS},
     };
 
     /// A predicate as a line reads it.

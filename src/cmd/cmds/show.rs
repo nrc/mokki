@@ -34,6 +34,7 @@ With a command, shows its state in the status bar: the displayed columns for `co
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
@@ -183,7 +184,7 @@ mod tests {
         // Not an error: the name is a command, and the answer is that there
         // is nothing to show for it.
         assert_eq!(shown("help"), "`help` has no state to show");
-        assert_eq!(shown("targets"), "`targets` has no state to show");
+        assert_eq!(shown("navigate"), "`navigate` has no state to show");
     }
 
     #[test]
@@ -248,12 +249,12 @@ mod tests {
     fn the_argument_completes_to_a_command_or_all() {
         let args = parse_args("a").unwrap();
         assert_eq!(
-            complete_arg(&Model::new(), &InputSource::None, 0, args.first()).suggestions(),
+            complete_arg(&Model::new(), &InputSource::None, &[], 0, args.first()).suggestions(),
             ["all "]
         );
         let args = parse_args("fil").unwrap();
         assert_eq!(
-            complete_arg(&Model::new(), &InputSource::None, 0, args.first()).suggestions(),
+            complete_arg(&Model::new(), &InputSource::None, &[], 0, args.first()).suggestions(),
             ["filter "]
         );
     }

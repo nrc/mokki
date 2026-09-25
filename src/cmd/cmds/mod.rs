@@ -44,13 +44,13 @@ mod clear;
 mod close;
 mod column_tree;
 mod columns;
-mod dirs;
 mod exit;
 mod fields;
 mod filter;
 mod help;
 mod highlight;
 mod history;
+mod navigate;
 mod open;
 mod refresh;
 mod reset;
@@ -58,12 +58,10 @@ mod run;
 mod search;
 mod show;
 mod sort;
-mod spans;
 mod stdout;
-mod targets;
 
 #[rustfmt::skip]
-pub const COMMANDS: [Command; 20] = [
+pub const COMMANDS: [Command; 18] = [
     Command::help(),
     Command::exit(),
 
@@ -74,9 +72,7 @@ pub const COMMANDS: [Command; 20] = [
     Command::fields(),
     Command::highlight(),
 
-    Command::spans(),
-    Command::targets(),
-    Command::dirs(),
+    Command::navigate(),
 
     Command::history(),
     Command::clear(),
@@ -93,10 +89,10 @@ pub const COMMANDS: [Command; 20] = [
 /// Where the help message puts a blank line: after the command each `true` sits
 /// under, to break the list into the groups the commands fall into.
 #[rustfmt::skip]
-pub const CMD_HELP_BREAKS: [bool; 20] = [
+pub const CMD_HELP_BREAKS: [bool; 18] = [
     false, true,
     false, false, false, false, false, true,
-    false, false, true,
+    true,
     false, false, false, true,
     false, false, false, false, false,
 ];
@@ -300,6 +296,7 @@ fn assert_does_nothing(command: &Command) {
 fn no_args_complete(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     _index: usize,
     _arg: Option<&ParsedArg>,
 ) -> Completion {

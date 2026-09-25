@@ -36,6 +36,7 @@ The input and the history are left as they are: to throw away the history as wel
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
@@ -69,7 +70,7 @@ fn reset(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
         }
         StateOf::Command(command) => {
             // Whether or not it has state: a side bar is the part of a
-            // command which is on the screen, and `reset targets` is a way to
+            // command which is on the screen, and `reset navigate` is a way to
             // be rid of it.
             session.view_state.close_sidebar_of(command.name);
             let status = &mut session.view_state.status;
@@ -194,16 +195,16 @@ mod tests {
 
     #[test]
     fn reset_closes_the_side_bar_of_the_command_it_names() {
-        // Even though `targets` has no state of its own: the side bar is the
+        // Even though `navigate` has no state of its own: the side bar is the
         // part of it on the screen.
         let mut session = session();
-        session.handle_input("targets", &Blind::default());
+        session.handle_input("navigate targets", &Blind::default());
         assert!(session.has_sidebar());
-        session.handle_input("reset targets", &Blind::default());
+        session.handle_input("reset navigate", &Blind::default());
         assert!(!session.has_sidebar());
         assert_eq!(
             session.view_state.status.message(),
-            "`targets` has no state to reset"
+            "`navigate` has no state to reset"
         );
     }
 
@@ -231,8 +232,8 @@ mod tests {
     #[test]
     fn a_reset_which_fails_leaves_the_side_bar_open() {
         let mut session = session();
-        session.handle_input("targets", &Blind::default());
-        session.handle_input("reset targets extra", &Blind::default());
+        session.handle_input("navigate targets", &Blind::default());
+        session.handle_input("reset navigate extra", &Blind::default());
         assert!(session.has_sidebar());
     }
 

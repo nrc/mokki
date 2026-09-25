@@ -115,6 +115,7 @@ fn close(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
 fn complete_arg(
     _model: &Model,
     input: &InputSource,
+    _before: &[ParsedArg],
     _index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
@@ -270,7 +271,7 @@ mod tests {
             .last()
             .cloned()
             .map(|a| ParsedArg { closed: false, ..a });
-        complete_arg(&Model::new(), source, 0, arg.as_ref())
+        complete_arg(&Model::new(), source, &[], 0, arg.as_ref())
     }
 
     #[test]

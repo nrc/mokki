@@ -124,6 +124,7 @@ fn command_line(args: &[ParsedArg]) -> Result<String, UserError> {
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {

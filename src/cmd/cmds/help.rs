@@ -34,6 +34,7 @@ COMMAND: a command to provide detailed help for",
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
@@ -207,12 +208,12 @@ mod tests {
         // rather than as the name it reaches.
         let args = crate::cmd::args::parse_args("q").unwrap();
         assert_eq!(
-            complete_arg(&Model::new(), &InputSource::None, 0, args.first()).suggestions(),
+            complete_arg(&Model::new(), &InputSource::None, &[], 0, args.first()).suggestions(),
             ["quit "]
         );
         let args = crate::cmd::args::parse_args("e").unwrap();
         assert_eq!(
-            complete_arg(&Model::new(), &InputSource::None, 0, args.first()).suggestions(),
+            complete_arg(&Model::new(), &InputSource::None, &[], 0, args.first()).suggestions(),
             ["exit "]
         );
         // A word which starts both a name and that command's own alias is
@@ -221,13 +222,13 @@ mod tests {
         // between nothing.
         let args = crate::cmd::args::parse_args("col").unwrap();
         assert_eq!(
-            complete_arg(&Model::new(), &InputSource::None, 0, args.first()).suggestions(),
+            complete_arg(&Model::new(), &InputSource::None, &[], 0, args.first()).suggestions(),
             ["columns "]
         );
         // Every command when there is nothing to narrow them down, which is
         // the list `help ` on its own offers -- each under its name, by the
         // same rule: the empty word starts every alias as well.
-        let all = complete_arg(&Model::new(), &InputSource::None, 0, None);
+        let all = complete_arg(&Model::new(), &InputSource::None, &[], 0, None);
         let all = all.suggestions();
         assert_eq!(all.len(), COMMANDS.len(), "{all:?}");
         assert!(all.contains(&"exit ".to_owned()), "{all:?}");
@@ -235,7 +236,7 @@ mod tests {
         // Only the first argument is completed: `help` takes one command,
         // and nothing to offer is `None` rather than an empty list.
         assert_eq!(
-            complete_arg(&Model::new(), &InputSource::None, 1, None),
+            complete_arg(&Model::new(), &InputSource::None, &[], 1, None),
             Completion::None
         );
     }

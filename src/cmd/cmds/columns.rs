@@ -45,6 +45,7 @@ If used with no arguments, displays the current set of displayed columns.
 fn complete_arg(
     model: &Model,
     _input: &InputSource,
+    _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
