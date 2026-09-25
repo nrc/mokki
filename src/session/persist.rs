@@ -218,7 +218,7 @@ mod tests {
 
     use crate::{
         TempDir,
-        cmd::predicate::{Atom, Predicate},
+        cmd::predicate::{Atom, Predicate, Range},
         input::InputSource,
         session::{History, State, view::PersistedViewState, view::StatusMessage},
     };
@@ -262,6 +262,23 @@ mod tests {
     #[test]
     fn a_state_survives_the_round_trip() {
         assert_eq!(round_trip(&state()), state());
+    }
+
+    #[test]
+    fn a_range_survives_the_round_trip() {
+        // The one atom which holds others, and a `<<` filter is useless if
+        // its range comes back as anything else -- a number end as a string
+        // especially, since the two compare differently.
+        let filter = Predicate::Binary(
+            Box::new(Predicate::Atom(Atom::Column(Column::Line))),
+            Symbol::Within,
+            Box::new(Predicate::Atom(Atom::Range(Range {
+                start: Box::new(Atom::Number(-1.5)),
+                end: Box::new(Atom::String("10".to_owned())),
+                inclusive: true,
+            }))),
+        );
+        assert_eq!(round_trip(&filter), filter);
     }
 
     #[test]

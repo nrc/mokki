@@ -326,6 +326,8 @@ pub enum Symbol {
     Contains,
     StartsWith,
     EndsWith,
+    /// `<<`: a number within a range.
+    Within,
     And,
     Or,
     /// `&=`, which is no operator: it starts a `filter` line, to join what
@@ -353,6 +355,7 @@ impl fmt::Display for Symbol {
             Symbol::Contains => ">>",
             Symbol::StartsWith => ">>>",
             Symbol::EndsWith => ">><",
+            Symbol::Within => "<<",
             Symbol::And => "&",
             Symbol::Or => "|",
             Symbol::AndEq => "&=",
@@ -383,6 +386,7 @@ impl FromStr for Symbol {
             ">>" => Symbol::Contains,
             ">>>" => Symbol::StartsWith,
             ">><" => Symbol::EndsWith,
+            "<<" => Symbol::Within,
             "&" => Symbol::And,
             "|" => Symbol::Or,
             "&=" => Symbol::AndEq,
@@ -397,6 +401,16 @@ impl FromStr for Symbol {
 /// `level>=warn` is the three arguments `level >= warn` is.
 pub(super) fn is_symbol(c: char) -> bool {
     matches!(c, '!' | '=' | '<' | '>' | '@' | '&' | '|')
+}
+
+/// Whether an atom is one of the two operators a range is written with: `..`,
+/// which leaves out the number after it, and `..=`, which takes it in.
+///
+/// Neither is a [`Symbol`], since `.` is no symbol character: it carries on a
+/// number, and a run of symbols ends at the first word character. The lexer
+/// reads the two of them as tokens of their own instead.
+pub(super) fn is_range(text: &str) -> bool {
+    matches!(text, ".." | "..=")
 }
 
 /// What a backslash and `c` stand for inside a quoted argument, or `None` for
@@ -594,9 +608,10 @@ pub(super) fn parse_args_and_positions(
     // For the one place a character is read before it is reached: whether a
     // `:` is the first half of a `::`.
     let chars: Vec<char> = input.chars().collect();
-    // Set on the first `:` of a `::`, which reads both: the second is passed
-    // over.
-    let mut skip = false;
+    // How many of the characters after this one have been read with it, and
+    // are passed over: the second `:` of a `::`, and the rest of a `..` or a
+    // `..=`.
+    let mut skip = 0;
 
     // Whether the character being read closes what it ends. Everything the
     // user typed does; the only one which does not is the space added after
@@ -676,6 +691,29 @@ pub(super) fn parse_args_and_positions(
                 if $q { $p - 1 } else { $p } as usize
             );
         };
+        (range) => {
+            // Read whole as soon as its first `.` is, since neither `.` nor
+            // `..` is anything on its own: `..=` if an `=` follows, and `..`
+            // otherwise.
+            let width = if chars.get(index + 2) == Some(&'=') {
+                3
+            } else {
+                2
+            };
+            emit!(
+                ParsedArg {
+                    kind: ParsedArgKind::Atom(Atom {
+                        text: chars[index..index + width].iter().collect(),
+                        quoted: false,
+                        position: narrow(index),
+                        width: narrow_width(narrow(width)),
+                    }),
+                    closed: index + width < end,
+                },
+                index
+            );
+            skip = width - 1;
+        };
         () => {
             // A group is only popped by its `)`, so it is closed by the same
             // character which ends it -- and ends one past it.
@@ -688,8 +726,8 @@ pub(super) fn parse_args_and_positions(
     for (i, c) in input.chars().chain([' ']).enumerate() {
         closes = i < end;
         index = i;
-        if skip {
-            skip = false;
+        if skip > 0 {
+            skip -= 1;
             continue;
         }
 
@@ -734,6 +772,9 @@ pub(super) fn parse_args_and_positions(
                 // A word, a sign -- which starts a word -- or a run of symbols.
                 c if is_word(c) || is_symbol(c) || c == '+' || c == '-' => {
                     state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
+                }
+                '.' if chars.get(i + 1) == Some(&'.') => {
+                    push!(range);
                 }
                 '(' => {
                     stack.push(OpenGroup {
@@ -798,7 +839,7 @@ pub(super) fn parse_args_and_positions(
                 // pair, which would have nothing to do with the second `:`.
                 // Only a word: a sign or a run of symbols names no module.
                 ':' if chars.get(i + 1) == Some(&':') && s.starts_with(is_word) => {
-                    skip = true;
+                    skip = 1;
                     let first = Atom {
                         width: narrow_width(narrow(i).saturating_sub(pos)),
                         text: s,
@@ -880,6 +921,14 @@ pub(super) fn parse_args_and_positions(
                     s.push(c);
                     state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                 }
+                // Two dots end whatever they touch, so `1..5` is the three
+                // arguments `1 .. 5` is -- which leaves `..` spelling nothing
+                // inside a bare word.
+                '.' if chars.get(i + 1) == Some(&'.') => {
+                    push!(s, was_quoted, pos);
+                    push!(range);
+                    state = None;
+                }
                 // `.` carries on a word -- a number, a version, a dotted name
                 // -- but it starts neither a word nor a run of symbols, so
                 // after one it is as unexpected as it is at the start of an
@@ -910,7 +959,7 @@ pub(super) fn parse_args_and_positions(
                         state = Some(ParsedArgKind::Path(p));
                     }
                     ':' if !last.text.is_empty() && chars.get(i + 1) == Some(&':') => {
-                        skip = true;
+                        skip = 1;
                         last.width = narrow_width(narrow(i).saturating_sub(last.position));
                         p.segments.push(Atom {
                             text: String::new(),
@@ -1241,6 +1290,7 @@ mod tests {
             Symbol::Contains,
             Symbol::StartsWith,
             Symbol::EndsWith,
+            Symbol::Within,
             Symbol::And,
             Symbol::Or,
             Symbol::AndEq,
@@ -1338,6 +1388,54 @@ mod tests {
         // `.` is the one punctuation a bare atom carries, so a number, a
         // version or a dotted name needs no quoting.
         assert_eq!(args("1.5 x.y 2"), [atom("1.5"), atom("x.y"), atom("2")]);
+    }
+
+    #[test]
+    fn two_dots_are_an_argument_of_their_own() {
+        // Whether or not there is space around them: a range is `1..5` as
+        // often as it is `1 .. 5`, and `.` on its own carries a word on, so
+        // the dots have to be told apart from the number they touch.
+        let range = [atom("1"), atom(".."), atom("5")];
+        assert_eq!(args("1..5"), range);
+        assert_eq!(args("1 .. 5"), range);
+        assert_eq!(args("1..=5"), [atom("1"), atom("..="), atom("5")]);
+        assert_eq!(args("1 ..= 5"), [atom("1"), atom("..="), atom("5")]);
+        // A single dot is still part of the number on either side.
+        assert_eq!(args("1.5..2.5"), [atom("1.5"), atom(".."), atom("2.5")]);
+        // A sign after them starts a number, as it does after an operator.
+        assert_eq!(args("-1..-5"), [atom("-1"), atom(".."), atom("-5")]);
+        // And they need nothing on either side to be read.
+        assert_eq!(args(".."), [atom("..")]);
+    }
+
+    #[test]
+    fn the_dots_of_a_range_are_as_wide_as_they_were_typed() {
+        // Read ahead of the character being read, so the width is worked
+        // out there rather than by whatever ends the atom.
+        let widths = |input| {
+            parse_args(input)
+                .unwrap()
+                .iter()
+                .flat_map(ParsedArg::atoms)
+                .map(|a| (a.text.clone(), a.position as usize, a.width as usize))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            widths("1..=5"),
+            [
+                ("1".to_owned(), 0, 1),
+                ("..=".to_owned(), 1, 3),
+                ("5".to_owned(), 4, 1)
+            ]
+        );
+        assert_eq!(widths("a .. b")[1], ("..".to_owned(), 2, 2));
+    }
+
+    #[test]
+    fn a_third_dot_is_unexpected() {
+        // `..` is read, and the dot after it starts nothing, as a dot at the
+        // start of an argument never does.
+        assert_eq!(error_span("3...5"), (3, 1));
     }
 
     #[test]

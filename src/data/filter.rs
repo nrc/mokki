@@ -152,7 +152,7 @@ fn matches(model: &Model, event: &Event, predicate: &Predicate) -> bool {
         // span. A literal is always there, so it is always true.
         Predicate::Atom(atom) => match atom {
             Atom::Column(column) => column.value(event, model).is_some(),
-            Atom::Number(_) | Atom::String(_) => true,
+            Atom::Number(_) | Atom::String(_) | Atom::Range(_) => true,
         },
         Predicate::Not(predicate) => !matches(model, event, predicate),
         Predicate::Binary(lhs, op, rhs) => match (op, &**lhs, &**rhs) {
@@ -188,6 +188,31 @@ fn compare(model: &Model, event: &Event, op: &Symbol, lhs: &Atom, rhs: &Atom) ->
             (Some(text), Some(sought)) => text.ends_with(&sought),
             _ => false,
         },
+        // Between the two ends as the ends compare with it, so each is read
+        // as whatever the left side is -- `level << info..warn` is a range of
+        // levels -- and an end which does not compare with it answers
+        // nothing, as `level > 3` does.
+        Symbol::Within => {
+            let Atom::Range(range) = rhs else {
+                // The parser puts a range on the right of `<<` and nothing
+                // else.
+                return false;
+            };
+            let Some(value) = atom_value(model, lhs, event, span) else {
+                return false;
+            };
+            let bound = |end| value.compare(&atom_value(model, end, event, span)?);
+            match (bound(&range.start), bound(&range.end)) {
+                (Some(start), Some(end)) => {
+                    start.is_ge()
+                        && match range.inclusive {
+                            true => end.is_le(),
+                            false => end.is_lt(),
+                        }
+                }
+                _ => false,
+            }
+        }
         symbol => {
             let ordering = match (
                 atom_value(model, lhs, event, span),
@@ -219,6 +244,8 @@ fn atom_value(model: &Model, atom: &Atom, event: &Event, span: bool) -> Option<C
         Atom::Number(number) => Some(ColumnValue::Number(*number)),
         Atom::String(string) if span => Some(ColumnValue::String(span_path(string))),
         Atom::String(string) => Some(ColumnValue::String(string.clone())),
+        // Compared by `<<` alone, which reads it without coming here.
+        Atom::Range(_) => None,
     }
 }
 
@@ -263,6 +290,8 @@ fn atom_text(model: &Model, atom: &Atom, event: &Event, span: bool) -> Option<St
         Atom::Number(number) => Some(number.to_string()),
         Atom::String(string) if span => Some(span_path(string)),
         Atom::String(string) => Some(string.clone()),
+        // Holds no text: `>>` and the rest are never written with one.
+        Atom::Range(_) => None,
     }
 }
 
@@ -602,6 +631,64 @@ mod tests {
         assert_eq!(filtered(&model, "!field(count)"), ["slow query"]);
         // And a field nothing carries is a column nothing has.
         assert!(filtered(&model, "field(nonesuch)").is_empty());
+    }
+
+    #[test]
+    fn within_keeps_the_events_whose_value_is_in_the_range() {
+        let model = Model::from_lines([WARNING, AT_LINE_9, AT_LINE_100, COUNTED_3, COUNTED_10]);
+
+        // The end is left out unless the range says otherwise, and the start
+        // is always in.
+        assert_eq!(filtered(&model, "line << 9..100"), ["early line"]);
+        assert_eq!(
+            filtered(&model, "line << 9..=100"),
+            ["early line", "late line"]
+        );
+        assert_eq!(filtered(&model, "field(count) << 3..10"), ["three"]);
+        // A thread by its id, as `thread == 2` reads it.
+        assert_eq!(filtered(&model, "thread << 2..3"), ["early line"]);
+        // A field holding text is in no range of numbers, and neither is a
+        // column the event has nothing in -- which `!` is how to ask for.
+        assert!(filtered(&model, "field(route) << 0..1000").is_empty());
+        assert_eq!(
+            filtered(&model, "!(line << 0..1000)"),
+            ["slow query", "three", "ten"]
+        );
+    }
+
+    #[test]
+    fn the_ends_of_a_range_are_read_as_whatever_they_are_compared_with() {
+        // Which is what makes `<<` useful beyond numbers: each end is compared
+        // with the value the way `>=` and `<` would compare it.
+        let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
+        assert_eq!(
+            filtered(&model, "level << info..error"),
+            ["minimal", "slow query", "listening"]
+        );
+        assert_eq!(
+            filtered(&model, "level << warn..=error"),
+            ["slow query", "job failed"]
+        );
+        assert_eq!(
+            filtered(
+                &model,
+                "time << '2026-08-24T07:04:38.000002Z'..='2026-08-24T07:04:38.000003Z'"
+            ),
+            ["job failed", "listening"]
+        );
+        assert_eq!(
+            filtered(&model, "target << 'demo::s'..'demo::t'"),
+            ["listening"]
+        );
+        // An end which does not compare with the value answers nothing, as
+        // `level > 3` does, even when the other end would.
+        assert!(filtered(&model, "level << 1..error").is_empty());
+        // One which ends before it starts holds nothing, as in Rust, rather
+        // than being read backwards; and one which ends where it starts holds
+        // its one value only if it takes its end in.
+        assert!(filtered(&model, "level << error..info").is_empty());
+        assert!(filtered(&model, "level << warn..warn").is_empty());
+        assert_eq!(filtered(&model, "level << warn..=warn"), ["slow query"]);
     }
 
     #[test]

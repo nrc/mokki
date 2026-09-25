@@ -77,11 +77,13 @@ The grammar of predicates is:
 predicate ::= COL | binop | `!` predicate
             | predicate `&` predicate
             | predicate `|` predicate
-binop     ::= literal op literal
+binop     ::= literal op literal | literal `<<` range
 literal   ::= number | string | COL
+range     ::= value `..` value | value `..=` value
+value     ::= number | string
 op        ::= `==` | `!=` | `<` | `>` | `<=` | `>=` | `>>` | `>>>` | `>><`
 
-Where COL is the name of a column -- or `field(NAME)`, which is the field called NAME out of the ones the log line carried, and which any prefix of `field` will do for -- a string is a single word or quoted string, `>>` is the 'contains' operator, `>>>` is 'starts with', and `>><` is 'ends with'. Any fragment may be wrapped in parentheses for precedence.
+Where COL is the name of a column -- or `field(NAME)`, which is the field called NAME out of the ones the log line carried, and which any prefix of `field` will do for -- a string is a single word or quoted string, `>>` is the 'contains' operator, `>>>` is 'starts with', and `>><` is 'ends with'. `<<` is 'within': `line << 10..20` is lines 10 to 19, `line << 10..=20` includes line 20 too, and the ends are compared the way `>=` and `<` would compare them, so `level << info..=warn` is infos and warnings. Any fragment may be wrapped in parentheses for precedence.
 
 An atomic COL is true if there is any value in that column for an event.
 

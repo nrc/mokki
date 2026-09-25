@@ -9,7 +9,7 @@ use crate::{
     UserError,
     cmd::{
         Column,
-        args::{self, ParsedArg, ParsedArgKind, Symbol, is_symbol},
+        args::{self, ParsedArg, ParsedArgKind, Symbol, is_range, is_symbol},
         column_text, quote,
     },
 };
@@ -37,11 +37,38 @@ pub enum Atom {
     Column(Column),
     Number(f64),
     String(String),
+    /// Only ever the right side of `<<`; see [`check_compared`].
+    Range(Range),
 }
 
-/// Hashed by hand for the number, which is a float and so has no `Hash` of
-/// its own; its bits stand in for it, which agrees with `PartialEq` for every
-/// value but `NaN`.
+/// `n..m`, the values from `n` up to but not including `m`, or `n..=m`, which
+/// includes `m` too.
+///
+/// Its own atom rather than an operator joining two, so that a range is one
+/// value to compare with and `<<` is a comparison like the others. Its ends
+/// are a number or a string each, never a column or another range, and are
+/// read as whatever they are compared with, the way the other side of `==`
+/// is: `level << info..warn` is a range of levels.
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
+pub struct Range {
+    pub start: Box<Atom>,
+    pub end: Box<Atom>,
+    pub inclusive: bool,
+}
+
+/// Written as it is typed, with no space around the dots: a range reads as
+/// one value, rather than as two joined by an operator.
+impl fmt::Display for Range {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.start.write(f)?;
+        f.write_str(if self.inclusive { "..=" } else { ".." })?;
+        self.end.write(f)
+    }
+}
+
+/// Hashed by hand for the numbers, which are floats and so have no `Hash` of
+/// their own; their bits stand in for them, which agrees with `PartialEq` for
+/// every value but `NaN`.
 impl Hash for Atom {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
@@ -49,6 +76,7 @@ impl Hash for Atom {
             Atom::Column(c) => c.hash(state),
             Atom::Number(n) => n.to_bits().hash(state),
             Atom::String(s) => s.hash(state),
+            Atom::Range(r) => r.hash(state),
         }
     }
 }
@@ -94,6 +122,7 @@ impl Atom {
             // matters is the value, not the way it was spelled.
             Atom::Number(number) => write!(f, "{number}"),
             Atom::String(string) => write_string(string, f),
+            Atom::Range(range) => write!(f, "{range}"),
         }
     }
 }
@@ -122,6 +151,7 @@ impl fmt::Display for Atom {
             // Shown rather than pasted in, so a string holding a newline is
             // one line of message; see `args::shown`.
             Atom::String(string) => write!(f, "the string `{}`", args::shown(string)),
+            Atom::Range(range) => write!(f, "the range `{range}`"),
         }
     }
 }
@@ -207,13 +237,55 @@ impl Predicate {
     /// of them can only be a mistake -- it is read left to right and rejected
     /// by that rule, which says more than refusing to read it would.
     fn comparison(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
-        let (mut lhs, mut rest) = Predicate::unary(args)?;
+        let (mut lhs, mut rest) = Predicate::range(args)?;
 
         while let Some((op, tail)) = Predicate::operator(rest, true) {
-            let (rhs, tail) = Predicate::unary(tail)?;
+            let (rhs, tail) = Predicate::range(tail)?;
             check_operand(&op, "left", &lhs)?;
             check_operand(&op, "right", &rhs)?;
             lhs = Predicate::Binary(Box::new(lhs), op, Box::new(rhs));
+            rest = tail;
+        }
+
+        Ok((lhs, rest))
+    }
+
+    /// `p`, `n..m`, `n..=m`: tighter than a comparison, so `line << 1..5`
+    /// compares the line with a range. Read left to right as a comparison is,
+    /// and for the same reason: `1..5..9` is then refused for having a range
+    /// where an end belongs, which says what is wrong with it.
+    fn range(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
+        let (mut lhs, mut rest) = Predicate::unary(args)?;
+
+        while let [op, tail @ ..] = rest
+            && let ParsedArgKind::Atom(args::Atom {
+                text,
+                quoted: false,
+                ..
+            }) = &op.kind
+            && is_range(text)
+        {
+            let (rhs, tail) = Predicate::unary(tail)?;
+            // Literals only: a column at an end would make the range a
+            // different one for every event, and no longer a value.
+            let end = |side, operand: &Predicate| {
+                match operand {
+                Predicate::Atom(atom @ (Atom::Number(_) | Atom::String(_))) => {
+                    Ok(Box::new(atom.clone()))
+                }
+                Predicate::Atom(atom) => Err(op.error(format!(
+                    "`{text}` makes a range out of two numbers or strings, and its {side} side is {atom}"
+                ))),
+                _ => Err(op.error(format!(
+                    "`{text}` makes a range out of two numbers or strings, and its {side} side is a predicate"
+                ))),
+            }
+            };
+            lhs = Predicate::Atom(Atom::Range(Range {
+                start: end("left", &lhs)?,
+                end: end("right", &rhs)?,
+                inclusive: text == "..=",
+            }));
             rest = tail;
         }
 
@@ -258,7 +330,8 @@ impl Predicate {
                 // was expected, and `no column named `>=`` would say the
                 // wrong thing about it. Quoted, the same characters are a
                 // string like any other.
-                if !quoted && !name.is_empty() && name.chars().all(is_symbol) {
+                if !quoted && ((!name.is_empty() && name.chars().all(is_symbol)) || is_range(name))
+                {
                     return Err(arg.error(format!("expected a predicate, found operator `{name}`")));
                 }
                 Ok(Predicate::Atom(Atom::parse(name, *quoted)))
@@ -349,6 +422,7 @@ fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
         | Symbol::Contains
         | Symbol::StartsWith
         | Symbol::EndsWith
+        | Symbol::Within
         | Symbol::And
         | Symbol::Or => Ok(symbol),
         Symbol::At | Symbol::RightArrow | Symbol::Not => {
@@ -385,8 +459,8 @@ fn compares(symbol: &Symbol) -> bool {
 /// a column name typed wrong, since that is what an unknown word becomes.
 fn check_operand(symbol: &Symbol, side: &str, operand: &Predicate) -> Result<(), UserError> {
     match (compares(symbol), operand) {
-        (true, Predicate::Atom(_))
-        | (false, Predicate::Not(_) | Predicate::Binary(..) | Predicate::Atom(Atom::Column(_))) => {
+        (true, Predicate::Atom(atom)) => check_compared(symbol, side, atom),
+        (false, Predicate::Not(_) | Predicate::Binary(..) | Predicate::Atom(Atom::Column(_))) => {
             Ok(())
         }
         (true, _) => Err(UserError::Other(format!(
@@ -396,6 +470,27 @@ fn check_operand(symbol: &Symbol, side: &str, operand: &Predicate) -> Result<(),
             "`{symbol}` joins two predicates, and its {side} side is {atom}, which is true of every event"
         ))),
     }
+}
+
+/// Any value can be compared with any other, except that a range is compared
+/// with `<<` and nothing else, and `<<` compares nothing else: a value on its
+/// left, and a range on its right.
+///
+/// Checked here rather than left to fail event by event, as `level > 3` is:
+/// `level == 1..5` is false of every event there could ever be, where
+/// `level > 3` is only false of the ones there are.
+fn check_compared(symbol: &Symbol, side: &str, atom: &Atom) -> Result<(), UserError> {
+    let message = match (symbol, side == "left", atom) {
+        (Symbol::Within, false, Atom::Range(_)) => return Ok(()),
+        (Symbol::Within, false, atom) => {
+            format!("`<<` takes a range on its right, and its right side is {atom}")
+        }
+        (_, _, Atom::Range(_)) => format!(
+            "`{symbol}` compares two values, and its {side} side is {atom}, which only the right side of `<<` can be"
+        ),
+        _ => return Ok(()),
+    };
+    Err(UserError::Other(message))
 }
 
 #[cfg(test)]
@@ -479,6 +574,133 @@ mod tests {
         Predicate::Binary(Box::new(lhs), op, Box::new(rhs))
     }
 
+    fn range(start: Predicate, end: Predicate, inclusive: bool) -> Predicate {
+        let end_atom = |p| match p {
+            Predicate::Atom(atom) => Box::new(atom),
+            p => panic!("no end of a range: {p:?}"),
+        };
+        Predicate::Atom(Atom::Range(Range {
+            start: end_atom(start),
+            end: end_atom(end),
+            inclusive,
+        }))
+    }
+
+    #[test]
+    fn a_range_is_two_values_and_the_dots_between_them() {
+        assert_eq!(predicate("1 .. 5"), range(number(1.0), number(5.0), false));
+        assert_eq!(predicate("1..5"), range(number(1.0), number(5.0), false));
+        assert_eq!(predicate("1 ..= 5"), range(number(1.0), number(5.0), true));
+        assert_eq!(
+            predicate("-1.5..=2"),
+            range(number(-1.5), number(2.0), true)
+        );
+        // Two dots end the number they touch, so `1..2` is no longer the
+        // string it was shaped like before there were ranges.
+        assert_eq!(predicate("1..2"), range(number(1.0), number(2.0), false));
+        // Strings, bare or quoted, which are read as whatever they are
+        // compared with once they are compared -- a level, here.
+        assert_eq!(
+            predicate("info..warn"),
+            range(string("info"), string("warn"), false)
+        );
+        assert_eq!(
+            predicate("'2026-08-24T07:00Z'..='2026-08-24T08:00Z'"),
+            range(
+                string("2026-08-24T07:00Z"),
+                string("2026-08-24T08:00Z"),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn a_range_binds_tighter_than_a_comparison() {
+        // So `<<` needs no parentheses around what it compares with.
+        assert_eq!(
+            predicate("line << 1 .. 5"),
+            binary(
+                column(Column::Line),
+                Symbol::Within,
+                range(number(1.0), number(5.0), false)
+            )
+        );
+        assert_eq!(predicate("line<<1..=5"), predicate("line << (1 ..= 5)"));
+    }
+
+    #[test]
+    fn a_range_is_made_of_two_literals_and_nothing_else() {
+        // A column at an end would make it a different range for every
+        // event, and a range no value to compare with.
+        assert_eq!(
+            not_a_predicate("level .. 5"),
+            "`..` makes a range out of two numbers or strings, and its left side is the column `level`"
+        );
+        assert_eq!(
+            not_a_predicate("1 .. (level == 3)"),
+            "`..` makes a range out of two numbers or strings, and its right side is a predicate"
+        );
+        // A range is no end, so a chain of them is refused by the same rule
+        // rather than read as something it cannot mean.
+        assert_eq!(
+            not_a_predicate("1 .. 5 .. 9"),
+            "`..` makes a range out of two numbers or strings, and its left side is the range `1..5`"
+        );
+        assert_eq!(
+            not_a_predicate("1 .."),
+            "expected a predicate, found the end of the arguments"
+        );
+        // The dots where a predicate belongs are an operator out of place,
+        // not a string.
+        assert_eq!(
+            not_a_predicate(".. 5"),
+            "expected a predicate, found operator `..`"
+        );
+        // Pointed at the operator, which is what the message is about.
+        assert_eq!(error_span("level .. 5"), Some((6, 2)));
+    }
+
+    #[test]
+    fn within_takes_whatever_a_comparison_takes_on_its_left() {
+        // Any column, since the ends are read as whatever it holds, and a
+        // literal as well, as `3 == 3` is allowed.
+        for input in [
+            "line << 1..5",
+            "level << info..warn",
+            "time << '2026-08-24T07:00Z'..'2026-08-24T08:00Z'",
+            "message << a..n",
+            "field(count) << 1..5",
+            "3 << 1..5",
+        ] {
+            predicate(input);
+        }
+        assert_eq!(
+            not_a_predicate("(1..5) << (1..5)"),
+            "`<<` compares two values, and its left side is the range `1..5`, which only the right side of `<<` can be"
+        );
+    }
+
+    #[test]
+    fn within_takes_a_range_on_its_right_and_nothing_else_does() {
+        assert_eq!(
+            not_a_predicate("line << 5"),
+            "`<<` takes a range on its right, and its right side is the number `5`"
+        );
+        assert_eq!(
+            not_a_predicate("line == 1 .. 5"),
+            "`==` compares two values, and its right side is the range `1..5`, which only the right side of `<<` can be"
+        );
+        assert_eq!(
+            not_a_predicate("1 ..= 5 > line"),
+            "`>` compares two values, and its left side is the range `1..=5`, which only the right side of `<<` can be"
+        );
+        // A range is a literal, and as true of every event as one.
+        assert_eq!(
+            not_a_predicate("line & 1 .. 5"),
+            "`&` joins two predicates, and its right side is the range `1..5`, which is true of every event"
+        );
+    }
+
     #[test]
     fn a_column_is_a_predicate_on_its_own() {
         assert_eq!(predicate("level"), column(Column::Level));
@@ -511,7 +733,6 @@ mod tests {
         // A version or a dotted name is written out of the same characters a
         // number is, and needs no quoting to be one.
         assert_eq!(predicate("1.2.3"), string("1.2.3"));
-        assert_eq!(predicate("1..2"), string("1..2"));
         assert_eq!(predicate("'.'"), string("."));
         // `3.` is a number Rust reads, so it is one here: what counts is
         // whether the text reads as a number, not how it is spelled.
@@ -826,6 +1047,12 @@ mod tests {
         assert_eq!(predicate("level").to_string(), "level");
         assert_eq!(predicate("!level").to_string(), "!level");
         assert_eq!(predicate("level>=3").to_string(), "level >= 3");
+        // A range is one value, and written without spaces as one.
+        assert_eq!(predicate("line<<1 ..= 5").to_string(), "line << 1..=5");
+        assert_eq!(
+            predicate("level << info .. warn").to_string(),
+            "level << \"info\"..\"warn\""
+        );
         assert_eq!(
             predicate("message >> timeout & level >= warn").to_string(),
             "(message >> \"timeout\") & (level >= \"warn\")"
@@ -939,6 +1166,10 @@ mod tests {
             "(level == time & span >> target) | date == message",
             "level == time & (span >> target | date == message)",
             "!(level == time) & !target",
+            "line << 1 .. 5",
+            "field(count) << -1.5 ..= 3 & level",
+            "level << info..=warn",
+            r#"message << 'a b'..'it\'s'"#,
             // The strings which only read back because of the escapes.
             r#"message >> 'it\'s'"#,
             r#"message >> 'a\nb'"#,
