@@ -776,6 +776,15 @@ pub(super) fn parse_args_and_positions(
                 '.' if chars.get(i + 1) == Some(&'.') => {
                     push!(range);
                 }
+                // A dot and a number: a fraction with no whole part, and the
+                // id `fields` gives a group of events with no message. Not
+                // straight after the dots of a range, where a third dot is a
+                // typo rather than the start of a number.
+                '.' if chars.get(i + 1).is_some_and(char::is_ascii_digit)
+                    && (i == 0 || chars[i - 1] != '.') =>
+                {
+                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
+                }
                 '(' => {
                     stack.push(OpenGroup {
                         at: i,
@@ -1902,7 +1911,7 @@ mod tests {
         // span would say otherwise.
         assert_eq!(error_span("a;b"), (1, 1));
         assert_eq!(error_span("  a;b"), (3, 1));
-        assert_eq!(error_span(".5"), (0, 1));
+        assert_eq!(error_span(".a"), (0, 1));
         assert_eq!(error_span(")"), (0, 1));
         // Which character is wrong depends on what came before it, so the
         // position is the one being read rather than the start of the atom.
@@ -1990,8 +1999,8 @@ mod tests {
     fn a_dot_needs_a_word_to_carry_on() {
         // It joins what is on either side of it, so after a run of symbols --
         // which it cannot join -- it is as unexpected as it is at the start of
-        // an argument.
-        for input in [">.5", ".5", "n: >.5"] {
+        // an argument, unless a number follows it there.
+        for input in [">.5", ".a", ".", "n: >.5", ". 5"] {
             let Err(error) = parse_args(input) else {
                 panic!("`{input}` starts an atom with `.`");
             };
@@ -2000,6 +2009,15 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn a_dot_and_a_number_start_an_atom() {
+        // Which is how `fields` names a group of events with no message, and
+        // a fraction written without the naught in front.
+        assert_eq!(args(".5"), [atom(".5")]);
+        assert_eq!(args("a .12 b"), [atom("a"), atom(".12"), atom("b")]);
+        assert_eq!(args("(.1)").len(), 1);
     }
 
     #[test]

@@ -115,29 +115,44 @@ impl FromStr for Column {
 }
 
 /// The field name out of `field(name)`, for [`Column`]'s `FromStr`.
+fn parse_field(s: &str) -> Option<String> {
+    parse_call(s, FIELD_CALL)
+}
+
+/// The id out of `group(id)`: the group of events `fields by event` lists
+/// under that id, standing for the fields it carries.
+///
+/// Not a [`Column`]: which fields those are depends on the events read, so a
+/// group is read into its fields where it is typed; see
+/// [`cmds::read_columns`].
+pub(crate) fn parse_group(s: &str) -> Option<String> {
+    parse_call(s, GROUP_CALL)
+}
+
+/// What is between the parens of a call of `call`, written as `s`.
 ///
 /// The word in front of the parens is matched on a prefix, so `f(name)` and
 /// `fie(name)` are the same column: there is one call to write, so a prefix of
-/// it is not ambiguous the way a prefix of a column name would be.
-fn parse_field(s: &str) -> Option<String> {
+/// it is not ambiguous the way a prefix of a column name would be. `field` and
+/// `group` start with different letters, so neither is a prefix of the other.
+fn parse_call(s: &str, call: &str) -> Option<String> {
     let inner = s.strip_suffix(')')?;
-    let (call, field) = inner.split_once('(')?;
-    // A word of nothing would make `(name)` a field, and a name of nothing is
-    // no field; a name holding a paren could not be written back out and read
-    // in again.
-    if call.is_empty()
-        || !FIELD_CALL.starts_with(call)
-        || field.is_empty()
-        || field.contains(['(', ')'])
-    {
+    let (word, name) = inner.split_once('(')?;
+    // A word of nothing would make `(name)` a call, and a name of nothing
+    // names nothing; a name holding a paren could not be written back out and
+    // read in again.
+    if word.is_empty() || !call.starts_with(word) || name.is_empty() || name.contains(['(', ')']) {
         return None;
     }
-    Some(field.to_owned())
+    Some(name.to_owned())
 }
 
 /// The word in front of the parens of a field column, which is what
 /// [`Column::Field`] prints and what [`parse_field`] reads a prefix of.
 pub(crate) const FIELD_CALL: &str = "field";
+
+/// The word in front of the parens of a group of fields; see [`parse_group`].
+pub(crate) const GROUP_CALL: &str = "group";
 
 /// The text an argument names a column with, and where in the line it was
 /// typed as `(position, width)`.
@@ -1057,6 +1072,18 @@ mod tests {
         // A model which has read nothing has no field to offer, which is
         // nothing rather than an empty list.
         assert_eq!(completion("columns +f(co"), Completion::None);
+    }
+
+    #[test]
+    fn a_group_in_the_finished_part_of_a_set_is_kept_in_front_of_the_next_name() {
+        // A group is no column, but it names some, so a set holding one is
+        // still a set whose next name can be finished.
+        assert_eq!(
+            completion_over(&cmds::grouped_model(), "columns (group(load) ti")
+                .suggestions()
+                .to_vec(),
+            ["columns (group(load) ti", "columns (group(load) time "]
+        );
     }
 
     #[test]

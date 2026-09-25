@@ -1,6 +1,7 @@
 use std::{
     hash::Hash,
     mem::take,
+    ops::Range,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -1315,6 +1316,15 @@ pub trait SidebarController: Send {
     /// Counted in the lines as written, so it is only for a side bar whose
     /// lines are cut short rather than wrapped. None by default.
     fn marked(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// The parts of lines of [`display`](Self::display) drawn in bold, as a
+    /// line and the characters of it.
+    ///
+    /// Counted in the lines as written, and followed onto whatever lines the
+    /// view wraps them into. None by default.
+    fn bold(&self) -> Vec<(usize, Range<usize>)> {
         Vec::new()
     }
 

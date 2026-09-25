@@ -25,6 +25,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -55,7 +56,7 @@ mod wrap;
 
 use prompt::{Action, Prompt};
 use screen::{Screen, panel_block, panel_title};
-use wrap::{truncate, wrap_with};
+use wrap::{Fitted, kept, truncate, wrap_lines};
 
 /// The columns left blank between one table column and the next.
 const COLUMN_GAP: u16 = 2;
@@ -263,6 +264,7 @@ impl Shown {
                 text: side_bar.display(),
                 overflow: side_bar.overflow(),
                 marked: side_bar.marked(),
+                bold: side_bar.bold(),
                 tails: side_bar.tails(),
             }),
             input_message: state.input_message.clone(),
@@ -282,6 +284,8 @@ struct SideBar {
     overflow: SidebarOverflow,
     /// The lines drawn picked out; see [`SidebarController::marked`].
     marked: Vec<usize>,
+    /// The parts of lines drawn in bold; see [`SidebarController::bold`].
+    bold: Vec<(usize, Range<usize>)>,
     /// Whether it starts at the end of its text; see
     /// [`SidebarController::tails`].
     tails: bool,
@@ -559,9 +563,17 @@ impl Tui {
             let block =
                 panel_block().title(panel_title(&side_bar.title, self.focus == Focus::Side));
             let inner = block.inner(area);
-            let text = match side_bar.overflow {
-                SidebarOverflow::Wrap { indent } => wrap_with(&side_bar.text, inner.width, indent),
-                SidebarOverflow::Truncate => truncate(&side_bar.text, inner.width),
+            let (text, bold) = match side_bar.overflow {
+                SidebarOverflow::Wrap { indent } => {
+                    let fitted = wrap_lines(&side_bar.text, inner.width, indent);
+                    let bold = wrapped_bold(&fitted, &side_bar.bold);
+                    let lines: Vec<String> = fitted.into_iter().map(|f| f.text).collect();
+                    (lines.join("\n"), bold)
+                }
+                SidebarOverflow::Truncate => (
+                    truncate(&side_bar.text, inner.width),
+                    truncated_bold(&side_bar.text, inner.width, &side_bar.bold),
+                ),
             };
             let lines = text.lines().count();
             self.side_extent.set((lines, inner.height));
@@ -583,9 +595,14 @@ impl Tui {
             };
             let offset = u16::try_from(offset).unwrap_or(u16::MAX);
             frame.render_widget(
-                Paragraph::new(highlighted(&text, selection.as_ref(), &side_bar.marked))
-                    .block(block)
-                    .scroll((offset, 0)),
+                Paragraph::new(highlighted(
+                    &text,
+                    selection.as_ref(),
+                    &side_bar.marked,
+                    &bold,
+                ))
+                .block(block)
+                .scroll((offset, 0)),
                 area,
             );
         }
@@ -919,25 +936,102 @@ fn scrolled(offset: usize, by: Scroll, height: u16, total: usize) -> usize {
     }
 }
 
-/// The side panel's text as lines, with the selected row's columns picked out
-/// and the marked rows in bold.
+/// The side panel's text as lines, with the selected row's columns picked out,
+/// the marked rows in bold, and the parts of rows in `bold` too.
 ///
 /// The columns are counted in characters of the line as the side bar wrote it,
 /// which is what a line cut short by [`truncate`] keeps the start of -- a side
 /// bar which has a selection marks the front of its lines, where nothing is
 /// ever cut from.
-fn highlighted(text: &str, selection: Option<&Selection>, marked: &[usize]) -> Vec<Line<'static>> {
+fn highlighted(
+    text: &str,
+    selection: Option<&Selection>,
+    marked: &[usize],
+    bold: &[(usize, Range<usize>)],
+) -> Vec<Line<'static>> {
     text.lines()
         .enumerate()
         .map(|(i, line)| {
-            let line = match selection {
-                Some(selection) if i == selection.line => selected_line(line, selection),
-                _ => Line::raw(line.to_owned()),
+            let selected = selection.filter(|s| s.line == i);
+            let bold: Vec<Range<usize>> = bold
+                .iter()
+                .filter(|(at, _)| *at == i)
+                .map(|(_, range)| range.clone())
+                .collect();
+            let line = match (selected, bold.is_empty()) {
+                (Some(selection), true) => selected_line(line, selection),
+                (None, true) => Line::raw(line.to_owned()),
+                (selected, false) => styled_line(line, selected.map(|s| &s.columns), &bold),
             };
             match marked.contains(&i) {
                 true => line.bold(),
                 false => line,
             }
+        })
+        .collect()
+}
+
+/// One line of the side panel with the columns in `reversed` reversed and the
+/// ones in `bold` bold, each run of characters styled alike its own span.
+fn styled_line(
+    line: &str,
+    reversed: Option<&Range<usize>>,
+    bold: &[Range<usize>],
+) -> Line<'static> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut cuts = vec![0, chars.len()];
+    cuts.extend(
+        reversed
+            .into_iter()
+            .chain(bold)
+            .flat_map(|range| [range.start, range.end])
+            .map(|at| at.min(chars.len())),
+    );
+    cuts.sort_unstable();
+    cuts.dedup();
+    let spans = cuts.windows(2).map(|run| {
+        let span = Span::raw(chars[run[0]..run[1]].iter().collect::<String>());
+        let span = match reversed.is_some_and(|r| r.contains(&run[0])) {
+            true => span.reversed(),
+            false => span,
+        };
+        match bold.iter().any(|r| r.contains(&run[0])) {
+            true => span.bold(),
+            false => span,
+        }
+    });
+    Line::from(spans.collect::<Vec<_>>())
+}
+
+/// The bold parts of the lines a side bar wrote, moved onto the lines they
+/// were wrapped into -- a part broken across two of them is bold on both.
+fn wrapped_bold(fitted: &[Fitted], bold: &[(usize, Range<usize>)]) -> Vec<(usize, Range<usize>)> {
+    let mut moved = Vec::new();
+    for (row, fitted) in fitted.iter().enumerate() {
+        let end = fitted.start + fitted.text.chars().count().saturating_sub(fitted.indent);
+        for (_, range) in bold.iter().filter(|(line, _)| *line == fitted.line) {
+            let (from, to) = (range.start.max(fitted.start), range.end.min(end));
+            if from < to {
+                let shift = |at: usize| at - fitted.start + fitted.indent;
+                moved.push((row, shift(from)..shift(to)));
+            }
+        }
+    }
+    moved
+}
+
+/// The bold parts of the lines a side bar wrote, as far as [`truncate`] keeps
+/// them at `width`: the dots in place of what it cut are never bold.
+fn truncated_bold(
+    text: &str,
+    width: u16,
+    bold: &[(usize, Range<usize>)],
+) -> Vec<(usize, Range<usize>)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    bold.iter()
+        .filter_map(|(line, range)| {
+            let end = range.end.min(kept(lines.get(*line)?, width));
+            (range.start < end).then_some((*line, range.start..end))
         })
         .collect()
 }
@@ -2283,6 +2377,53 @@ mod tests {
         assert_eq!(side_panel(&tui, 40, 18), ["three", "four", "five", "six"]);
     }
 
+    /// The runs of `line` which are bold, and which reversed.
+    fn styled(line: &Line) -> (Vec<String>, Vec<String>) {
+        let with = |modifier| {
+            line.spans
+                .iter()
+                .filter(|s| s.style.add_modifier.contains(modifier))
+                .map(|s| s.content.to_string())
+                .collect()
+        };
+        (with(Modifier::BOLD), with(Modifier::REVERSED))
+    }
+
+    #[test]
+    fn part_of_a_line_can_be_bold_with_the_selection_over_it() {
+        let selection = Selection {
+            line: 0,
+            columns: 2..6,
+        };
+        let lines = highlighted(
+            "abcdefgh\nij",
+            Some(&selection),
+            &[],
+            &[(0, 0..4), (1, 1..9)],
+        );
+        assert_eq!(
+            styled(&lines[0]),
+            (
+                vec!["ab".to_owned(), "cd".to_owned()],
+                vec!["cd".to_owned(), "ef".to_owned()]
+            )
+        );
+        // A part running past the end of its line is bold as far as it goes.
+        assert_eq!(styled(&lines[1]), (vec!["j".to_owned()], vec![]));
+    }
+
+    #[test]
+    fn a_bold_part_follows_its_line_onto_the_lines_it_is_wrapped_into() {
+        // `bbb ccc` bold, broken after `bbb`: bold on both lines, and in the
+        // continuation after its indent.
+        let fitted = wrap_lines("aaa bbb ccc", 7, 2);
+        let bold = wrapped_bold(&fitted, &[(0, 4..11)]);
+        assert_eq!(bold, [(0, 4..7), (1, 2..5)]);
+        // Cut short, the dots are not part of what was bold.
+        assert_eq!(truncated_bold("abcdefghij", 8, &[(0, 2..9)]), [(0, 2..4)]);
+        assert_eq!(truncated_bold("abcdefghij", 8, &[(0, 5..9)]), []);
+    }
+
     #[test]
     fn marked_lines_are_bold_and_the_selection_is_still_drawn_over_one() {
         // A marked line can be the one the keys are on too -- a target which
@@ -2291,7 +2432,7 @@ mod tests {
             line: 1,
             columns: 0..1,
         };
-        let lines = highlighted("a\nb\nc", Some(&selection), &[1, 2]);
+        let lines = highlighted("a\nb\nc", Some(&selection), &[1, 2], &[]);
         assert!(!lines[0].style.add_modifier.contains(Modifier::BOLD));
         assert!(lines[1].style.add_modifier.contains(Modifier::BOLD));
         assert!(lines[2].style.add_modifier.contains(Modifier::BOLD));
@@ -2503,6 +2644,7 @@ mod tests {
                 text: "the help text".to_owned(),
                 overflow: SidebarOverflow::WRAP,
                 marked: Vec::new(),
+                bold: Vec::new(),
                 tails: false,
             })
         );
@@ -3316,6 +3458,9 @@ mod tests {
             text: "side bar text".to_owned(),
             overflow: SidebarOverflow::WRAP,
             marked: vec![0],
+            // Past the end of the line as well as in it, and no less so
+            // once the line is wrapped or cut.
+            bold: vec![(0, 2..40), (3, 0..1)],
             tails: false,
         };
         // Both ways of fitting the text, and the panel pinned to the end of a

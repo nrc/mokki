@@ -10,8 +10,10 @@ use crate::{
     cmd::{
         Column,
         args::{self, ParsedArg, ParsedArgKind, Symbol, is_range, is_symbol},
+        cmds::{Named, read_columns},
         column_text, quote,
     },
+    data::model::Model,
 };
 
 /// A test an event either passes or fails, written as an atom, or as an
@@ -187,8 +189,18 @@ impl Predicate {
     /// `!a & b == c` reads as `(!a) & (b == c)` with no parentheses in it.
     /// Parentheses are for the ties precedence leaves: `&` and `|` bind
     /// equally tightly, so which of them comes first has to be written down.
-    pub fn parse(args: &[ParsedArg]) -> Result<Predicate, UserError> {
-        let (predicate, rest) = Predicate::connective(args)?;
+    ///
+    /// `group(id)` is read against `model` into the fields of that group, and
+    /// stands for any of them: `x == group(a)` is `x == f | x == g` for its
+    /// fields `f` and `g`, and `group(a)` alone is `f | g`.
+    pub fn parse(args: &[ParsedArg], model: &Model) -> Result<Predicate, UserError> {
+        Ok(Predicate::parse_operand(args, model)?.into_predicate())
+    }
+
+    /// [`Predicate::parse`], stopping short of expanding a group which is the
+    /// whole of what was read: `(group(a))` is still a group to compare with.
+    fn parse_operand(args: &[ParsedArg], model: &Model) -> Result<Operand, UserError> {
+        let (predicate, rest) = Predicate::connective(args, model)?;
         match rest {
             [] => Ok(predicate),
             // The predicate ended and the arguments did not, so whatever
@@ -205,8 +217,11 @@ impl Predicate {
     /// `p`, `p & p & p`, `p | p | p`: the loosest binding, and the only level
     /// which chains -- and only in one operator, since `&` and `|` bind
     /// equally tightly and mixing them says nothing about which comes first.
-    fn connective(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
-        let (mut lhs, mut rest) = Predicate::comparison(args)?;
+    fn connective<'a>(
+        args: &'a [ParsedArg],
+        model: &Model,
+    ) -> Result<(Operand, &'a [ParsedArg]), UserError> {
+        let (mut lhs, mut rest) = Predicate::comparison(args, model)?;
         let mut chained: Option<Symbol> = None;
 
         while let Some((op, tail)) = Predicate::operator(rest, false) {
@@ -222,10 +237,15 @@ impl Predicate {
                 )));
             }
 
-            let (rhs, tail) = Predicate::comparison(tail)?;
-            check_operand(&op, "left", &lhs)?;
-            check_operand(&op, "right", &rhs)?;
-            lhs = Predicate::Binary(Box::new(lhs), op.clone(), Box::new(rhs));
+            let (rhs, tail) = Predicate::comparison(tail, model)?;
+            let (lhs_p, rhs_p) = (lhs.into_predicate(), rhs.into_predicate());
+            check_operand(&op, "left", &lhs_p)?;
+            check_operand(&op, "right", &rhs_p)?;
+            lhs = Operand::Predicate(Predicate::Binary(
+                Box::new(lhs_p),
+                op.clone(),
+                Box::new(rhs_p),
+            ));
             chained = Some(op);
             rest = tail;
         }
@@ -236,14 +256,31 @@ impl Predicate {
     /// `p`, `p == p`: a comparison takes a column on either side, so a chain
     /// of them can only be a mistake -- it is read left to right and rejected
     /// by that rule, which says more than refusing to read it would.
-    fn comparison(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
-        let (mut lhs, mut rest) = Predicate::range(args)?;
+    ///
+    /// A group on either side makes a comparison for each of its fields, any
+    /// of which may be true: with a group on both sides, one for each pair.
+    fn comparison<'a>(
+        args: &'a [ParsedArg],
+        model: &Model,
+    ) -> Result<(Operand, &'a [ParsedArg]), UserError> {
+        let (mut lhs, mut rest) = Predicate::range(args, model)?;
 
         while let Some((op, tail)) = Predicate::operator(rest, true) {
-            let (rhs, tail) = Predicate::range(tail)?;
-            check_operand(&op, "left", &lhs)?;
-            check_operand(&op, "right", &rhs)?;
-            lhs = Predicate::Binary(Box::new(lhs), op, Box::new(rhs));
+            let (rhs, tail) = Predicate::range(tail, model)?;
+            lhs.check(&op, "left")?;
+            rhs.check(&op, "right")?;
+            let rhs = rhs.operands();
+            let mut compared = Vec::new();
+            for l in lhs.operands() {
+                for r in &rhs {
+                    compared.push(Predicate::Binary(
+                        Box::new(l.clone()),
+                        op.clone(),
+                        Box::new(r.clone()),
+                    ));
+                }
+            }
+            lhs = Operand::Predicate(any(compared));
             rest = tail;
         }
 
@@ -254,8 +291,11 @@ impl Predicate {
     /// compares the line with a range. Read left to right as a comparison is,
     /// and for the same reason: `1..5..9` is then refused for having a range
     /// where an end belongs, which says what is wrong with it.
-    fn range(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
-        let (mut lhs, mut rest) = Predicate::unary(args)?;
+    fn range<'a>(
+        args: &'a [ParsedArg],
+        model: &Model,
+    ) -> Result<(Operand, &'a [ParsedArg]), UserError> {
+        let (mut lhs, mut rest) = Predicate::unary(args, model)?;
 
         while let [op, tail @ ..] = rest
             && let ParsedArgKind::Atom(args::Atom {
@@ -265,27 +305,31 @@ impl Predicate {
             }) = &op.kind
             && is_range(text)
         {
-            let (rhs, tail) = Predicate::unary(tail)?;
+            let (rhs, tail) = Predicate::unary(tail, model)?;
             // Literals only: a column at an end would make the range a
             // different one for every event, and no longer a value.
-            let end = |side, operand: &Predicate| {
+            let end = |side, operand: &Operand| {
                 match operand {
-                Predicate::Atom(atom @ (Atom::Number(_) | Atom::String(_))) => {
+                Operand::Predicate(Predicate::Atom(atom @ (Atom::Number(_) | Atom::String(_)))) => {
                     Ok(Box::new(atom.clone()))
                 }
-                Predicate::Atom(atom) => Err(op.error(format!(
+                Operand::Predicate(Predicate::Atom(atom)) => Err(op.error(format!(
                     "`{text}` makes a range out of two numbers or strings, and its {side} side is {atom}"
+                ))),
+                Operand::Group(id, _) => Err(op.error(format!(
+                    "`{text}` makes a range out of two numbers or strings, and its {side} side is the group `{}`",
+                    args::shown(id)
                 ))),
                 _ => Err(op.error(format!(
                     "`{text}` makes a range out of two numbers or strings, and its {side} side is a predicate"
                 ))),
             }
             };
-            lhs = Predicate::Atom(Atom::Range(Range {
+            lhs = Operand::Predicate(Predicate::Atom(Atom::Range(Range {
                 start: end("left", &lhs)?,
                 end: end("right", &rhs)?,
                 inclusive: text == "..=",
-            }));
+            })));
             rest = tail;
         }
 
@@ -295,7 +339,10 @@ impl Predicate {
     /// `!p`, or an operand on its own. The tightest binding there is, so `!`
     /// takes the one operand after it: negating a comparison needs the
     /// parentheses of `!(a == b)`.
-    fn unary(args: &[ParsedArg]) -> Result<(Predicate, &[ParsedArg]), UserError> {
+    fn unary<'a>(
+        args: &'a [ParsedArg],
+        model: &Model,
+    ) -> Result<(Operand, &'a [ParsedArg]), UserError> {
         match args {
             [
                 ParsedArg {
@@ -309,10 +356,11 @@ impl Predicate {
                 },
                 rest @ ..,
             ] if op.parse::<Symbol>() == Ok(Symbol::Not) => {
-                let (predicate, rest) = Predicate::unary(rest)?;
-                Ok((Predicate::Not(Box::new(predicate)), rest))
+                let (operand, rest) = Predicate::unary(rest, model)?;
+                let not = Predicate::Not(Box::new(operand.into_predicate()));
+                Ok((Operand::Predicate(not), rest))
             }
-            [arg, rest @ ..] => Ok((Predicate::operand(arg)?, rest)),
+            [arg, rest @ ..] => Ok((Predicate::operand(arg, model)?, rest)),
             [] => Err(UserError::Other(
                 "expected a predicate, found the end of the arguments".to_owned(),
             )),
@@ -321,7 +369,7 @@ impl Predicate {
 
     /// A column, or a parenthesised predicate -- which is where precedence
     /// starts again from the loosest binding.
-    fn operand(arg: &ParsedArg) -> Result<Predicate, UserError> {
+    fn operand(arg: &ParsedArg, model: &Model) -> Result<Operand, UserError> {
         match &arg.kind {
             ParsedArgKind::Atom(args::Atom {
                 text: name, quoted, ..
@@ -334,23 +382,30 @@ impl Predicate {
                 {
                     return Err(arg.error(format!("expected a predicate, found operator `{name}`")));
                 }
-                Ok(Predicate::Atom(Atom::parse(name, *quoted)))
+                Ok(Operand::Predicate(Predicate::Atom(Atom::parse(
+                    name, *quoted,
+                ))))
             }
-            ParsedArgKind::Group(args) => Predicate::parse(args),
-            // A call names a column and nothing else: `field(count)` is the
-            // one column which is written that way, so a call which is not
-            // one is an error rather than a string the way an unknown word
-            // is -- nobody types parentheses by mistake.
+            ParsedArgKind::Group(args) => Predicate::parse_operand(args, model),
+            // A call names a column or a group of them and nothing else:
+            // `field(count)` and `group(foo)` are written that way, so a call
+            // which is neither is an error rather than a string the way an
+            // unknown word is -- nobody types parentheses by mistake.
             ParsedArgKind::Call(..) => {
                 let (name, ..) = column_text(arg).expect("a call names a column");
-                match name.parse::<Column>() {
-                    Ok(column) => Ok(Predicate::Atom(Atom::Column(column))),
+                match read_columns(&name, model) {
+                    Ok(Named::Column(column)) => {
+                        Ok(Operand::Predicate(Predicate::Atom(Atom::Column(column))))
+                    }
+                    Ok(Named::Group(id, columns)) => Ok(Operand::Group(id, columns)),
                     Err(message) => Err(arg.error(message)),
                 }
             }
             // A module path, as `target == app::db` compares the target with:
             // the string it would be quoted.
-            ParsedArgKind::Path(p) => Ok(Predicate::Atom(Atom::String(p.text()))),
+            ParsedArgKind::Path(p) => {
+                Ok(Operand::Predicate(Predicate::Atom(Atom::String(p.text()))))
+            }
             ParsedArgKind::Pair(..) => Err(arg.error(format!("expected a predicate, found {arg}"))),
         }
     }
@@ -396,6 +451,65 @@ impl Predicate {
         fmt::Display::fmt(self, f)?;
         f.write_str(")")
     }
+}
+
+/// What a level of the parse reads before it is known what it is part of: a
+/// predicate, or `group(id)`, which a comparison makes one comparison of for
+/// each field and anything else reads as having any of them.
+///
+/// Never part of a [`Predicate`]: a group is read into its fields as the line
+/// is, so a filter says the same thing whatever events are read after it.
+enum Operand {
+    Predicate(Predicate),
+    /// The id as it was typed, for the errors which name it, and the fields
+    /// of the group, in alphabetical order and never none.
+    Group(String, Vec<Column>),
+}
+
+impl Operand {
+    /// The operand as a predicate of its own: a group is true of an event
+    /// which has any of its fields.
+    fn into_predicate(self) -> Predicate {
+        match self {
+            Operand::Predicate(predicate) => predicate,
+            Operand::Group(..) => any(self.operands()),
+        }
+    }
+
+    /// What the operand stands for on one side of a comparison: itself, or
+    /// each of a group's fields.
+    fn operands(self) -> Vec<Predicate> {
+        match self {
+            Operand::Predicate(predicate) => vec![predicate],
+            Operand::Group(_, columns) => columns
+                .into_iter()
+                .map(|column| Predicate::Atom(Atom::Column(column)))
+                .collect(),
+        }
+    }
+
+    /// [`check_operand`], for the operand of a comparison. A group is its
+    /// fields, which are columns, so it is compared the way a column is.
+    fn check(&self, symbol: &Symbol, side: &str) -> Result<(), UserError> {
+        match self {
+            Operand::Predicate(predicate) => check_operand(symbol, side, predicate),
+            Operand::Group(id, _) if *symbol == Symbol::Within && side == "right" => {
+                Err(UserError::Other(format!(
+                    "`<<` takes a range on its right, and its right side is the group `{}`",
+                    args::shown(id)
+                )))
+            }
+            Operand::Group(..) => Ok(()),
+        }
+    }
+}
+
+/// The predicates joined by `|`, in order, left to right: any of them.
+fn any(predicates: impl IntoIterator<Item = Predicate>) -> Predicate {
+    predicates
+        .into_iter()
+        .reduce(|lhs, rhs| Predicate::Binary(Box::new(lhs), Symbol::Or, Box::new(rhs)))
+        .expect("there is something to join")
 }
 
 /// The operator one argument reads as, if it is one an operator can be
@@ -505,7 +619,8 @@ mod tests {
 
     /// The predicate a whole line reads as, for the lines which read as one.
     fn predicate(input: &str) -> Predicate {
-        Predicate::parse(&args(input)).unwrap_or_else(|e| panic!("`{input}` is no predicate: {e}"))
+        Predicate::parse(&args(input), &Model::new())
+            .unwrap_or_else(|e| panic!("`{input}` is no predicate: {e}"))
     }
 
     /// Why a line is no predicate.
@@ -514,7 +629,7 @@ mod tests {
     /// about, and where in the line it was is
     /// `a_predicate_error_points_at_the_word_it_is_about`.
     fn not_a_predicate(input: &str) -> String {
-        match Predicate::parse(&args(input)) {
+        match Predicate::parse(&args(input), &Model::new()) {
             Ok(p) => panic!("`{input}` reads as a predicate: {p:?}"),
             Err(e) => e.message().to_owned(),
         }
@@ -522,7 +637,7 @@ mod tests {
 
     /// The span a line's error points at, for the errors which point at one.
     fn error_span(input: &str) -> Option<(usize, usize)> {
-        match Predicate::parse(&args(input)) {
+        match Predicate::parse(&args(input), &Model::new()) {
             Ok(p) => panic!("`{input}` reads as a predicate: {p:?}"),
             Err(UserError::InputError(e) | UserError::UnclosedParen(e, _)) => Some(e.span()),
             Err(UserError::Other(_)) => None,
@@ -1192,5 +1307,82 @@ mod tests {
                 not_a_predicate(input)
             );
         }
+    }
+
+    /// The predicate a line reads as against
+    /// [`grouped_model`](crate::cmd::cmds::grouped_model), whose groups
+    /// `group(id)` names.
+    fn grouped(input: &str) -> Result<String, String> {
+        Predicate::parse(&args(input), &crate::cmd::cmds::grouped_model())
+            .map(|p| p.to_string())
+            .map_err(|e| e.message().to_owned())
+    }
+
+    #[test]
+    fn a_group_is_any_of_its_fields() {
+        // Compared, a comparison with each field in alphabetical order, any
+        // of which will do.
+        assert_eq!(
+            grouped("group(foo.2) == 1").unwrap(),
+            "(field(a) == 1) | (field(y) == 1)"
+        );
+        assert_eq!(
+            grouped("level != g(load)").unwrap(),
+            "(level != field(path)) | (level != field(size))"
+        );
+        // Alone, an event which has any of them.
+        assert_eq!(grouped("group(foo.2)").unwrap(), "field(a) | field(y)");
+        assert_eq!(
+            grouped("!group(load)").unwrap(),
+            "!(field(path) | field(size))"
+        );
+        // A group of one field is that field.
+        assert_eq!(grouped("group(foo.1) >> 3").unwrap(), "field(x) >> 3");
+        assert_eq!(grouped("group(.1) & level").unwrap(), "field(z) & level");
+        // On both sides, one comparison for each pair.
+        assert_eq!(
+            grouped("group(foo.2) < group(load)").unwrap(),
+            "(((field(a) < field(path)) | (field(a) < field(size))) | (field(y) < field(path))) | (field(y) < field(size))"
+        );
+        assert_eq!(
+            grouped("group(load) << 1..5").unwrap(),
+            "(field(path) << 1..5) | (field(size) << 1..5)"
+        );
+    }
+
+    #[test]
+    fn a_group_in_parentheses_is_still_a_group() {
+        // A column in parentheses is still a column to compare, and a group
+        // has to be the same, or `x == (group(a))` would compare with a
+        // predicate.
+        assert_eq!(
+            grouped("(group(load)) == 1").unwrap(),
+            "(field(path) == 1) | (field(size) == 1)"
+        );
+        assert_eq!(
+            grouped("(group(load))").unwrap(),
+            "field(path) | field(size)"
+        );
+    }
+
+    #[test]
+    fn a_group_is_compared_the_way_a_column_is() {
+        assert_eq!(
+            grouped("level << group(load)").unwrap_err(),
+            "`<<` takes a range on its right, and its right side is the group `load`"
+        );
+        assert_eq!(
+            grouped("group(load) .. 3").unwrap_err(),
+            "`..` makes a range out of two numbers or strings, and its left side is the group `load`"
+        );
+        assert_eq!(
+            grouped("group(nope) == 1").unwrap_err(),
+            "no group of events with the id `nope`"
+        );
+        // Before any events have been read there is no group at all.
+        assert_eq!(
+            not_a_predicate("group(load)"),
+            "no group of events with the id `load`"
+        );
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     cmd::{
         CmdState, Column, Command,
         args::{ParsedArg, ParsedArgKind, shown},
-        cmds::{column_candidates, parse_column, parse_signed_column, split_sign},
+        cmds::{Named, column_candidates, parse_columns, parse_signed_columns, split_sign},
         column_text,
     },
     data::model::Model,
@@ -112,27 +112,62 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
                                 .to_vec(),
                         ));
                 }
-                match parse_signed_column(&name, pos, width)? {
-                    ("+", col) if state.columns.contains(&col) => {
+                match parse_signed_columns(&session.model, &name, pos, width)? {
+                    ("+", Named::Column(col)) if state.columns.contains(&col) => {
                         return Err(arg.error(format!("Column already displayed: {col}")));
                     }
-                    ("+", col) => state.columns.push(col),
-                    (_, col) if !state.columns.contains(&col) => {
+                    ("+", Named::Column(col)) => state.columns.push(col),
+                    (_, Named::Column(col)) if !state.columns.contains(&col) => {
                         return Err(arg.error(format!("Column not displayed: {col}")));
                     }
-                    (_, col) => state.columns.retain(|c| *c != col),
+                    (_, Named::Column(col)) => state.columns.retain(|c| *c != col),
+                    // The fields of a group are added where they are missing
+                    // and taken away where they are shown: only a line which
+                    // would change nothing at all is a mistake.
+                    ("+", Named::Group(id, cols)) => {
+                        let missing: Vec<Column> = cols
+                            .into_iter()
+                            .filter(|c| !state.columns.contains(c))
+                            .collect();
+                        if missing.is_empty() {
+                            return Err(arg.error(format!(
+                                "Every field of the group `{}` is already displayed",
+                                shown(&id)
+                            )));
+                        }
+                        state.columns.extend(missing);
+                    }
+                    (_, Named::Group(id, cols)) => {
+                        if !state.columns.iter().any(|c| cols.contains(c)) {
+                            return Err(arg.error(format!(
+                                "No field of the group `{}` is displayed",
+                                shown(&id)
+                            )));
+                        }
+                        state.columns.retain(|c| !cols.contains(c));
+                    }
                 }
             }
-            ParsedArgKind::Group(cols) => {
-                let cols = cols
-                    .iter()
-                    .map(|a| {
-                        let Some((name, pos, width)) = column_text(a) else {
-                            return Err(a.error(format!("Unexpected argument: {a}")));
-                        };
-                        parse_column(&name, pos, width)
-                    })
-                    .collect::<Result<Vec<Column>, UserError>>()?;
+            ParsedArgKind::Group(args) => {
+                let mut cols: Vec<Column> = Vec::new();
+                for a in args {
+                    let Some((name, pos, width)) = column_text(a) else {
+                        return Err(a.error(format!("Unexpected argument: {a}")));
+                    };
+                    match parse_columns(&session.model, &name, pos, width)? {
+                        Named::Column(col) => cols.push(col),
+                        // A field already in the set is where it was put: a
+                        // group is a way of naming many fields at once, and
+                        // some of them may have been named already.
+                        Named::Group(_, fields) => {
+                            for field in fields {
+                                if !cols.contains(&field) {
+                                    cols.push(field);
+                                }
+                            }
+                        }
+                    }
+                }
                 state.columns = cols;
             }
             ParsedArgKind::Pair(_) | ParsedArgKind::Path(_) => {
@@ -166,6 +201,7 @@ fn column_list(columns: &[Column]) -> String {
 mod tests {
     use super::*;
     use crate::cmd::cmds::{exec, exec_args};
+    use crate::input::InputSource;
 
     /// The message a line puts in the status bar.
     fn message(command: &Command, args: &str) -> String {
@@ -283,6 +319,71 @@ mod tests {
             message(&Command::columns(), "").contains("Currently displayed columns: time, message"),
             "{}",
             message(&Command::columns(), "")
+        );
+    }
+
+    /// Run `columns` with each of `lines` in turn, in a session which has
+    /// read [`grouped_model`](crate::cmd::cmds::grouped_model) and shows
+    /// `start`: the columns it ends up showing, or the first error.
+    fn displayed(start: Vec<Column>, lines: &[&str]) -> Result<Vec<Column>, String> {
+        let mut session = Session::new(InputSource::None, crate::cmd::cmds::grouped_model(), None);
+        session.state.columns = start;
+        for line in lines {
+            exec(&mut session, &Command::columns(), line).map_err(|e| e.message().to_owned())?;
+        }
+        Ok(session.state.columns)
+    }
+
+    fn field(name: &str) -> Column {
+        Column::Field(name.to_owned())
+    }
+
+    #[test]
+    fn adding_a_group_adds_the_fields_it_does_not_already_show() {
+        // After what is shown, in alphabetical order, and a field shown
+        // already stays where it was.
+        assert_eq!(
+            displayed(vec![field("y"), Column::Message], &["+group(foo.2)"]),
+            Ok(vec![field("y"), Column::Message, field("a")])
+        );
+        assert_eq!(
+            displayed(vec![field("x")], &["+group(foo.1)"]),
+            Err("Every field of the group `foo.1` is already displayed".to_owned())
+        );
+    }
+
+    #[test]
+    fn removing_a_group_removes_the_fields_of_it_which_are_shown() {
+        assert_eq!(
+            displayed(
+                vec![field("a"), Column::Message, field("y")],
+                &["-group(foo.2)"]
+            ),
+            Ok(vec![Column::Message])
+        );
+        // One shown field is enough for the line to do something.
+        assert_eq!(displayed(vec![field("path")], &["-g(load)"]), Ok(vec![]));
+        assert_eq!(
+            displayed(vec![Column::Message], &["-group(load)"]),
+            Err("No field of the group `load` is displayed".to_owned())
+        );
+        assert_eq!(
+            displayed(vec![], &["+group(foo)"]).unwrap_err(),
+            "more than one group has the id `foo`, so it needs a number: `foo.1`, `foo.2`"
+        );
+    }
+
+    #[test]
+    fn a_group_in_a_set_is_its_fields() {
+        // A field named before the group is not named again by it.
+        assert_eq!(
+            displayed(vec![], &["(time field(size) group(load) message)"]),
+            Ok(vec![
+                Column::Time,
+                field("size"),
+                field("path"),
+                Column::Message
+            ])
         );
     }
 }

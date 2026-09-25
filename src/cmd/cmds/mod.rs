@@ -1,11 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     InputError, UserError,
     cmd::{
-        Column, Command, FIELD_CALL,
+        Column, Command, FIELD_CALL, GROUP_CALL,
         args::{Atom, ParsedArg, ParsedArgKind, is_word},
-        column_text, lookup_cmd, quote,
+        column_text, lookup_cmd, parse_group, quote,
     },
     data::model::Model,
     input::InputSource,
@@ -32,6 +35,7 @@ macro_rules! available_columns {
   - `location` - `filename:line`
   - `thread` - either `thread_name` or `thread_id`.
   - `field(NAME)` - a custom field called NAME.
+  - `group(ID)` - the fields of the group of events `fields by event` lists as ID (`foo` or `foo.2`), in alphabetical order.
 "
     };
 }
@@ -110,6 +114,8 @@ pub struct TextSidebar {
     text: String,
     /// How far a wrapped line's continuations are indented.
     indent: usize,
+    /// The parts of lines drawn in bold; see [`SidebarController::bold`].
+    bold: Vec<(usize, Range<usize>)>,
 }
 
 impl TextSidebar {
@@ -119,7 +125,13 @@ impl TextSidebar {
             title,
             text,
             indent: SidebarOverflow::INDENT,
+            bold: Vec::new(),
         }
+    }
+
+    /// Draw the parts of lines in `bold` in bold.
+    pub(super) fn with_bold(self, bold: Vec<(usize, Range<usize>)>) -> TextSidebar {
+        TextSidebar { bold, ..self }
     }
 
     /// Indent a wrapped line's continuations by `indent` columns rather than
@@ -146,6 +158,10 @@ impl SidebarController for TextSidebar {
         SidebarOverflow::Wrap {
             indent: self.indent,
         }
+    }
+
+    fn bold(&self) -> Vec<(usize, Range<usize>)> {
+        self.bold.clone()
     }
 
     fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
@@ -229,6 +245,20 @@ fn complete_command_name(index: usize, arg: Option<&ParsedArg>, extra: &[&str]) 
 #[cfg(test)]
 fn session() -> Session {
     Session::new(InputSource::None, Model::new(), None)
+}
+
+/// A model whose events `fields by event` groups as `bare`, which carries
+/// nothing but a message; `foo.1`, with `x`; `foo.2`, with `a` and `y`;
+/// `load`, with `path` and `size`; and `.1`, with no message and `z`.
+#[cfg(test)]
+pub(crate) fn grouped_model() -> Model {
+    Model::from_lines([
+        r#"{"level":"INFO","fields":{"message":"load ok","size":1,"path":"/a"}}"#,
+        r#"{"level":"INFO","fields":{"message":"foo one","x":1}}"#,
+        r#"{"level":"INFO","fields":{"message":"foo two","y":1,"a":2}}"#,
+        r#"{"level":"INFO","fields":{"message":"bare"}}"#,
+        r#"{"level":"INFO","fields":{"z":1}}"#,
+    ])
 }
 
 /// Run `command` in `session` with the arguments a typed line would have
@@ -374,7 +404,9 @@ fn finished_column_text(arg: &ParsedArg) -> Option<String> {
         ParsedArgKind::Atom(a) if !a.quoted => Some(a.text.clone()),
         ParsedArgKind::Call(..) => {
             let (text, ..) = column_text(arg)?;
-            text.parse::<Column>().ok()?;
+            if parse_group(&text).is_none() {
+                text.parse::<Column>().ok()?;
+            }
             Some(text)
         }
         _ => None,
@@ -388,7 +420,8 @@ fn finished_column_text(arg: &ParsedArg) -> Option<String> {
 /// Each name ends in a space: it is finished, so what the user types next is
 /// the next thing rather than more of this one. A field column is named by a
 /// call rather than by a word, so what is offered for one is the start of the
-/// call, `field(`, with no space: what comes next is the field name.
+/// call, `field(`, with no space: what comes next is the field name. A group
+/// of fields is the same, with `group(`.
 fn column_candidates(typed: &str) -> Vec<String> {
     let (sign, name) = split_sign(typed);
     Column::ALL
@@ -397,9 +430,10 @@ fn column_candidates(typed: &str) -> Vec<String> {
         .filter(|c| c.starts_with(name))
         .map(|c| format!("{sign}{c} "))
         .chain(
-            FIELD_CALL
-                .starts_with(name)
-                .then(|| format!("{sign}{FIELD_CALL}(")),
+            [FIELD_CALL, GROUP_CALL]
+                .into_iter()
+                .filter(|call| call.starts_with(name))
+                .map(|call| format!("{sign}{call}(")),
         )
         .collect()
 }
@@ -412,31 +446,78 @@ fn split_sign(text: &str) -> (&str, &str) {
     }
 }
 
-/// One column name, with the span it was typed over kept on the error so it
-/// can be pointed at. `Column`'s own `FromStr` knows the name and nothing
-/// about where it came from, so the span is added here.
+/// What the name of a column names: the column, or with `group(id)`, the
+/// fields of that group of events.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Named {
+    Column(Column),
+    /// The id as it was typed, and the group's fields as columns, in
+    /// alphabetical order -- never none of them.
+    Group(String, Vec<Column>),
+}
+
+impl Named {
+    /// Every column named, one for a column and the fields for a group.
+    pub(crate) fn columns(&self) -> &[Column] {
+        match self {
+            Named::Column(column) => std::slice::from_ref(column),
+            Named::Group(_, columns) => columns,
+        }
+    }
+}
+
+/// Read `name` as a column or as a group of fields; see [`Named`].
+///
+/// A group is read into its fields here, against the events read so far,
+/// rather than kept as a group: what the line asked for is the fields the
+/// group had when it was typed, whatever events arrive after it.
+pub(crate) fn read_columns(name: &str, model: &Model) -> Result<Named, String> {
+    match parse_group(name) {
+        Some(id) => {
+            let fields = fields::group_fields(model, &id)?;
+            Ok(Named::Group(
+                id,
+                fields
+                    .into_iter()
+                    .map(|f| Column::Field(f.to_owned()))
+                    .collect(),
+            ))
+        }
+        None => name.parse().map(Named::Column),
+    }
+}
+
+/// One column name, or a group of fields, with the span it was typed over kept
+/// on the error so it can be pointed at. [`read_columns`] knows the name and
+/// nothing about where it came from, so the span is added here.
 ///
 /// The span is passed in rather than measured off the name: the name is the
 /// column as it reads, which is not always the text the user typed -- a call
 /// is written back out with its spacing and its quotes gone.
-fn parse_column(name: &str, position: usize, width: usize) -> Result<Column, UserError> {
-    name.parse()
-        .map_err(|s| InputError::new(position, width.max(1), s).into())
+fn parse_columns(
+    model: &Model,
+    name: &str,
+    position: usize,
+    width: usize,
+) -> Result<Named, UserError> {
+    read_columns(name, model).map_err(|s| InputError::new(position, width.max(1), s).into())
 }
 
-/// A column name with a `+` or `-` in front of it or not, and the sign.
+/// A column name or a group of fields with a `+` or `-` in front of it or
+/// not, and the sign.
 ///
 /// An error about the name points past the sign, which is one character of
 /// the argument and no part of the name.
-fn parse_signed_column(
-    text: &str,
+fn parse_signed_columns<'a>(
+    model: &Model,
+    text: &'a str,
     position: usize,
     width: usize,
-) -> Result<(&str, Column), UserError> {
+) -> Result<(&'a str, Named), UserError> {
     let (sign, name) = split_sign(text);
     let skip = sign.len();
-    let column = parse_column(name, position + skip, width.saturating_sub(skip))?;
-    Ok((sign, column))
+    let named = parse_columns(model, name, position + skip, width.saturating_sub(skip))?;
+    Ok((sign, named))
 }
 
 /// The field columns a half-typed call could be finished as: `f(co` could be
@@ -445,14 +526,36 @@ fn parse_signed_column(
 /// The word in front of the parens is written out in full, since a prefix of
 /// it is a way of typing the call rather than another spelling of it, and a
 /// sign in front of that is carried along as it is on a word.
+///
+/// A call of `group` is finished the same way, with the ids of the groups of
+/// events: `g(fo` could be `group(foo.1)`.
 fn complete_field_call(model: &Model, name: &Atom, args: &[ParsedArg]) -> Vec<String> {
     if name.quoted {
         return Vec::new();
     }
     let (sign, word) = split_sign(&name.text);
-    if word.is_empty() || !FIELD_CALL.starts_with(word) {
-        return Vec::new();
-    }
+    // A field name is written the way it has to be typed, and an id as it
+    // is: letters and digits and a dot, which starts an atom when a digit
+    // follows it, so `.1` needs no quotes.
+    let (call, names): (_, Vec<(String, String)>) = match word {
+        "" => return Vec::new(),
+        _ if FIELD_CALL.starts_with(word) => (
+            FIELD_CALL,
+            model
+                .field_names()
+                .iter()
+                .filter_map(|f| Some((f.clone(), writable(f)?)))
+                .collect(),
+        ),
+        _ if GROUP_CALL.starts_with(word) => (
+            GROUP_CALL,
+            fields::group_ids(model)
+                .into_iter()
+                .map(|id| (id.clone(), id))
+                .collect(),
+        ),
+        _ => return Vec::new(),
+    };
 
     // One name goes between the parens, so anything else in there is no call
     // this can finish.
@@ -467,11 +570,10 @@ fn complete_field_call(model: &Model, name: &Atom, args: &[ParsedArg]) -> Vec<St
         _ => return Vec::new(),
     };
 
-    model
-        .field_names()
+    names
         .iter()
-        .filter(|field| field.starts_with(typed))
-        .filter_map(|field| Some(format!("{sign}{FIELD_CALL}({}) ", writable(field)?)))
+        .filter(|(name, _)| name.starts_with(typed))
+        .map(|(_, written)| format!("{sign}{call}({written}) "))
         .collect()
 }
 
@@ -648,6 +750,29 @@ mod tests {
     }
 
     #[test]
+    fn a_half_typed_group_is_finished_with_the_ids_of_the_groups() {
+        let model = grouped_model();
+        assert_eq!(
+            finished(&model, "group(fo"),
+            ["group(foo.1) ", "group(foo.2) "]
+        );
+        assert_eq!(finished(&model, "-g(l"), ["-group(load) "]);
+        // Every id, in the order `fields by event` lists them in, the one
+        // with no message last -- unquoted, since a dot and a digit start an
+        // atom.
+        assert_eq!(
+            finished(&model, "gr("),
+            [
+                "group(bare) ",
+                "group(foo.1) ",
+                "group(foo.2) ",
+                "group(load) ",
+                "group(.1) "
+            ]
+        );
+    }
+
+    #[test]
     fn a_half_typed_word_could_be_the_start_of_a_call() {
         // `f` begins `field(` as much as it begins `filename`, so both are
         // offered, once each; the parens are not followed by a space, since
@@ -655,7 +780,10 @@ mod tests {
         assert_eq!(column_candidates("f"), ["filename ", "field("]);
         assert_eq!(column_candidates("-fi"), ["-filename ", "-field("]);
         assert_eq!(column_candidates("field"), ["field("]);
-        assert_eq!(column_candidates("g"), Vec::<String>::new());
+        // No column's name starts with `g`, so a group is all it can begin.
+        assert_eq!(column_candidates("g"), ["group("]);
+        assert_eq!(column_candidates("+gr"), ["+group("]);
+        assert_eq!(column_candidates("x"), Vec::<String>::new());
         assert_eq!(column_candidates("fields"), Vec::<String>::new());
     }
 

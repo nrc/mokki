@@ -133,7 +133,9 @@ mod tests {
                 (Column::Level, Order::Descending),
                 (Column::Span, Order::Ascending),
             ],
-            filter: Some(Predicate::parse(&parse_args("level >= warn").unwrap()).unwrap()),
+            filter: Some(
+                Predicate::parse(&parse_args("level >= warn").unwrap(), &Model::new()).unwrap(),
+            ),
             sort_filters: vec![Column::Span],
             search: Some("it's".to_owned()),
         }

@@ -3,7 +3,7 @@ use crate::{
     cmd::{
         CmdState, Column, Command,
         args::{Atom, ParsedArg, ParsedArgKind, Symbol},
-        cmds::{column_candidates, parse_signed_column},
+        cmds::{Named, column_candidates, parse_signed_columns},
         column_text,
         predicate::{Atom as PredicateAtom, Predicate},
     },
@@ -115,27 +115,30 @@ fn sort(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
             );
             let (name, pos, width) =
                 column_text(&args[0]).expect("an atom or a call names a column");
-            let column = parse_sort_column(&name, pos, width)?;
+            let (named, order) = parse_sort_column(&session.model, &name, pos, width)?;
             // The columns the last `sort` line required go with it: what is
             // left out is part of the order which is being replaced, not part
             // of the filter the user asked for.
             state.sort_filters.clear();
             if required {
-                require_column(state, column.0.clone());
+                for column in named.columns() {
+                    require_column(state, column.clone());
+                }
             }
-            state.sort = vec![column];
+            state.sort = named.columns().iter().map(|c| (c.clone(), order)).collect();
         }
         Some(ParsedArgKind::Group(args)) => {
             // The argument each column was read from is carried along
             // with it, so that the second of two can be pointed at
             // rather than only named.
-            let mut cols: Vec<((Column, Order), bool, &ParsedArg)> = Vec::new();
+            let mut cols: Vec<((Named, Order), bool, &ParsedArg)> = Vec::new();
             for a in args {
                 if let ParsedArgKind::Atom(atom) = &a.kind
                     && is_bang(atom)
                 {
                     // A `!` is an argument of its own, so it marks the column
-                    // in front of it; there has to be one.
+                    // in front of it -- every field of it, for a group; there
+                    // has to be one.
                     let Some((_, required, _)) = cols.last_mut() else {
                         return Err(a.error("`!` has to follow a column name".to_owned()));
                     };
@@ -145,21 +148,39 @@ fn sort(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
                 let Some((name, pos, width)) = column_text(a) else {
                     return Err(a.error(format!("Unexpected argument: `{a}`")));
                 };
-                cols.push((parse_sort_column(&name, pos, width)?, false, a));
+                cols.push((
+                    parse_sort_column(&session.model, &name, pos, width)?,
+                    false,
+                    a,
+                ));
             }
 
-            for (i, ((col, _), _, arg)) in cols.iter().enumerate() {
-                if cols[..i].iter().any(|((c, _), _, _)| c == col) {
-                    return Err(arg.error(format!("Duplicate sort column: `{col}`")));
-                }
-            }
+            // A column named twice is a mistake, but a field a group names
+            // again is one it was not written to name: a group is a way of
+            // naming many fields at once, so it sorts by the ones left.
+            let mut sort: Vec<(Column, Order)> = Vec::new();
+            let mut named: Vec<&Column> = Vec::new();
             state.sort_filters.clear();
-            for ((col, _), required, _) in &cols {
-                if *required {
-                    require_column(state, col.clone());
+            for ((cols, order), required, arg) in &cols {
+                for col in cols.columns() {
+                    if sort.iter().any(|(c, _)| c == col) {
+                        match cols {
+                            Named::Column(_) if named.contains(&col) => {
+                                return Err(arg.error(format!("Duplicate sort column: `{col}`")));
+                            }
+                            _ => continue,
+                        }
+                    }
+                    if let Named::Column(_) = cols {
+                        named.push(col);
+                    }
+                    if *required {
+                        require_column(state, col.clone());
+                    }
+                    sort.push((col.clone(), *order));
                 }
             }
-            state.sort = cols.into_iter().map(|(col, _, _)| col).collect();
+            state.sort = sort;
         }
         Some(p @ (ParsedArgKind::Pair(_) | ParsedArgKind::Path(_))) => {
             return Err(UserError::Other(format!("Unexpected argument: `{p}`")));
@@ -169,13 +190,15 @@ fn sort(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     Ok(())
 }
 
-/// One sort column, read from `COL`, `+COL` or `-COL`.
+/// One sort column, or a group of fields sorted the same way, read from
+/// `COL`, `+COL` or `-COL`.
 fn parse_sort_column(
+    model: &Model,
     arg: &str,
     position: usize,
     width: usize,
-) -> Result<(Column, Order), UserError> {
-    let (sign, column) = parse_signed_column(arg, position, width)?;
+) -> Result<(Named, Order), UserError> {
+    let (sign, column) = parse_signed_columns(model, arg, position, width)?;
     let order = match sign {
         "-" => Order::Descending,
         // `+` is allowed but says nothing: ascending is the default.
@@ -547,7 +570,8 @@ mod tests {
     /// Run `sort` in a session whose filter is `filter`.
     fn exec_filtered(filter: &str, args: &str) -> Session {
         let mut session = session();
-        session.state.filter = Some(Predicate::parse(&parse_args(filter).unwrap()).unwrap());
+        session.state.filter =
+            Some(Predicate::parse(&parse_args(filter).unwrap(), &Model::new()).unwrap());
         exec(&mut session, &Command::sort(), args).unwrap();
         session
     }
@@ -636,5 +660,54 @@ mod tests {
             panic!("`origin` is no column");
         };
         assert_eq!(error.message(), "no column named `origin`");
+    }
+
+    /// The sort order and the required columns `sort` leaves with `args`, in
+    /// a session which has read
+    /// [`grouped_model`](crate::cmd::cmds::grouped_model).
+    fn sorted_by_group(args: &str) -> (Vec<(Column, Order)>, Vec<Column>) {
+        let mut session = Session::new(
+            crate::input::InputSource::None,
+            crate::cmd::cmds::grouped_model(),
+            None,
+        );
+        exec(&mut session, &Command::sort(), args)
+            .unwrap_or_else(|e| panic!("`sort {args}` failed: {e}"));
+        (session.state.sort, session.state.sort_filters)
+    }
+
+    #[test]
+    fn a_group_sorts_by_its_fields_in_alphabetical_order() {
+        let field = |name: &str| Column::Field(name.to_owned());
+        // The sign is every field's.
+        assert_eq!(
+            sorted_by_group("-group(foo.2)"),
+            (
+                vec![
+                    (field("a"), Order::Descending),
+                    (field("y"), Order::Descending)
+                ],
+                vec![]
+            )
+        );
+        // And so is the `!`.
+        assert_eq!(
+            sorted_by_group("group(load)!").1,
+            [field("path"), field("size")]
+        );
+        // In a set, a field named already is left where it was: a group names
+        // many fields at once, not that one again.
+        assert_eq!(
+            sorted_by_group("(-field(size) group(load) time)").0,
+            [
+                (field("size"), Order::Descending),
+                (field("path"), Order::Ascending),
+                (Column::Time, Order::Ascending),
+            ]
+        );
+        assert_eq!(
+            sorted_by_group("(group(foo.1) group(load)!)").1,
+            [field("path"), field("size")]
+        );
     }
 }

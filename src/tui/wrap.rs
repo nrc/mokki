@@ -24,39 +24,87 @@ pub(super) fn wrap(text: &str, width: u16) -> String {
 /// can line them up with something in the line they carry on, or not indent
 /// them at all.
 pub(super) fn wrap_with(text: &str, width: u16, indent: usize) -> String {
-    // Nothing fits in no columns at all, and every rule below would divide
-    // that nothing up further.
-    if width == 0 {
-        return text.to_owned();
-    }
-
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        wrap_line(line, usize::from(width), indent, &mut lines);
-    }
-
-    lines.join("\n")
+    wrap_lines(text, width, indent)
+        .into_iter()
+        .map(|fitted| fitted.text)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-/// Wrap one line, pushing the lines it becomes onto `out`.
-fn wrap_line(line: &str, width: usize, indent: usize, out: &mut Vec<String>) {
+/// A line [`wrap_lines`] made, and where in the text it was made from.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Fitted {
+    pub text: String,
+    /// The line of the text it is all or part of.
+    pub line: usize,
+    /// How many characters into that line the first character after the
+    /// indent is.
+    pub start: usize,
+    /// How many spaces the line starts with which are not in the text.
+    pub indent: usize,
+}
+
+/// [`wrap_with`], as the lines it makes and where each came from, so that a
+/// column of the text as it was written can be found in the lines it became.
+///
+/// After its indent, a line is always a run of the text with nothing left out:
+/// the only characters wrapping drops are the spaces where a line was broken,
+/// which is always at the start of a continuation.
+pub(super) fn wrap_lines(text: &str, width: u16, indent: usize) -> Vec<Fitted> {
+    let mut lines = Vec::new();
+    for (n, line) in text.split('\n').enumerate() {
+        // Nothing fits in no columns at all, and every rule below would
+        // divide that nothing up further.
+        if width == 0 {
+            lines.push(Fitted::whole(n, line));
+        } else {
+            wrap_line(line, n, usize::from(width), indent, &mut lines);
+        }
+    }
+    lines
+}
+
+impl Fitted {
+    /// Line `n` of the text, `line`, as it stands.
+    fn whole(n: usize, line: &str) -> Fitted {
+        Fitted {
+            text: line.to_owned(),
+            line: n,
+            start: 0,
+            indent: 0,
+        }
+    }
+}
+
+/// Wrap one line, the `n`th, pushing the lines it becomes onto `out`.
+fn wrap_line(line: &str, n: usize, width: usize, indent: usize, out: &mut Vec<Fitted>) {
     // A line which fits is passed on as it stands, with nothing to decide.
     if line.chars().count() <= width {
-        out.push(line.to_owned());
+        out.push(Fitted::whole(n, line));
         return;
     }
 
     // The indent has to leave room for a character after it, so a panel as
     // narrow as the indent goes without one.
     let indent = if width > indent { indent } else { 0 };
+    // How many characters into `line` a part of it starts. Every part is a
+    // slice of it, which is how this can be told.
+    let offset = |part: &str| {
+        line[..part.as_ptr().addr() - line.as_ptr().addr()]
+            .chars()
+            .count()
+    };
 
     let before = out.len();
     let mut current = String::new();
     let mut len = 0;
+    // Where in `line` the text of `current` starts, once it has some, and
+    // how many spaces of indent come before it.
+    let mut start = None;
+    let mut current_indent = 0;
     // Whether `current` holds a word yet, which is what decides whether
     // starting a new line would make any progress.
     let mut started = false;
-
     for (spaces, word) in words(line) {
         // The whitespace in front of the word is put back with it rather than
         // stood in for by one space, so a run of them survives being wrapped
@@ -73,6 +121,7 @@ fn wrap_line(line: &str, width: usize, indent: usize, out: &mut Vec<String>) {
             let available = width.saturating_sub(len + gap_len);
 
             if rest.chars().count() <= available {
+                start = start.or_else(|| Some(offset(if gap.is_empty() { rest } else { gap })));
                 current.push_str(gap);
                 current.push_str(rest);
                 len += gap_len + rest.chars().count();
@@ -89,6 +138,7 @@ fn wrap_line(line: &str, width: usize, indent: usize, out: &mut Vec<String>) {
                 // moving it to a line of its own would not make it fit there
                 // either. The gap stays with it, this being the line it
                 // starts on.
+                start = start.or_else(|| Some(offset(if gap.is_empty() { rest } else { gap })));
                 current.push_str(gap);
                 let taken: String = rest.chars().take(available).collect();
                 rest = &rest[taken.len()..];
@@ -99,9 +149,15 @@ fn wrap_line(line: &str, width: usize, indent: usize, out: &mut Vec<String>) {
             // wide to keep would otherwise leave an empty line above the word
             // it was in front of.
             if !current.is_empty() {
-                out.push(mem::take(&mut current));
+                out.push(Fitted {
+                    text: mem::take(&mut current),
+                    line: n,
+                    start: start.take().unwrap_or(0),
+                    indent: current_indent,
+                });
             }
             current.extend(std::iter::repeat_n(' ', indent));
+            current_indent = indent;
             len = indent;
             started = false;
             gap = "";
@@ -109,12 +165,17 @@ fn wrap_line(line: &str, width: usize, indent: usize, out: &mut Vec<String>) {
     }
 
     if started {
-        out.push(current);
+        out.push(Fitted {
+            text: current,
+            line: n,
+            start: start.unwrap_or(0),
+            indent: current_indent,
+        });
     } else if out.len() == before {
         // A line of nothing but whitespace, too long to have been passed
         // through: it still has to leave a line behind, or the lines below
         // it would move up.
-        out.push(String::new());
+        out.push(Fitted::whole(n, ""));
     }
 }
 
@@ -134,26 +195,29 @@ const CUT: usize = 4;
 /// the next would read as an entry of its own. Counted in characters, as
 /// [`wrap`] counts them.
 pub(super) fn truncate(text: &str, width: u16) -> String {
-    // Nothing fits in no columns at all, and a line cut to nothing would be
-    // three dots which do not fit either.
-    if width == 0 {
-        return text.to_owned();
-    }
-
-    let width = usize::from(width);
     text.split('\n')
         .map(|line| {
-            if line.chars().count() <= width {
-                return line.to_owned();
+            let kept = kept(line, width);
+            match kept == line.chars().count() {
+                true => line.to_owned(),
+                false => line.chars().take(kept).chain(ELLIPSIS.chars()).collect(),
             }
-            // A panel too narrow for the mark itself keeps no characters of
-            // the line: what is there to read is that something was cut.
-            let mut cut: String = line.chars().take(width.saturating_sub(CUT)).collect();
-            cut.push_str(ELLIPSIS);
-            cut
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// How many characters of `line` [`truncate`] keeps of it at `width`.
+pub(super) fn kept(line: &str, width: u16) -> usize {
+    let len = line.chars().count();
+    // Nothing fits in no columns at all, and a line cut to nothing would be
+    // three dots which do not fit either.
+    if width == 0 || len <= usize::from(width) {
+        return len;
+    }
+    // A panel too narrow for the mark itself keeps no characters of the line:
+    // what is there to read is that something was cut.
+    usize::from(width).saturating_sub(CUT)
 }
 
 /// The words of a line, each with the whitespace which came before it.
@@ -251,6 +315,43 @@ mod tests {
     #[test]
     fn a_word_which_fits_on_a_line_of_its_own_is_moved_rather_than_broken() {
         assert_eq!(wrap("ab cdefg", 7), "ab\n  cdefg");
+    }
+
+    /// Each line [`wrap_lines`] makes, as `(text, line, start, indent)`.
+    fn origins(text: &str, width: u16) -> Vec<(String, usize, usize, usize)> {
+        wrap_lines(text, width, INDENT)
+            .into_iter()
+            .map(|f| (f.text, f.line, f.start, f.indent))
+            .collect()
+    }
+
+    #[test]
+    fn a_wrapped_line_says_where_in_the_text_it_came_from() {
+        // The space the line was broken at is in neither line, so the
+        // continuation starts a character after the first line ends.
+        assert_eq!(
+            origins("one two three\nx", 7),
+            [
+                ("one two".to_owned(), 0, 0, 0),
+                ("  three".to_owned(), 0, 8, 2),
+                ("x".to_owned(), 1, 0, 0),
+            ]
+        );
+        // Whitespace too wide to keep is dropped from the front of the first
+        // line too, which leaves it indented like a continuation.
+        assert_eq!(
+            origins("     abc", 4),
+            [("  ab".to_owned(), 0, 5, 2), ("  c".to_owned(), 0, 7, 2)]
+        );
+        // Counted in characters, as the widths are.
+        assert_eq!(
+            origins("éé éé", 3),
+            [
+                ("éé".to_owned(), 0, 0, 0),
+                ("  é".to_owned(), 0, 3, 2),
+                ("  é".to_owned(), 0, 4, 2)
+            ]
+        );
     }
 
     #[test]

@@ -107,7 +107,9 @@ mod tests {
         State {
             columns: vec![Column::Message, Column::Level],
             sort: vec![(Column::Level, Order::Descending)],
-            filter: Some(Predicate::parse(&parse_args("level >= warn").unwrap()).unwrap()),
+            filter: Some(
+                Predicate::parse(&parse_args("level >= warn").unwrap(), &Model::new()).unwrap(),
+            ),
             sort_filters: vec![Column::Level],
             search: Some("warn".to_owned()),
         }

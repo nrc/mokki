@@ -52,13 +52,13 @@ impl Command {
                     Symbol::AndEq => Symbol::And,
                     _ => Symbol::Or,
                 };
-                let rhs = Predicate::parse(rest)?;
+                let rhs = Predicate::parse(rest, &session.model)?;
                 state.filter = Some(match state.filter.clone() {
                     Some(lhs) => lhs.join(op, rhs)?,
                     None => rhs,
                 });
             } else {
-                state.filter = Some(Predicate::parse(&args)?);
+                state.filter = Some(Predicate::parse(&args, &session.model)?);
             }
 
             Ok(())
@@ -83,7 +83,7 @@ range     ::= value `..` value | value `..=` value
 value     ::= number | string
 op        ::= `==` | `!=` | `<` | `>` | `<=` | `>=` | `>>` | `>>>` | `>><`
 
-Where COL is the name of a column -- or `field(NAME)`, which is the field called NAME out of the ones the log line carried, and which any prefix of `field` will do for -- a string is a single word or quoted string, `>>` is the 'contains' operator, `>>>` is 'starts with', and `>><` is 'ends with'. `<<` is 'within': `line << 10..20` is lines 10 to 19, `line << 10..=20` includes line 20 too, and the ends are compared the way `>=` and `<` would compare them, so `level << info..=warn` is infos and warnings. Any fragment may be wrapped in parentheses for precedence.
+Where COL is the name of a column -- or `field(NAME)`, which is the field called NAME out of the ones the log line carried, and which any prefix of `field` will do for, or `group(ID)`, which is any of the fields of the group of events `fields by event` lists as ID, so `x == group(foo)` is `x == field(a) | x == field(b)` and `group(foo)` alone is `field(a) | field(b)` -- a string is a single word or quoted string, `>>` is the 'contains' operator, `>>>` is 'starts with', and `>><` is 'ends with'. `<<` is 'within': `line << 10..20` is lines 10 to 19, `line << 10..=20` includes line 20 too, and the ends are compared the way `>=` and `<` would compare them, so `level << info..=warn` is infos and warnings. Any fragment may be wrapped in parentheses for precedence.
 
 An atomic COL is true if there is any value in that column for an event.
 
@@ -137,7 +137,8 @@ mod tests {
 
     #[test]
     fn filter_sets_the_predicate_the_line_reads_as() {
-        let expected = Predicate::parse(&parse_args("level >= warn").unwrap()).unwrap();
+        let expected =
+            Predicate::parse(&parse_args("level >= warn").unwrap(), &Model::new()).unwrap();
         assert_eq!(filter("level >= warn"), Some(expected));
     }
 
@@ -174,7 +175,7 @@ mod tests {
         let state = session.state;
         assert_eq!(
             state.filter,
-            Some(Predicate::parse(&parse_args("message >> x").unwrap()).unwrap())
+            Some(Predicate::parse(&parse_args("message >> x").unwrap(), &Model::new()).unwrap())
         );
     }
 

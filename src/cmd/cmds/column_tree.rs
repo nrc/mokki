@@ -424,7 +424,7 @@ mod tests {
 
     /// A predicate as a line reads it.
     fn predicate(input: &str) -> Predicate {
-        Predicate::parse(&parse_args(input).unwrap()).unwrap()
+        Predicate::parse(&parse_args(input).unwrap(), &Model::new()).unwrap()
     }
 
     /// The filter `toggle` leaves for a target, written back out as a line.

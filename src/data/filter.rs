@@ -367,7 +367,7 @@ mod tests {
             sort: vec![(Column::Time, Order::Ascending)],
             filter: filter.map(|f| {
                 let args = parse_args(f).expect("the filter parses");
-                Predicate::parse(&args).expect("the filter is a predicate")
+                Predicate::parse(&args, &Model::new()).expect("the filter is a predicate")
             }),
             sort_filters: required.to_vec(),
             search: search.map(str::to_owned),
@@ -572,7 +572,7 @@ mod tests {
         let state = State {
             columns: vec![Column::Message],
             sort: vec![(Column::Level, Order::Descending)],
-            filter: Some(Predicate::parse(&args).unwrap()),
+            filter: Some(Predicate::parse(&args, &Model::new()).unwrap()),
             sort_filters: Vec::new(),
             search: None,
         };
@@ -719,7 +719,7 @@ mod tests {
         // `message >> timeout` writable without quotes. Parentheses are not
         // typed by mistake, so a call which names no column is reported.
         let args = parse_args("nonesuch(count)").expect("the arguments parse");
-        let Err(error) = Predicate::parse(&args) else {
+        let Err(error) = Predicate::parse(&args, &Model::new()) else {
             panic!("`nonesuch(count)` names no column");
         };
         assert_eq!(error.message(), "no column named `nonesuch(count)`");

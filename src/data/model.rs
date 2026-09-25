@@ -25,6 +25,10 @@ pub struct Model {
     /// so this is what `field(name)` can be asked for and what the `fields`
     /// command lists; see [`Model::field_names`].
     field_names: Vec<String>,
+    /// Every kind of event there is, ordered by message and then by field
+    /// names, for `fields by event` to list. Kept as the events arrive for
+    /// the same reason as `field_names`.
+    event_kinds: Vec<EventKind>,
     /// Every target the events carry, in alphabetical order, for the `targets`
     /// command to list. Kept as the events arrive for the same reason as
     /// `field_names`.
@@ -88,6 +92,7 @@ impl Model {
             // same has the same field names -- the interning tables are left
             // out for the same reason.
             field_names: _,
+            event_kinds: _,
             targets: _,
             unspanned: _,
             span_ids: _,
@@ -146,6 +151,23 @@ impl Event {
     pub(super) fn message(&self) -> Option<String> {
         Some(self.field("message")?.string()?.to_owned())
     }
+}
+
+/// Events which have the same message and carry fields of the same names,
+/// taken to be one event logged from one place.
+///
+/// tracing's JSON names no callsite, and the file and line are behind builder
+/// flags which are often off, so this is the nearest thing to one there is to
+/// read. A message with values formatted into it makes every event its own
+/// kind, which is what those events look like from here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventKind {
+    /// `None` for events with no message, or one which is not a string.
+    pub message: Option<String>,
+    /// In alphabetical order, whatever order the log line wrote them in, so
+    /// that two events carrying the same fields are one kind. The message is
+    /// one of them, as it is in [`Model::field_names`].
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Hash)]
@@ -318,6 +340,7 @@ impl Model {
             by_thread: Vec::new(),
             root_spans: Vec::new(),
             field_names: Vec::new(),
+            event_kinds: Vec::new(),
             targets: Vec::new(),
             unspanned: false,
             span_ids: HashMap::new(),
@@ -347,6 +370,12 @@ impl Model {
     /// [`Model::field_names`](Self::field_names) on the struct.
     pub fn field_names(&self) -> &[String] {
         &self.field_names
+    }
+
+    /// Every kind of event there is, ordered by message and then by field
+    /// names.
+    pub fn event_kinds(&self) -> &[EventKind] {
+        &self.event_kinds
     }
 
     /// Every target the events carry, in alphabetical order; see
@@ -390,6 +419,37 @@ impl Model {
         self.events.len()
     }
 
+    /// Add the kind of an event carrying `fields` to the kinds there are, if
+    /// it is not one of them yet.
+    ///
+    /// Looked for with borrowed text, so the common case -- a kind already
+    /// seen -- builds no strings.
+    fn intern_kind(&mut self, fields: &[(String, Value)]) {
+        let message = fields
+            .iter()
+            .find(|(name, _)| name == "message")
+            .and_then(|(_, value)| value.string())
+            .map(String::as_str);
+        let mut names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+
+        let found = self.event_kinds.binary_search_by(|kind| {
+            kind.message.as_deref().cmp(&message).then_with(|| {
+                kind.fields
+                    .iter()
+                    .map(String::as_str)
+                    .cmp(names.iter().copied())
+            })
+        });
+        if let Err(at) = found {
+            let kind = EventKind {
+                message: message.map(str::to_owned),
+                fields: names.into_iter().map(str::to_owned).collect(),
+            };
+            self.event_kinds.insert(at, kind);
+        }
+    }
+
     /// Add one deserialized event, interning its spans, source file and thread.
     pub fn push(&mut self, event: &json::Event) -> EventId {
         let id = EventId::from_index(self.events.len());
@@ -412,6 +472,7 @@ impl Model {
                 self.field_names.insert(at, name.clone());
             }
         }
+        self.intern_kind(&fields);
         if let Some(target) = &event.target
             && let Err(at) = self.targets.binary_search(target)
         {
@@ -863,6 +924,37 @@ mod tests {
         );
 
         assert!(Model::new().field_names().is_empty());
+    }
+
+    #[test]
+    fn the_kinds_of_event_are_gathered_as_the_events_are_read() {
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"a","count":3,"route":"/api"}}"#,
+            // The same fields in another order, with other values: the same
+            // kind, since neither of those says where an event came from.
+            r#"{"level":"INFO","fields":{"route":"/x","message":"a","count":4}}"#,
+            // The same message and other fields, which is another kind.
+            r#"{"level":"INFO","fields":{"message":"a","elapsed_ms":1.5}}"#,
+            // No message, and a message which is not a string: neither has
+            // one, so both are the same kind.
+            r#"{"level":"INFO","fields":{"count":1}}"#,
+            r#"{"level":"INFO","fields":{"message":7}}"#,
+        ]);
+        let kind = |message: Option<&str>, fields: &[&str]| EventKind {
+            message: message.map(str::to_owned),
+            fields: fields.iter().map(|f| f.to_string()).collect(),
+        };
+        // Ordered by message, the events with none first, and then by fields.
+        assert_eq!(
+            model.event_kinds(),
+            [
+                kind(None, &["count"]),
+                kind(None, &["message"]),
+                kind(Some("a"), &["count", "message", "route"]),
+                kind(Some("a"), &["elapsed_ms", "message"]),
+            ]
+        );
+        assert!(Model::new().event_kinds().is_empty());
     }
 
     #[test]
