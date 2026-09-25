@@ -1,7 +1,4 @@
-use std::{
-    ops::Range,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use crate::{
     InputError, UserError,
@@ -97,8 +94,7 @@ pub const CMD_HELP_BREAKS: [bool; 18] = [
     false, false, false, false, false,
 ];
 
-/// A side bar which is a page of text to read: the help, and the list of
-/// fields.
+/// A side bar which is a page of text to read: the help.
 ///
 /// It does not take the focus as it opens -- most often it is being read to
 /// find out what to type next, so the keys stay with the command input, and
@@ -110,8 +106,6 @@ pub struct TextSidebar {
     text: String,
     /// How far a wrapped line's continuations are indented.
     indent: usize,
-    /// The parts of lines drawn in bold; see [`SidebarController::bold`].
-    bold: Vec<(usize, Range<usize>)>,
 }
 
 impl TextSidebar {
@@ -121,13 +115,7 @@ impl TextSidebar {
             title,
             text,
             indent: SidebarOverflow::INDENT,
-            bold: Vec::new(),
         }
-    }
-
-    /// Draw the parts of lines in `bold` in bold.
-    pub(super) fn with_bold(self, bold: Vec<(usize, Range<usize>)>) -> TextSidebar {
-        TextSidebar { bold, ..self }
     }
 
     /// Indent a wrapped line's continuations by `indent` columns rather than
@@ -154,10 +142,6 @@ impl SidebarController for TextSidebar {
         SidebarOverflow::Wrap {
             indent: self.indent,
         }
-    }
-
-    fn bold(&self) -> Vec<(usize, Range<usize>)> {
-        self.bold.clone()
     }
 
     fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {

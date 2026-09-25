@@ -259,7 +259,7 @@ fn disjunction_of<'a>(predicate: &'a Predicate, axis: &Axis) -> Option<Vec<(Symb
 
 /// The parts of the filter's top-level conjunction: `a & (b & c)` is `a`,
 /// `b` and `c`.
-fn conjuncts(predicate: &Predicate) -> Vec<&Predicate> {
+pub(super) fn conjuncts(predicate: &Predicate) -> Vec<&Predicate> {
     match predicate {
         Predicate::Binary(lhs, Symbol::And, rhs) => {
             let mut parts = conjuncts(lhs);

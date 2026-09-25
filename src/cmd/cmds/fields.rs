@@ -6,13 +6,17 @@ use std::{
 use crate::{
     UserError,
     cmd::{
-        Command,
-        args::{ParsedArg, ParsedArgKind, shown},
-        cmds::{TextSidebar, placeholder_arg},
+        Column, Command,
+        args::{ParsedArg, ParsedArgKind, Symbol, shown},
+        cmds::{column_tree::conjuncts, placeholder_arg},
+        predicate::{Atom, Predicate},
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session},
+    session::{
+        Completion, History, Key, KeyPress, Selection, Session, SidebarController, SidebarOverflow,
+        State, View,
+    },
 };
 
 impl Command {
@@ -29,6 +33,8 @@ Each message gives its group an id, drawn in bold: its first four letters and di
 FILTER: list only the fields whose names contain this text. By event, a group whose messages contain it is listed with all its fields, and an id with a number -- `foo.2`, unquoted -- lists only the group it is the id of. `foo.0` lists every group with the id `foo`, numbered or not. Any other filter with a dot in it has to be quoted.
 
 The displayed list of names are the legal inputs to the `field` helper, and by event, the ids are the legal inputs to the `group` helper: `foo` or `foo.2`, but not `foo.0`.
+
+Up and down move through the list, and enter or space adds the selected field to the filter as `field(NAME)`, or takes it out again. By event, up and down move from group to group, right moves into the fields of the selected group and left out again, and up and down go round the fields of the group they are in. A group is added to the filter as all of its fields, or taken out once all of them are in it. The fields in the filter are ORed together, and ANDed with the rest of the filter. The ones already in it are shown in bold, and so is a group all of whose fields are.
 ",
             signature: "fields [by event]? [FILTER]?",
             historic: false,
@@ -122,74 +128,38 @@ fn parse_args(args: &[ParsedArg]) -> Result<(bool, Option<&ParsedArg>), UserErro
 }
 
 fn fields(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let model = &session.model;
-    let view = &mut session.view_state;
     let (by_event, filter) = parse_args(&args)?;
     let filter = match filter {
         None => Filter::None,
         Some(arg) => Filter::read(arg, by_event)?,
     };
-
-    let title = match (by_event, &filter) {
-        (false, Filter::None) => "Fields".to_owned(),
-        (true, Filter::None) => "Fields by event".to_owned(),
-        (false, filter) => format!("Fields >> `{filter}`"),
-        (true, Filter::Text(_)) => format!("Fields by event >> `{filter}`"),
-        (true, Filter::Id(..)) => format!("Fields of `{filter}`"),
-    };
-
-    let (listed, bold) = match by_event {
-        false => {
-            let listed = matching(model.field_names(), filter.text())
-                .map(shown)
-                .collect::<Vec<_>>()
-                .join("\n");
-            (listed, Vec::new())
-        }
-        true => grouped(model, &filter),
-    };
-
-    let text = match (listed.is_empty(), by_event, &filter) {
-        (false, ..) => listed,
-        (true, _, Filter::None) => "No fields.".to_owned(),
-        (true, false, filter) => format!("No fields containing `{filter}`."),
-        (true, true, Filter::Text(_)) => format!("No fields or messages containing `{filter}`."),
-        (true, true, Filter::Id(..)) => format!("No group of events with the id `{filter}`."),
-    };
-
-    let sidebar = TextSidebar::new("fields", title, text).with_bold(bold);
-    // Further in than the fields under a label, so that the rest of a label
-    // too long for one line does not read as one of them.
-    let sidebar = match by_event {
-        true => sidebar.with_indent(FIELD_INDENT.len() * 2),
-        false => sidebar,
-    };
-    view.show_sidebar(Box::new(sidebar));
-
+    let sidebar = FieldsSidebar::new(&session.model, by_event, filter);
+    session.view_state.show_sidebar(Box::new(sidebar));
     Ok(())
 }
 
 /// What the fields listed are picked by.
-enum Filter<'a> {
+#[derive(Debug, Clone, PartialEq)]
+enum Filter {
     None,
     /// The fields whose names hold this, and by event, the groups whose
     /// messages do too.
-    Text(&'a str),
+    Text(String),
     /// The group with this id and number, or with `0`, every group with this
     /// id.
-    Id(&'a str, usize),
+    Id(String, usize),
 }
 
-impl<'a> Filter<'a> {
+impl Filter {
     /// The filter `arg`, which is an atom: quoted, text to look for, and
     /// unquoted, the same unless it has a dot in it -- which only an id with
     /// a number after it can have, and only by event.
-    fn read(arg: &'a ParsedArg, by_event: bool) -> Result<Filter<'a>, UserError> {
+    fn read(arg: &ParsedArg, by_event: bool) -> Result<Filter, UserError> {
         let ParsedArgKind::Atom(atom) = &arg.kind else {
             return Err(arg.error(format!("Unexpected argument: {arg}")));
         };
         if atom.quoted || !atom.text.contains('.') {
-            return Ok(Filter::Text(&atom.text));
+            return Ok(Filter::Text(atom.text.clone()));
         }
         if !by_event {
             return Err(arg.error(format!(
@@ -203,7 +173,7 @@ impl<'a> Filter<'a> {
             && n.chars().all(|c| c.is_ascii_digit())
             && let Ok(n) = n.parse()
         {
-            return Ok(Filter::Id(id, n));
+            return Ok(Filter::Id(id.to_owned(), n));
         }
         Err(arg.error(format!(
             "Expected the id of a group and its number, like `foo.1`, or a quoted filter: found {arg}"
@@ -212,7 +182,7 @@ impl<'a> Filter<'a> {
 
     /// The text a field's name has to hold, which is nothing -- anything
     /// holds that -- unless it is text.
-    fn text(&self) -> &'a str {
+    fn text(&self) -> &str {
         match self {
             Filter::Text(text) => text,
             _ => "",
@@ -220,13 +190,373 @@ impl<'a> Filter<'a> {
     }
 }
 
-impl std::fmt::Display for Filter<'_> {
+impl std::fmt::Display for Filter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Filter::None => Ok(()),
             Filter::Text(text) => f.write_str(&shown(text)),
             Filter::Id(id, n) => write!(f, "{id}.{n}"),
         }
+    }
+}
+
+/// The side bar `fields` opens: a list of the fields, or by event of the
+/// groups and the fields under each, to pick from into the filter.
+///
+/// The list is taken from the model on every refresh rather than once as the
+/// side bar opens, since the input can grow a new field under it.
+struct FieldsSidebar {
+    by_event: bool,
+    filter: Filter,
+    listing: Listing,
+    /// The fields in the filter on the screen, as of the last refresh; see
+    /// [`filtered`].
+    filtered: Vec<String>,
+    /// Where the keys are.
+    place: Place,
+    /// The [`key`](Pickable::key)s of what `place` is on, the entry and the
+    /// field inside it, so that the selection stays on them as the list
+    /// changes under it.
+    placed: Option<(Vec<String>, Option<Vec<String>>)>,
+}
+
+/// An entry of a [`Listing`], and by event, one of the fields inside it --
+/// or the group itself, for `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Place {
+    entry: usize,
+    inside: Option<usize>,
+}
+
+impl FieldsSidebar {
+    fn new(model: &Model, by_event: bool, filter: Filter) -> FieldsSidebar {
+        FieldsSidebar {
+            listing: listing(model, by_event, &filter),
+            by_event,
+            filter,
+            filtered: Vec::new(),
+            place: Place::default(),
+            placed: None,
+        }
+    }
+
+    fn entry(&self, place: Place) -> Option<&Pickable> {
+        let entry = self.listing.entries.get(place.entry)?;
+        match place.inside {
+            None => Some(entry),
+            Some(i) => entry.inside.get(i),
+        }
+    }
+
+    fn select(&mut self, place: Place, view: &dyn View) {
+        self.place = place;
+        self.placed = self.listing.entries.get(place.entry).map(|entry| {
+            let inside = place.inside.and_then(|i| entry.inside.get(i));
+            (entry.key.clone(), inside.map(|field| field.key.clone()))
+        });
+        view.set_sidebar_selection(self.entry(place).map(|entry| Selection {
+            line: entry.line,
+            columns: entry.columns.clone(),
+        }));
+    }
+
+    /// Put the selection back on what it was on, after the list is taken
+    /// again -- or, where that has gone, as near to where it was as the list
+    /// now reaches.
+    fn settle(&mut self, view: &dyn View) {
+        let entries = &self.listing.entries;
+        let place = self
+            .placed
+            .as_ref()
+            .and_then(|(key, inside)| {
+                let entry = entries.iter().position(|e| e.key == *key)?;
+                // A field gone from under its group leaves the keys on the
+                // group.
+                let inside = inside
+                    .as_ref()
+                    .and_then(|key| entries[entry].inside.iter().position(|f| f.key == *key));
+                Some(Place { entry, inside })
+            })
+            .unwrap_or(Place {
+                entry: self.place.entry.min(entries.len().saturating_sub(1)),
+                inside: None,
+            });
+        self.select(place, view);
+    }
+
+    /// Toggle the fields of the entry the keys are on in the filter.
+    fn pick(&self, session: &mut Session, view: &dyn View) {
+        let Some(entry) = self.entry(self.place) else {
+            return;
+        };
+        // A group whose events carry nothing but a message: nothing to
+        // toggle.
+        if entry.fields.is_empty() {
+            return;
+        }
+        // Toggled against the state on the screen, which is the one a line
+        // runs from -- in the middle of a walk through the history too -- and
+        // run as a line rather than set directly, so that it is a frame in
+        // the history like any other filter, and saved.
+        let line = match toggle(session.state.filter.clone(), &entry.fields) {
+            Some(filter) => format!("filter {filter}"),
+            None => "filter".to_owned(),
+        };
+        session.handle_input(&line, view);
+    }
+}
+
+impl SidebarController for FieldsSidebar {
+    fn command(&self) -> &'static str {
+        "fields"
+    }
+
+    fn title(&self) -> String {
+        match (self.by_event, &self.filter) {
+            (false, Filter::None) => "Fields".to_owned(),
+            (true, Filter::None) => "Fields by event".to_owned(),
+            (false, filter) => format!("Fields >> `{filter}`"),
+            (true, filter @ Filter::Text(_)) => format!("Fields by event >> `{filter}`"),
+            (true, filter @ Filter::Id(..)) => format!("Fields of `{filter}`"),
+        }
+    }
+
+    fn display(&self) -> String {
+        if !self.listing.lines.is_empty() {
+            return self.listing.lines.join("\n");
+        }
+        match (self.by_event, &self.filter) {
+            (_, Filter::None) => "No fields.".to_owned(),
+            (false, filter) => format!("No fields containing `{filter}`."),
+            (true, filter @ Filter::Text(_)) => {
+                format!("No fields or messages containing `{filter}`.")
+            }
+            (true, filter @ Filter::Id(..)) => {
+                format!("No group of events with the id `{filter}`.")
+            }
+        }
+    }
+
+    /// The marks are from the filter on the screen, rather than the newest
+    /// one: in the middle of a walk through the history, the table is a
+    /// frame's, and a pick is run from that frame's filter.
+    fn refresh(
+        &mut self,
+        model: &Model,
+        _history: &History,
+        _newest: &State,
+        shown: &State,
+        view: &dyn View,
+    ) {
+        self.listing = listing(model, self.by_event, &self.filter);
+        self.filtered = shown.filter.as_ref().map(filtered).unwrap_or_default();
+        self.settle(view);
+    }
+
+    /// One field or label to a line, so a long one is cut short rather than
+    /// wrapped into what would read as another -- and so that the selection
+    /// and the marks, which count the lines as written, land where they
+    /// should.
+    fn overflow(&self) -> SidebarOverflow {
+        SidebarOverflow::Truncate
+    }
+
+    /// A list to pick from, so the keys go to it as it opens.
+    fn takes_focus(&self) -> bool {
+        true
+    }
+
+    /// Every line of an entry whose fields are all in the filter: a field, or
+    /// a group's label.
+    fn marked(&self) -> Vec<usize> {
+        self.listing
+            .entries
+            .iter()
+            .flat_map(|entry| std::iter::once(entry).chain(&entry.inside))
+            .filter(|entry| {
+                !entry.fields.is_empty() && entry.fields.iter().all(|f| self.filtered.contains(f))
+            })
+            .flat_map(|entry| entry.lines.clone())
+            .collect()
+    }
+
+    fn bold(&self) -> Vec<(usize, Range<usize>)> {
+        self.listing.bold.clone()
+    }
+
+    fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View) {
+        let Place { entry, inside } = self.place;
+        let fields = self
+            .listing
+            .entries
+            .get(entry)
+            .map_or(0, |entry| entry.inside.len());
+        let place = match (key.key, inside) {
+            // Inside a group, round its fields rather than out of it: left is
+            // the way out.
+            (Key::Up, Some(i)) => Place {
+                entry,
+                inside: Some((i + fields - 1) % fields),
+            },
+            (Key::Down, Some(i)) => Place {
+                entry,
+                inside: Some((i + 1) % fields),
+            },
+            // From entry to entry, stopping at either end rather than
+            // wrapping round, as a tree does. By event, that is from group to
+            // group, past the fields under each.
+            (Key::Up, None) => Place {
+                entry: entry.saturating_sub(1),
+                inside: None,
+            },
+            (Key::Down, None) if entry + 1 < self.listing.entries.len() => Place {
+                entry: entry + 1,
+                inside: None,
+            },
+            // Only a group has fields inside it, so without `by event` these
+            // do nothing.
+            (Key::Right, None) if fields > 0 => Place {
+                entry,
+                inside: Some(0),
+            },
+            (Key::Left, Some(_)) => Place {
+                entry,
+                inside: None,
+            },
+            (Key::Enter | Key::Char(' '), _) => return self.pick(session, view),
+            _ => return,
+        };
+        self.select(place, view);
+    }
+}
+
+/// The field `predicate` asks for the events carrying, if it is `field(name)`
+/// and nothing else.
+fn field_of(predicate: &Predicate) -> Option<&str> {
+    match predicate {
+        Predicate::Atom(Atom::Column(Column::Field(name))) => Some(name),
+        _ => None,
+    }
+}
+
+/// The fields a predicate ORs together, if that is all it does:
+/// `field(a) | field(b)`, which is also what `group(foo)` is read as, or a
+/// single `field(a)`.
+fn disjunction_of(predicate: &Predicate) -> Option<Vec<&str>> {
+    match predicate {
+        Predicate::Binary(lhs, Symbol::Or, rhs) => {
+            let mut fields = disjunction_of(lhs)?;
+            fields.extend(disjunction_of(rhs)?);
+            Some(fields)
+        }
+        _ => Some(vec![field_of(predicate)?]),
+    }
+}
+
+/// The fields the filter holds the events to carrying one of: every field in
+/// a disjunction of them in the top-level conjunction.
+///
+/// Only there, for the reason [`column_tree`](super::column_tree) gives for
+/// its values: `level == warn | field(a)` keeps events without `a` too.
+fn filtered(filter: &Predicate) -> Vec<String> {
+    conjuncts(filter)
+        .into_iter()
+        .filter_map(disjunction_of)
+        .flatten()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `field(a) | field(b) | ...`, ORed left to right as the parser reads a chain
+/// of them; `None` for no fields at all.
+fn disjunction<S: AsRef<str>>(fields: &[S]) -> Option<Predicate> {
+    fields
+        .iter()
+        .map(|f| Predicate::Atom(Atom::Column(Column::Field(f.as_ref().to_owned()))))
+        .reduce(|lhs, rhs| Predicate::Binary(Box::new(lhs), Symbol::Or, Box::new(rhs)))
+}
+
+/// The filter with `fields` put into it, or taken out of it if every one of
+/// them is there already -- for a field, whether it is, and for a group,
+/// whether the whole of it is.
+///
+/// Taken out of every disjunction of fields in the top-level conjunction, and
+/// a disjunction left with nothing in it goes altogether. Those which are not
+/// there already are ORed onto the first of them, or where there is none,
+/// ANDed onto the end of the filter as a disjunction of their own. Everything
+/// else in the filter is left as it was written.
+fn toggle(filter: Option<Predicate>, fields: &[String]) -> Option<Predicate> {
+    let held = filter.as_ref().map(filtered).unwrap_or_default();
+    let missing: Vec<&str> = fields
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !held.iter().any(|h| h == f))
+        .collect();
+    if missing.is_empty() {
+        return remove(filter?, fields);
+    }
+    let Some(filter) = filter else {
+        return disjunction(&missing);
+    };
+    let mut added = false;
+    let filter = add(filter, &missing, &mut added);
+    Some(match added {
+        true => filter,
+        false => Predicate::Binary(
+            Box::new(filter),
+            Symbol::And,
+            Box::new(disjunction(&missing)?),
+        ),
+    })
+}
+
+/// The predicate with `fields` taken out of each disjunction of fields in the
+/// conjunction; `None` where nothing is left.
+fn remove(predicate: Predicate, fields: &[String]) -> Option<Predicate> {
+    match predicate {
+        Predicate::Binary(lhs, Symbol::And, rhs) => {
+            match (remove(*lhs, fields), remove(*rhs, fields)) {
+                (Some(lhs), Some(rhs)) => {
+                    Some(Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs)))
+                }
+                (one, None) | (None, one) => one,
+            }
+        }
+        predicate => match disjunction_of(&predicate) {
+            Some(held) if held.iter().any(|h| fields.iter().any(|f| f == h)) => {
+                let kept: Vec<&str> = held
+                    .into_iter()
+                    .filter(|h| !fields.iter().any(|f| f == h))
+                    .collect();
+                disjunction(&kept)
+            }
+            _ => Some(predicate),
+        },
+    }
+}
+
+/// `fields` ORed one at a time onto the first disjunction of fields in the
+/// conjunction, with `added` set if there was one.
+fn add(predicate: Predicate, fields: &[&str], added: &mut bool) -> Predicate {
+    match predicate {
+        Predicate::Binary(lhs, Symbol::And, rhs) => {
+            let lhs = add(*lhs, fields, added);
+            let rhs = add(*rhs, fields, added);
+            Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs))
+        }
+        predicate if !*added && disjunction_of(&predicate).is_some() => {
+            *added = true;
+            fields.iter().fold(predicate, |lhs, field| {
+                Predicate::Binary(
+                    Box::new(lhs),
+                    Symbol::Or,
+                    Box::new(Predicate::Atom(Atom::Column(Column::Field(
+                        (*field).to_owned(),
+                    )))),
+                )
+            })
+        }
+        predicate => predicate,
     }
 }
 
@@ -488,15 +818,75 @@ pub(super) fn group_ids(model: &Model) -> Vec<String> {
         .collect()
 }
 
-/// The text of `fields by event`, and the parts of its lines in bold: for each
-/// group `filter` leaves, a label of the group's messages, one to a line, and
-/// the fields under it.
+/// The text of the side bar, the parts of its lines in bold, and what on it
+/// can be picked.
+#[derive(Debug, Default)]
+struct Listing {
+    lines: Vec<String>,
+    bold: Vec<(usize, Range<usize>)>,
+    entries: Vec<Pickable>,
+}
+
+/// Something in the side bar the keys can be on: a field, or by event a group.
+#[derive(Debug)]
+struct Pickable {
+    /// What it is known by from one refresh to the next: a field's name, or
+    /// every field of a group's events, message and all -- which is what
+    /// makes it a group, where its id is only its place among the others.
+    key: Vec<String>,
+    /// The line the selection is drawn on, and the columns of it.
+    line: usize,
+    columns: Range<usize>,
+    /// Every line it is drawn on, which are marked while it is in the filter:
+    /// a group's label can take several.
+    lines: Range<usize>,
+    /// What picking it toggles in the filter: a field, or all of a group's.
+    fields: Vec<String>,
+    /// By event, the fields listed under a group, which right moves into.
+    inside: Vec<Pickable>,
+}
+
+impl Pickable {
+    /// A field listed on `line`, `indent` columns in.
+    fn field(line: usize, indent: usize, name: &str) -> Pickable {
+        Pickable {
+            key: vec![name.to_owned()],
+            line,
+            columns: indent..indent + shown(name).chars().count(),
+            lines: line..line + 1,
+            fields: vec![name.to_owned()],
+            inside: Vec::new(),
+        }
+    }
+}
+
+fn listing(model: &Model, by_event: bool, filter: &Filter) -> Listing {
+    match by_event {
+        false => flat(model, filter),
+        true => grouped(model, filter),
+    }
+}
+
+/// The fields whose names hold the filter, one to a line.
+fn flat(model: &Model, filter: &Filter) -> Listing {
+    let mut listing = Listing::default();
+    for name in matching(model.field_names(), filter.text()) {
+        listing
+            .entries
+            .push(Pickable::field(listing.lines.len(), 0, name));
+        listing.lines.push(shown(name));
+    }
+    listing
+}
+
+/// The listing of `fields by event`: for each group `filter` leaves, a label
+/// of the group's messages, one to a line, and the fields under it.
 ///
 /// A group is left out when none of its fields hold a filter of text and its
 /// label does not either; when its label does, all its fields are listed.
-fn grouped(model: &Model, filter: &Filter) -> (String, Vec<(usize, Range<usize>)>) {
-    let mut text = Vec::new();
-    let mut bold = Vec::new();
+/// Picking a group picks all its fields, whether or not the filter lists them.
+fn grouped(model: &Model, filter: &Filter) -> Listing {
+    let mut listing = Listing::default();
     for group in groups(model) {
         // A group whose events carry nothing but a message has no fields to
         // list, but is still listed when it is looked for, by its label.
@@ -506,7 +896,7 @@ fn grouped(model: &Model, filter: &Filter) -> (String, Vec<(usize, Range<usize>)
                 let listed = group
                     .aliases
                     .iter()
-                    .any(|a| a.id == *id && (*n == 0 || a.number == Some(*n)));
+                    .any(|a| a.id == id && (*n == 0 || a.number == Some(*n)));
                 (listed, matching(group.fields, "").collect())
             }
             Filter::Text(filter) => {
@@ -514,7 +904,7 @@ fn grouped(model: &Model, filter: &Filter) -> (String, Vec<(usize, Range<usize>)
                     .aliases
                     .iter()
                     .filter_map(|alias| alias.messages[0])
-                    .any(|message| cut(message).0.contains(filter));
+                    .any(|message| cut(message).0.contains(filter.as_str()));
                 match labelled {
                     true => (true, matching(group.fields, "").collect()),
                     false => {
@@ -528,25 +918,52 @@ fn grouped(model: &Model, filter: &Filter) -> (String, Vec<(usize, Range<usize>)
             continue;
         }
 
+        let label = listing.lines.len();
         for alias in &group.aliases {
             let (line, parts) = alias.line();
-            bold.extend(parts.into_iter().map(|part| (text.len(), part)));
-            text.push(line);
+            let at = listing.lines.len();
+            listing
+                .bold
+                .extend(parts.into_iter().map(|part| (at, part)));
+            listing.lines.push(line);
             // The rest of the messages with this id say nothing the id does
             // not, however much else they differ by.
             if alias.messages.len() > 1 {
-                text.push(format!("{FIELD_INDENT}..."));
+                listing.lines.push(format!("{FIELD_INDENT}..."));
             }
         }
-        text.extend(fields.iter().map(|f| format!("{FIELD_INDENT}{}", shown(f))));
+        let labels = label..listing.lines.len();
+        let mut inside = Vec::new();
+        for field in fields {
+            inside.push(Pickable::field(
+                listing.lines.len(),
+                FIELD_INDENT.len(),
+                field,
+            ));
+            listing
+                .lines
+                .push(format!("{FIELD_INDENT}{}", shown(field)));
+        }
+        listing.entries.push(Pickable {
+            key: group.fields.to_vec(),
+            line: label,
+            columns: 0..listing.lines[label].chars().count(),
+            lines: labels,
+            fields: matching(group.fields, "").map(str::to_owned).collect(),
+            inside,
+        });
     }
-    (text.join("\n"), bold)
+    listing
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cmd::cmds::exec, input::InputSource};
+    use crate::{
+        cmd::cmds::{exec, grouped_model},
+        input::InputSource,
+        session::Blind,
+    };
 
     /// A model over three events carrying four fields between them, one of
     /// which two of them share.
@@ -1092,5 +1509,278 @@ mod tests {
             error("foo.x"),
             "expected the id of a group, like `foo` or `foo.1`: found `foo.x`"
         );
+    }
+
+    /// A session which has run `line` over `model`, and the view it ran in,
+    /// which holds the selection.
+    fn opened(model: Model, line: &str) -> (Session, Blind) {
+        let mut session = Session::new(InputSource::None, model, None);
+        let view = Blind::default();
+        session.handle_input(line, &view);
+        (session, view)
+    }
+
+    fn press(session: &mut Session, view: &Blind, keys: &[Key]) {
+        for key in keys {
+            session.press_key(*key, view);
+        }
+    }
+
+    /// The text the selection covers.
+    fn selected(session: &Session, view: &Blind) -> String {
+        let selection = view.0.borrow().clone().expect("a selection");
+        let text = session.sidebar_text();
+        let line = text.lines().nth(selection.line).unwrap();
+        line.chars()
+            .skip(selection.columns.start)
+            .take(selection.columns.len())
+            .collect()
+    }
+
+    /// The filter set, written back out as a line.
+    fn filter(session: &Session) -> String {
+        session
+            .state
+            .filter
+            .as_ref()
+            .map_or(String::new(), ToString::to_string)
+    }
+
+    /// The lines drawn marked, as they are drawn.
+    fn marked(session: &Session) -> Vec<String> {
+        let text = session.sidebar_text();
+        let lines: Vec<&str> = text.lines().collect();
+        session
+            .view_state()
+            .side_bar
+            .as_ref()
+            .unwrap()
+            .marked()
+            .into_iter()
+            .map(|i| lines[i].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn up_and_down_move_through_the_fields_and_stop_at_either_end() {
+        let (mut session, view) = opened(model(), "fields");
+        assert_eq!(selected(&session, &view), "count");
+        press(&mut session, &view, &[Key::Up]);
+        assert_eq!(selected(&session, &view), "count");
+        press(&mut session, &view, &[Key::Down, Key::Down]);
+        assert_eq!(selected(&session, &view), "route");
+        press(&mut session, &view, &[Key::Down]);
+        assert_eq!(selected(&session, &view), "route");
+        // With no groups there is nothing to go into or out of.
+        press(&mut session, &view, &[Key::Left]);
+        assert_eq!(selected(&session, &view), "route");
+        press(&mut session, &view, &[Key::Right]);
+        assert_eq!(selected(&session, &view), "route");
+    }
+
+    #[test]
+    fn the_list_takes_the_keys_as_it_opens_and_is_cut_short_rather_than_wrapped() {
+        // Wrapped, the selection and the marks, which count the lines as
+        // written, would land on the wrong ones.
+        let (session, _) = opened(model(), "fields by event");
+        let sidebar = session.view_state().side_bar.as_ref().unwrap();
+        assert!(sidebar.takes_focus());
+        assert_eq!(sidebar.overflow(), SidebarOverflow::Truncate);
+    }
+
+    #[test]
+    fn picking_a_field_toggles_it_in_the_filter() {
+        let (mut session, view) = opened(model(), "fields");
+        press(&mut session, &view, &[Key::Enter]);
+        assert_eq!(filter(&session), "field(count)");
+        assert_eq!(marked(&session), ["count"]);
+        // ORed with the fields already in it, and space does what enter does.
+        press(&mut session, &view, &[Key::Down, Key::Char(' ')]);
+        assert_eq!(filter(&session), "field(count) | field(elapsed_ms)");
+        assert_eq!(marked(&session), ["count", "elapsed_ms"]);
+        // And the selection stays where it was, though the list was taken
+        // again.
+        assert_eq!(selected(&session, &view), "elapsed_ms");
+        press(&mut session, &view, &[Key::Up, Key::Enter]);
+        assert_eq!(filter(&session), "field(elapsed_ms)");
+        press(&mut session, &view, &[Key::Down, Key::Enter]);
+        assert_eq!(filter(&session), "");
+        assert!(marked(&session).is_empty());
+    }
+
+    #[test]
+    fn a_pick_is_a_line_in_the_history() {
+        // So it can be walked back like any other filter.
+        let (mut session, view) = opened(model(), "fields");
+        press(&mut session, &view, &[Key::Enter]);
+        let history = session.history();
+        assert_eq!(
+            history.input_into(history.entry_count()),
+            "filter field(count)"
+        );
+    }
+
+    #[test]
+    fn by_event_up_and_down_move_from_group_to_group_past_their_fields() {
+        let (mut session, view) = opened(grouped_model(), "fields by event");
+        assert_eq!(
+            session.sidebar_text(),
+            "bare\nfoo one [foo.1]\n  x\nfoo two [foo.2]\n  a\n  y\nload ok\n  path\n  size\n<no message> [.1]\n  z"
+        );
+        // A group is selected by the whole of its label.
+        assert_eq!(selected(&session, &view), "bare");
+        press(&mut session, &view, &[Key::Down, Key::Down]);
+        assert_eq!(selected(&session, &view), "foo two [foo.2]");
+        press(&mut session, &view, &[Key::Down, Key::Down, Key::Down]);
+        assert_eq!(selected(&session, &view), "<no message> [.1]");
+        press(&mut session, &view, &[Key::Up]);
+        assert_eq!(selected(&session, &view), "load ok");
+    }
+
+    #[test]
+    fn right_goes_into_a_group_whose_fields_up_and_down_go_round_until_left() {
+        let (mut session, view) = opened(grouped_model(), "fields by event");
+        press(&mut session, &view, &[Key::Down, Key::Down, Key::Right]);
+        // The name, not the indent in front of it.
+        assert_eq!(selected(&session, &view), "a");
+        // Round, rather than out of the group or into the next.
+        press(&mut session, &view, &[Key::Down]);
+        assert_eq!(selected(&session, &view), "y");
+        press(&mut session, &view, &[Key::Down]);
+        assert_eq!(selected(&session, &view), "a");
+        press(&mut session, &view, &[Key::Up]);
+        assert_eq!(selected(&session, &view), "y");
+        // Right again goes no deeper.
+        press(&mut session, &view, &[Key::Right]);
+        assert_eq!(selected(&session, &view), "y");
+        press(&mut session, &view, &[Key::Left]);
+        assert_eq!(selected(&session, &view), "foo two [foo.2]");
+        // And left again goes no further out.
+        press(&mut session, &view, &[Key::Left, Key::Down]);
+        assert_eq!(selected(&session, &view), "load ok");
+    }
+
+    #[test]
+    fn a_group_with_no_fields_has_nothing_to_go_into_or_pick() {
+        // Its events carry nothing but a message.
+        let (mut session, view) = opened(grouped_model(), "fields by event");
+        press(&mut session, &view, &[Key::Right]);
+        assert_eq!(selected(&session, &view), "bare");
+        press(&mut session, &view, &[Key::Enter]);
+        assert_eq!(session.state.filter, None);
+    }
+
+    #[test]
+    fn a_field_inside_a_group_is_picked_on_its_own() {
+        let (mut session, view) = opened(grouped_model(), "fields by event");
+        press(&mut session, &view, &[Key::Down, Key::Down, Key::Right]);
+        press(&mut session, &view, &[Key::Enter]);
+        assert_eq!(filter(&session), "field(a)");
+        // The group is marked only once all of it is in.
+        assert_eq!(marked(&session), ["  a"]);
+        // And the keys stay inside the group after the pick.
+        assert_eq!(selected(&session, &view), "a");
+    }
+
+    #[test]
+    fn picking_a_group_toggles_all_its_fields() {
+        let (mut session, view) = opened(grouped_model(), "fields by event");
+        press(&mut session, &view, &[Key::Down, Key::Down, Key::Enter]);
+        assert_eq!(filter(&session), "field(a) | field(y)");
+        assert_eq!(marked(&session), ["foo two [foo.2]", "  a", "  y"]);
+        press(&mut session, &view, &[Key::Enter]);
+        assert_eq!(filter(&session), "");
+
+        // With some of it in, the rest is added rather than the part taken
+        // out: it is taken out once the whole of it is in.
+        press(&mut session, &view, &[Key::Right, Key::Down, Key::Enter]);
+        assert_eq!(filter(&session), "field(y)");
+        press(&mut session, &view, &[Key::Left, Key::Enter]);
+        assert_eq!(filter(&session), "field(y) | field(a)");
+        press(&mut session, &view, &[Key::Enter]);
+        assert_eq!(filter(&session), "");
+    }
+
+    #[test]
+    fn a_group_is_picked_whole_whatever_the_filter_lists_of_it() {
+        // The pick is for the group, which is all of its fields; the filter
+        // only says which are worth showing.
+        let (mut session, view) = opened(grouped_model(), "fields by event si");
+        assert_eq!(session.sidebar_text(), "load ok\n  size");
+        press(&mut session, &view, &[Key::Enter]);
+        assert_eq!(filter(&session), "field(path) | field(size)");
+    }
+
+    #[test]
+    fn a_group_typed_into_the_filter_is_marked_as_picked() {
+        // `group(foo.2)` is read into its fields, which is what the side bar
+        // looks for.
+        let (mut session, view) = opened(grouped_model(), "filter group(foo.2)");
+        session.handle_input("fields by event", &view);
+        assert_eq!(marked(&session), ["foo two [foo.2]", "  a", "  y"]);
+    }
+
+    /// The filter `toggle` leaves for `fields`, written back out as a line.
+    fn toggled(filter: &str, fields: &[&str]) -> String {
+        let filter = (!filter.is_empty()).then(|| {
+            let args = crate::cmd::args::parse_args(filter).unwrap();
+            Predicate::parse(&args, &Model::new()).unwrap()
+        });
+        let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+        toggle(filter, &fields).map_or(String::new(), |p| p.to_string())
+    }
+
+    #[test]
+    fn a_field_is_anded_with_the_rest_of_the_filter_which_is_left_as_it_was() {
+        assert_eq!(toggled("level == 3", &["a"]), "(level == 3) & field(a)");
+        assert_eq!(
+            toggled("level & field(a) & message", &["b"]),
+            "(level & (field(a) | field(b))) & message"
+        );
+        assert_eq!(
+            toggled("level & field(a) & message", &["a"]),
+            "level & message"
+        );
+        // A group's fields go in one at a time, ORed as a chain would be.
+        assert_eq!(
+            toggled("level", &["a", "b"]),
+            "level & (field(a) | field(b))"
+        );
+        assert_eq!(
+            toggled("field(a) & level", &["b", "c"]),
+            "((field(a) | field(b)) | field(c)) & level"
+        );
+    }
+
+    #[test]
+    fn a_field_outside_the_top_level_conjunction_is_not_in_the_filter() {
+        // `level | field(a)` keeps events without `a`, so `a` is added rather
+        // than the other taken out.
+        assert_eq!(
+            toggled("level | field(a)", &["a"]),
+            "(level | field(a)) & field(a)"
+        );
+        // And a disjunction of anything but fields is not one of fields.
+        assert_eq!(
+            toggled("field(a) | level", &["b"]),
+            "(field(a) | level) & field(b)"
+        );
+    }
+
+    #[test]
+    fn a_toggled_filter_reads_back_as_itself() {
+        // It is run as a line, so what it writes has to parse to the filter it
+        // was written from.
+        for filter in ["", "level", "field(a)", "level & (field(a) | field(b))"] {
+            for fields in [&["a"][..], &["a", "b", "c"]] {
+                let toggled = toggled(filter, fields);
+                let args = crate::cmd::args::parse_args(&toggled).unwrap();
+                let read = match args.is_empty() {
+                    true => String::new(),
+                    false => Predicate::parse(&args, &Model::new()).unwrap().to_string(),
+                };
+                assert_eq!(read, toggled, "{filter}");
+            }
+        }
     }
 }
