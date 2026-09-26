@@ -360,14 +360,8 @@ impl Column {
             // A thread is drawn by its name, which is what a person reading
             // the log knows it as; the id is what is left when there is no
             // name.
-            Column::Thread => match value.thread() {
-                Thread {
-                    name: Some(name), ..
-                } => name,
-                Thread { id: Some(id), .. } => id.to_string(),
-                // `value` above keeps no thread which has neither.
-                Thread { .. } => unreachable!(),
-            },
+            // `value` above keeps no thread which has neither half.
+            Column::Thread => value.thread().label().unwrap(),
             Column::Message
             | Column::Span
             | Column::Target

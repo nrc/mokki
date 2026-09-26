@@ -13,18 +13,26 @@ use crate::{
     },
 };
 
-/// One of the columns `navigate` lists the values of as a tree -- spans,
-/// files and targets -- and everything which differs between the three.
+/// One of the columns `navigate` lists the values of -- spans, files, targets
+/// and threads -- and everything which differs between them.
 pub(super) struct Axis {
     pub(super) column: Column,
-    /// What goes between one level of a value and the next.
-    pub(super) separator: &'static str,
+    /// What goes between one level of a value and the next, or `None` for a
+    /// flat list, drawn with no tree.
+    pub(super) separator: Option<&'static str>,
     /// The line listed for the events with nothing in the column, if there is
     /// one: picking it asks for `!column`.
     pub(super) none: Option<NoneLine>,
     /// Every value of the column the events carry, without the levels above
-    /// them.
+    /// them. A flat list is drawn in this order; a tree is ordered by its
+    /// levels.
     pub(super) values: fn(&Model) -> Vec<String>,
+    /// The literal a filter compares the column with to ask for a value
+    /// listed.
+    pub(super) literal: fn(&Model, &str) -> Atom,
+    /// The value listed which a literal in a filter asks for, if it is one;
+    /// the other way round from `literal`.
+    pub(super) read: fn(&Atom) -> Option<String>,
     /// Whether a value can be typed as a module path -- words joined by `::`,
     /// unquoted -- as well as a word or a quoted string.
     pub(super) paths: bool,
@@ -32,6 +40,20 @@ pub(super) struct Axis {
     pub(super) title: &'static str,
     /// What the values are, in the plural and lower case: `targets`.
     pub(super) noun: &'static str,
+}
+
+/// The literal for a column which holds text: the text.
+pub(super) fn string_literal(_: &Model, value: &str) -> Atom {
+    Atom::String(value.to_owned())
+}
+
+/// The text a literal for a column which holds text asks for. A number is
+/// not one: it compares with no text, so `target == 7` asks for nothing.
+pub(super) fn read_string(atom: &Atom) -> Option<String> {
+    match atom {
+        Atom::String(s) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 /// The line an [`Axis`] lists for the events with nothing in its column.
@@ -67,8 +89,8 @@ impl Axis {
 }
 
 /// What the side bars of `navigate` list: every value of a
-/// column which starts with the prefix, and every level above one, and what
-/// picking one does to the filter.
+/// column which starts with the prefix, and every level above one in a tree,
+/// and what picking one does to the filter.
 ///
 /// The list is taken from the model on every refresh rather than once as the
 /// side bar opens, since the input can grow a new value under it.
@@ -108,9 +130,13 @@ pub(super) fn open(
 }
 
 /// `values` and every level above one, with the levels ordered as
-/// [`with_ancestors`] orders them.
-fn tree_of(values: &[String], separator: &str) -> Vec<String> {
-    let mut paths = with_ancestors(values, separator);
+/// [`with_ancestors`] orders them -- or, with no separator, `values` as they
+/// are.
+fn tree_of(values: Vec<String>, separator: Option<&str>) -> Vec<String> {
+    let Some(separator) = separator else {
+        return values;
+    };
+    let mut paths = with_ancestors(&values, separator);
     // An absolute path's first level is empty, and a line with nothing on
     // it is nothing to pick: without it, `/a` is a root of its own.
     paths.retain(|p| !p.is_empty() || values.contains(p));
@@ -148,7 +174,7 @@ pub(super) fn complete(
 }
 
 impl TreeSource for ColumnTree {
-    fn separator(&self) -> &str {
+    fn separator(&self) -> Option<&str> {
         self.axis.separator
     }
 
@@ -195,7 +221,7 @@ impl TreeSource for ColumnTree {
         {
             paths.push(none.line.to_owned());
         }
-        paths.extend(tree_of(&(self.axis.values)(model), self.axis.separator));
+        paths.extend(tree_of((self.axis.values)(model), self.axis.separator));
 
         let prefix = self.prefix.as_deref().unwrap_or("");
         paths.retain(|p| p.starts_with(prefix));
@@ -209,7 +235,13 @@ impl TreeSource for ColumnTree {
     fn pick(&mut self, path: &str, parent: bool, session: &mut Session, view: &dyn View) {
         // Toggled against the state on the screen, which is the one a line
         // runs from -- in the middle of a walk through the history too.
-        let filter = toggle(session.state.filter.clone(), self.axis, path, parent);
+        let filter = toggle(
+            session.state.filter.clone(),
+            self.axis,
+            &session.model,
+            path,
+            parent,
+        );
         // Run as a line rather than set directly, so that it is a frame in
         // the history like any other filter, and saved.
         let line = match filter {
@@ -221,22 +253,27 @@ impl TreeSource for ColumnTree {
 }
 
 /// `column == "name"`, `"name" == column` or `column >>> "name"`: the value it
-/// names and how, if it is one of those. `!column` is the axis's line for no
-/// value, as [`Symbol::Not`], where it has one.
+/// names, if it is one of those. `!column` is the axis's line for no value,
+/// where it has one.
 ///
 /// `"name" >>> column` is not one: it asks for the values `name` starts with,
-/// not the ones starting with it.
-fn value_of<'a>(predicate: &'a Predicate, axis: &Axis) -> Option<(Symbol, &'a str)> {
+/// not the ones starting with it. Nor is `>>>` in a flat list, which has no
+/// levels for it to take in.
+fn value_of(predicate: &Predicate, axis: &Axis) -> Option<String> {
     let is_column =
         |p: &Predicate| matches!(p, Predicate::Atom(Atom::Column(c)) if *c == axis.column);
     match predicate {
-        Predicate::Not(p) if is_column(p) => Some((Symbol::Not, axis.none_line()?)),
+        Predicate::Not(p) if is_column(p) => Some(axis.none_line()?.to_owned()),
         Predicate::Binary(lhs, op, rhs) => match (&**lhs, op, &**rhs) {
-            (c, Symbol::EqEq | Symbol::StartsWith, Predicate::Atom(Atom::String(s)))
-            | (Predicate::Atom(Atom::String(s)), Symbol::EqEq, c)
+            (c, Symbol::EqEq, Predicate::Atom(a)) | (Predicate::Atom(a), Symbol::EqEq, c)
                 if is_column(c) =>
             {
-                Some((op.clone(), s))
+                (axis.read)(a)
+            }
+            (c, Symbol::StartsWith, Predicate::Atom(a))
+                if is_column(c) && axis.separator.is_some() =>
+            {
+                (axis.read)(a)
             }
             _ => None,
         },
@@ -244,16 +281,20 @@ fn value_of<'a>(predicate: &'a Predicate, axis: &Axis) -> Option<(Symbol, &'a st
     }
 }
 
-/// The values a predicate ORs together, if that is all it does:
-/// `target == a | target >>> b`, or a single `target == a`.
-fn disjunction_of<'a>(predicate: &'a Predicate, axis: &Axis) -> Option<Vec<(Symbol, &'a str)>> {
+/// The values a predicate ORs together, if that is all it does --
+/// `target == a | target >>> b`, or a single `target == a` -- each beside the
+/// part of it which asks for it.
+fn disjunction_of<'a>(
+    predicate: &'a Predicate,
+    axis: &Axis,
+) -> Option<Vec<(&'a Predicate, String)>> {
     match predicate {
         Predicate::Binary(lhs, Symbol::Or, rhs) => {
             let mut values = disjunction_of(lhs, axis)?;
             values.extend(disjunction_of(rhs, axis)?);
             Some(values)
         }
-        _ => Some(vec![value_of(predicate, axis)?]),
+        _ => Some(vec![(predicate, value_of(predicate, axis)?)]),
     }
 }
 
@@ -282,31 +323,33 @@ fn filtered(filter: &Predicate, axis: &Axis) -> Vec<String> {
         .into_iter()
         .filter_map(|p| disjunction_of(p, axis))
         .flatten()
-        .map(|(_, t)| t.to_owned())
+        .map(|(_, t)| t)
         .collect()
 }
 
-/// `column == "value"` or `column >>> "value"` -- or, for [`Symbol::Not`],
+/// `column == literal` or `column >>> literal` -- or, for [`Symbol::Not`],
 /// `!column`, which `value` is the axis's line for.
-fn value_is(axis: &Axis, op: Symbol, value: &str) -> Predicate {
+fn value_is(axis: &Axis, model: &Model, op: Symbol, value: &str) -> Predicate {
     let column = Box::new(Predicate::Atom(Atom::Column(axis.column.clone())));
     match op {
         Symbol::Not => Predicate::Not(column),
         op => Predicate::Binary(
             column,
             op,
-            Box::new(Predicate::Atom(Atom::String(value.to_owned()))),
+            Box::new(Predicate::Atom((axis.literal)(model, value))),
         ),
     }
 }
 
-/// Whether `path` is inside `parent`, however deep.
+/// Whether `path` is inside `parent`, however deep; never, in a flat list.
 ///
 /// A level at a time rather than by the text: `app::dbx` starts with
 /// `app::db` and is not inside it.
-fn is_inside(path: &str, parent: &str, separator: &str) -> bool {
-    path.strip_prefix(parent)
-        .is_some_and(|rest| rest.starts_with(separator))
+fn is_inside(path: &str, parent: &str, separator: Option<&str>) -> bool {
+    separator.is_some_and(|separator| {
+        path.strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with(separator))
+    })
 }
 
 /// The filter with `value` put into it, or taken out of it if it is there
@@ -325,14 +368,20 @@ fn is_inside(path: &str, parent: &str, separator: &str) -> bool {
 /// it. The axis's line for no value goes in as `!column`.
 ///
 /// Everything else in the filter is left as it was written.
-fn toggle(filter: Option<Predicate>, axis: &Axis, value: &str, parent: bool) -> Option<Predicate> {
+fn toggle(
+    filter: Option<Predicate>,
+    axis: &Axis,
+    model: &Model,
+    value: &str,
+    parent: bool,
+) -> Option<Predicate> {
     let op = match parent {
         _ if axis.none_line() == Some(value) => Symbol::Not,
         true => Symbol::StartsWith,
         false => Symbol::EqEq,
     };
     let Some(filter) = filter else {
-        return Some(value_is(axis, op, value));
+        return Some(value_is(axis, model, op, value));
     };
     if filtered(&filter, axis).iter().any(|t| t == value) {
         return remove(filter, axis, &|t| t == value);
@@ -345,31 +394,30 @@ fn toggle(filter: Option<Predicate>, axis: &Axis, value: &str, parent: bool) -> 
         is_inside(value, t, separator) || (parent && is_inside(t, value, separator))
     });
     let Some(filter) = filter else {
-        return Some(value_is(axis, op, value));
+        return Some(value_is(axis, model, op, value));
     };
     let mut added = false;
-    let filter = add(filter, axis, &op, value, &mut added);
+    let filter = add(
+        filter,
+        axis,
+        &value_is(axis, model, op.clone(), value),
+        &mut added,
+    );
     Some(match added {
         true => filter,
         false => Predicate::Binary(
             Box::new(filter),
             Symbol::And,
-            Box::new(value_is(axis, op, value)),
+            Box::new(value_is(axis, model, op, value)),
         ),
     })
 }
 
-/// A disjunction of values rebuilt from its values, ORed left to right as the
-/// parser reads a chain of them; `None` for no values at all.
-fn disjunction(axis: &Axis, values: &[(Symbol, &str)]) -> Option<Predicate> {
-    values
-        .iter()
-        .map(|(op, t)| value_is(axis, op.clone(), t))
-        .reduce(|lhs, rhs| Predicate::Binary(Box::new(lhs), Symbol::Or, Box::new(rhs)))
-}
-
 /// The values `taken` picks out of each disjunction of values of the column in
 /// the conjunction; `None` where nothing is left.
+///
+/// What is kept is kept as it was written, and ORed left to right as the
+/// parser reads a chain of them.
 fn remove(predicate: Predicate, axis: &Axis, taken: &dyn Fn(&str) -> bool) -> Option<Predicate> {
     match predicate {
         Predicate::Binary(lhs, Symbol::And, rhs) => {
@@ -381,11 +429,11 @@ fn remove(predicate: Predicate, axis: &Axis, taken: &dyn Fn(&str) -> bool) -> Op
             }
         }
         predicate => match disjunction_of(&predicate, axis) {
-            Some(values) if values.iter().any(|(_, t)| taken(t)) => {
-                let kept: Vec<(Symbol, &str)> =
-                    values.into_iter().filter(|(_, t)| !taken(t)).collect();
-                disjunction(axis, &kept)
-            }
+            Some(values) if values.iter().any(|(_, t)| taken(t)) => values
+                .into_iter()
+                .filter(|(_, t)| !taken(t))
+                .map(|(p, _)| p.clone())
+                .reduce(|lhs, rhs| Predicate::Binary(Box::new(lhs), Symbol::Or, Box::new(rhs))),
             _ => Some(predicate),
         },
     }
@@ -393,20 +441,16 @@ fn remove(predicate: Predicate, axis: &Axis, taken: &dyn Fn(&str) -> bool) -> Op
 
 /// `value` ORed onto the first disjunction of values of the column in the
 /// conjunction, with `added` set if there was one.
-fn add(predicate: Predicate, axis: &Axis, op: &Symbol, value: &str, added: &mut bool) -> Predicate {
+fn add(predicate: Predicate, axis: &Axis, value: &Predicate, added: &mut bool) -> Predicate {
     match predicate {
         Predicate::Binary(lhs, Symbol::And, rhs) => {
-            let lhs = add(*lhs, axis, op, value, added);
-            let rhs = add(*rhs, axis, op, value, added);
+            let lhs = add(*lhs, axis, value, added);
+            let rhs = add(*rhs, axis, value, added);
             Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs))
         }
         predicate if !*added && disjunction_of(&predicate, axis).is_some() => {
             *added = true;
-            Predicate::Binary(
-                Box::new(predicate),
-                Symbol::Or,
-                Box::new(value_is(axis, op.clone(), value)),
-            )
+            Predicate::Binary(Box::new(predicate), Symbol::Or, Box::new(value.clone()))
         }
         predicate => predicate,
     }
@@ -417,7 +461,7 @@ mod tests {
     use super::*;
     use crate::cmd::{
         args::parse_args,
-        cmds::navigate::{FILES, SPANS, TARGETS},
+        cmds::navigate::{FILES, SPANS, TARGETS, THREADS},
     };
 
     /// A predicate as a line reads it.
@@ -437,7 +481,8 @@ mod tests {
 
     fn toggled_as(filter: &str, target: &str, parent: bool) -> String {
         let filter = (!filter.is_empty()).then(|| predicate(filter));
-        toggle(filter, &TARGETS, target, parent).map_or(String::new(), |p| p.to_string())
+        toggle(filter, &TARGETS, &Model::new(), target, parent)
+            .map_or(String::new(), |p| p.to_string())
     }
 
     #[test]
@@ -538,14 +583,14 @@ mod tests {
         // A file picked beside a target is ANDed with it: the two lists are
         // two different questions about the event.
         let filter = Some(predicate(r#"target == "a::b" | filename >>> "a""#));
-        let toggled = toggle(filter, &FILES, "a/b.rs", false).unwrap();
+        let toggled = toggle(filter, &FILES, &Model::new(), "a/b.rs", false).unwrap();
         assert_eq!(
             toggled.to_string(),
             r#"((target == "a::b") | (filename >>> "a")) & (filename == "a/b.rs")"#
         );
         // `a` is above `a/b.rs` by `/`, and not by `::`.
         let filter = Some(predicate(r#"filename >>> "a" & filename >>> "a::b""#));
-        let toggled = toggle(filter, &FILES, "a/b.rs", false).unwrap();
+        let toggled = toggle(filter, &FILES, &Model::new(), "a/b.rs", false).unwrap();
         assert_eq!(
             toggled.to_string(),
             r#"(filename >>> "a::b") | (filename == "a/b.rs")"#
@@ -566,8 +611,10 @@ mod tests {
             "<no span>",
         ] {
             for parent in [false, true] {
-                for axis in [&TARGETS, &FILES, &SPANS] {
-                    let filter = toggle(Some(predicate("level")), axis, value, parent).unwrap();
+                for axis in [&TARGETS, &FILES, &SPANS, &THREADS] {
+                    let filter =
+                        toggle(Some(predicate("level")), axis, &Model::new(), value, parent)
+                            .unwrap();
                     assert_eq!(predicate(&filter.to_string()), filter, "{value}");
                 }
             }

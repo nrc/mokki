@@ -37,6 +37,10 @@ pub struct Model {
     /// list a line for them. Kept as the events arrive for the same reason as
     /// `field_names`.
     unspanned: bool,
+    /// Whether any event is on no thread the `thread` column can show, for
+    /// `navigate threads` to list a line for them. Kept as the events arrive
+    /// for the same reason as `field_names`.
+    threadless: bool,
 
     /// Interning tables, keyed as described on the `*_key` functions below.
     span_ids: HashMap<SpanKey, SpanId>,
@@ -95,6 +99,7 @@ impl Model {
             event_kinds: _,
             targets: _,
             unspanned: _,
+            threadless: _,
             span_ids: _,
             file_ids: _,
             thread_ids: _,
@@ -221,6 +226,21 @@ pub struct Thread {
     pub(super) name: Option<String>,
 }
 
+impl Thread {
+    /// What the `thread` column draws: the name, or the id where there is no
+    /// name. `None` for a thread with neither, which the column shows as
+    /// empty.
+    pub fn label(&self) -> Option<String> {
+        match self {
+            Thread {
+                name: Some(name), ..
+            } => Some(name.clone()),
+            Thread { id: Some(id), .. } => Some(id.to_string()),
+            Thread { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -343,6 +363,7 @@ impl Model {
             event_kinds: Vec::new(),
             targets: Vec::new(),
             unspanned: false,
+            threadless: false,
             span_ids: HashMap::new(),
             file_ids: HashMap::new(),
             thread_ids: HashMap::new(),
@@ -409,6 +430,37 @@ impl Model {
         self.unspanned
     }
 
+    /// Every thread the events are on, as the `thread` column draws it -- by
+    /// name, or by id where it has none -- in the order the threads are kept
+    /// in, for `navigate threads` to list.
+    ///
+    /// Threads with the same name are listed once, the way the column draws
+    /// them the same: a pool of workers is one name and many ids.
+    pub fn thread_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = Vec::new();
+        for label in self.by_thread.iter().filter_map(|(t, _)| t.label()) {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels
+    }
+
+    /// Whether `label` is drawn for a thread with an id and no name, so that
+    /// a filter has to ask for it as the number it is: `thread == "7"` is
+    /// the thread named `7`, and not the one numbered 7.
+    pub fn is_unnamed_thread(&self, label: &str) -> bool {
+        self.by_thread
+            .iter()
+            .any(|(t, _)| t.name.is_none() && t.id.is_some_and(|id| id.to_string() == label))
+    }
+
+    /// Whether any event is on no thread, or on one with neither half known:
+    /// the events `!thread` keeps.
+    pub fn has_threadless(&self) -> bool {
+        self.threadless
+    }
+
     /// How many events the model holds.
     ///
     /// Separate from [`events`](Self::events), which is the rendering's and
@@ -459,6 +511,7 @@ impl Model {
         self.unspanned |= span.is_none();
         let file = event.filename.as_deref().map(|name| self.intern_file(name));
         let thread = self.intern_thread(event, id, time);
+        self.threadless |= thread.as_ref().and_then(Thread::label).is_none();
 
         let fields = event_fields(event);
         for (name, _) in &fields {
@@ -1240,6 +1293,35 @@ mod tests {
         );
         assert_eq!(model.by_thread[1].0.name.as_deref(), Some("worker"));
         assert_eq!(model.by_thread[1].1, [EventId::from_index(1)]);
+    }
+
+    #[test]
+    fn threads_are_labelled_as_the_thread_column_draws_them_and_once_each() {
+        // Two threads sharing a name are one label, which `navigate` asks
+        // for as the name; the thread with no name is labelled by its id.
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"threadName":"worker","threadId":"ThreadId(3)"}"#,
+            r#"{"level":"INFO","fields":{},"threadName":"worker","threadId":"ThreadId(2)"}"#,
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(5)"}"#,
+            r#"{"level":"INFO","fields":{},"threadName":"5","threadId":"ThreadId(1)"}"#,
+        ]);
+        assert_eq!(model.thread_labels(), ["5", "worker"]);
+        // `5` is also a name, but some thread is numbered 5 with none.
+        assert!(model.is_unnamed_thread("5"));
+        assert!(!model.is_unnamed_thread("1"));
+        assert!(!model.is_unnamed_thread("worker"));
+        assert!(!model.has_threadless());
+    }
+
+    #[test]
+    fn an_event_on_a_thread_with_neither_half_known_is_threadless() {
+        // `!thread` keeps it, so `navigate threads` lists it with the events
+        // on no thread at all.
+        let odd = Model::from_lines([r#"{"level":"INFO","fields":{},"threadId":"worker-3"}"#]);
+        assert!(odd.has_threadless());
+        assert!(odd.thread_labels().is_empty());
+        let none = Model::from_lines([r#"{"level":"INFO","fields":{}}"#]);
+        assert!(none.has_threadless());
     }
 
     #[test]

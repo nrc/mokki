@@ -12,8 +12,9 @@ use crate::{
 /// of a side bar of paths which is the command's own.
 pub trait TreeSource: Send {
     /// What goes between one level of a path and the next: `::` for a module
-    /// path.
-    fn separator(&self) -> &str;
+    /// path. `None` for a flat list, whose paths are each a root of their own
+    /// whatever is in them.
+    fn separator(&self) -> Option<&str>;
 
     /// The command which opened the side bar; see
     /// [`SidebarController::command`].
@@ -268,19 +269,19 @@ pub fn with_ancestors(paths: &[String], separator: &str) -> Vec<String> {
 }
 
 /// For each of `paths`, the index of the one it is directly inside, if that
-/// is listed.
+/// is listed -- never, with no separator.
 ///
 /// `paths` are in the order [`TreeSource::paths`] gives them, so a parent is
 /// in front of what is inside it. A path whose parent is not listed -- one of
 /// several a prefix leaves at the top -- is a root of its own. Were only some
 /// of the levels above a path listed, it would be hung from nothing rather
 /// than from the nearest; [`with_ancestors`] lists all of them.
-fn parents(paths: &[String], separator: &str) -> Vec<Option<usize>> {
+fn parents(paths: &[String], separator: Option<&str>) -> Vec<Option<usize>> {
     paths
         .iter()
         .enumerate()
         .map(|(i, path)| {
-            let (parent, _) = path.rsplit_once(separator)?;
+            let (parent, _) = path.rsplit_once(separator?)?;
             paths[..i].iter().rposition(|p| p == parent)
         })
         .collect()
@@ -289,7 +290,11 @@ fn parents(paths: &[String], separator: &str) -> Vec<Option<usize>> {
 /// The line drawn for each of `paths`: the tree in front of it, and the name
 /// it is shown by -- its last level, since the levels above it are the lines
 /// it hangs from, or the whole of it for a root.
-fn lines(paths: &[String], parents: &[Option<usize>], separator: &str) -> Vec<(String, String)> {
+fn lines(
+    paths: &[String],
+    parents: &[Option<usize>],
+    separator: Option<&str>,
+) -> Vec<(String, String)> {
     // The last of its parent's children, which the lines down its side stop
     // at.
     let last: Vec<bool> = (0..paths.len())
@@ -316,7 +321,9 @@ fn lines(paths: &[String], parents: &[Option<usize>], separator: &str) -> Vec<(S
                 tree.insert_str(0, rail);
                 above = next;
             }
-            let name = &paths[i][paths[parent].len() + separator.len()..];
+            // A path has a parent only by a separator, so there is one.
+            let separator = separator.map_or(0, str::len);
+            let name = &paths[i][paths[parent].len() + separator..];
             (tree, shown(name))
         })
         .collect()
@@ -335,12 +342,13 @@ mod tests {
     /// A source of fixed paths, which records what is picked.
     struct Fixed {
         paths: Vec<String>,
+        separator: Option<&'static str>,
         picked: Picked,
     }
 
     impl TreeSource for Fixed {
-        fn separator(&self) -> &str {
-            "::"
+        fn separator(&self) -> Option<&str> {
+            self.separator
         }
 
         fn command(&self) -> &'static str {
@@ -370,11 +378,17 @@ mod tests {
 
     /// A session showing a tree of `paths`, and what is picked from it.
     fn opened(paths: &[&str]) -> (Session, Blind, Picked) {
+        opened_split(paths, Some("::"))
+    }
+
+    /// The same, split at `separator`, or not at all.
+    fn opened_split(paths: &[&str], separator: Option<&'static str>) -> (Session, Blind, Picked) {
         let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Blind::default();
         let picked = Arc::default();
         let source = Fixed {
             paths: strings(paths),
+            separator,
             picked: Arc::clone(&picked),
         };
         session.show_sidebar(Box::new(TreeSidebar::new(source)), &view);
@@ -405,6 +419,10 @@ mod tests {
     }
 
     fn drawn(paths: &[&str], separator: &str) -> Vec<String> {
+        drawn_split(paths, Some(separator))
+    }
+
+    fn drawn_split(paths: &[&str], separator: Option<&str>) -> Vec<String> {
         let paths = strings(paths);
         lines(&paths, &parents(&paths, separator), separator)
             .into_iter()
@@ -526,9 +544,25 @@ mod tests {
         session.press_key(Key::Left, &view);
         let source = Fixed {
             paths: strings(TREE),
+            separator: Some("::"),
             picked: Arc::default(),
         };
         session.show_sidebar(Box::new(TreeSidebar::new(source)), &view);
         assert_eq!(session.sidebar_text(), expanded);
+    }
+
+    #[test]
+    fn with_no_separator_every_path_is_a_leaf_at_the_top() {
+        // A thread named `a::b` is no thread inside `a`: a flat list is drawn
+        // whole, one to a line, whatever is in the text.
+        assert_eq!(
+            drawn_split(&["a", "a::b", "a/c"], None),
+            ["a", "a::b", "a/c"]
+        );
+        let (mut session, view, picked) = opened_split(&["a", "a::b"], None);
+        session.press_key(Key::Left, &view);
+        assert_eq!(session.sidebar_text(), "a\na::b");
+        session.press_key(Key::Enter, &view);
+        assert_eq!(*picked.lock().unwrap(), [("a".to_owned(), false)]);
     }
 }

@@ -1,9 +1,10 @@
-use super::column_tree::{self, Axis, NoneLine};
+use super::column_tree::{self, Axis, NoneLine, read_string, string_literal};
 use crate::{
     UserError,
     cmd::{
         Column, Command,
         args::{ParsedArg, ParsedArgKind},
+        predicate::Atom,
     },
     data::model::{Model, SPAN_SEPARATOR},
     input::InputSource,
@@ -15,7 +16,7 @@ impl Command {
         Command {
             name: "navigate",
             aliases: &[],
-            help: "Open a sidebar listing the spans, the source files or the targets of the events, as a tree.
+            help: "Open a sidebar listing the spans, the source files, the targets or the threads of the events.
 
 spans: the spans the events are in. PREFIX lists only the spans whose path starts with it. A span's path is the names of the spans it is inside and its own, joined by ` |> `, so it has to be quoted: `navigate spans 'serve |> request'`. Each span is drawn inside the span it was opened in, in alphabetical order; spans with the same path are one line. The events outside every span are listed first, as `<no span>`, which is added to the filter as `!span`.
 
@@ -23,9 +24,11 @@ dirs, or fs: the source files of the events, drawn as a tree of directories. PRE
 
 targets: the targets of the events, drawn as a tree of modules. PREFIX lists only the targets which start with it. A module path needs no quotes: `navigate targets app::db`.
 
-Each of these may be shortened to any prefix of it, but not quoted. Every level above a value is listed too. Up and down move through the list, and left and right collapse and expand a level, one at a time; a collapsed level is marked `▸`. enter or space adds the selected value to the filter, or takes it out again. A value with others inside it is added as `span >>> 'name'` (or `filename`, or `target`), taking out the ones inside it; adding a value takes out the levels above it. The values in the filter are ORed together, and ANDed with the rest of the filter. The ones already in it are shown in bold.
+threads: the threads of the events, as a list rather than a tree, in the order of their ids. A thread is listed by its name, or by its id where it has none; threads with the same name are one line. PREFIX lists only the threads which start with it. The events on no thread are listed first, as `<no thread>`, which is added to the filter as `!thread`.
+
+Each of these may be shortened to any prefix of it which is not the start of another, but not quoted: `t` could be `targets` or `threads`. In a tree, every level above a value is listed too. Up and down move through the list, and left and right collapse and expand a level, one at a time; a collapsed level is marked `▸`. enter or space adds the selected value to the filter, or takes it out again. A value with others inside it is added as `span >>> 'name'` (or `filename`, or `target`), taking out the ones inside it; adding a value takes out the levels above it. The values in the filter are ORed together, and ANDed with the rest of the filter. The ones already in it are shown in bold.
 ",
-            signature: "navigate spans|dirs|fs|targets [PREFIX]?",
+            signature: "navigate spans|dirs|fs|targets|threads [PREFIX]?",
             // Opening the side bar changes nothing to walk back to; a value
             // picked in it is a `filter` line, which is.
             historic: false,
@@ -40,12 +43,14 @@ Each of these may be shortened to any prefix of it, but not quoted. Every level 
 /// The spans, by path, with a line for the events outside every span.
 pub(super) static SPANS: Axis = Axis {
     column: Column::Span,
-    separator: SPAN_SEPARATOR,
+    separator: Some(SPAN_SEPARATOR),
     none: Some(NoneLine {
         line: "<no span>",
         any: Model::has_unspanned,
     }),
     values: Model::span_paths,
+    literal: string_literal,
+    read: read_string,
     paths: false,
     title: "Spans",
     noun: "spans",
@@ -54,9 +59,11 @@ pub(super) static SPANS: Axis = Axis {
 /// The source files, as paths of directories.
 pub(super) static FILES: Axis = Axis {
     column: Column::Filename,
-    separator: "/",
+    separator: Some("/"),
     none: None,
     values: Model::filenames,
+    literal: string_literal,
+    read: read_string,
     paths: false,
     title: "Files",
     noun: "files",
@@ -65,9 +72,11 @@ pub(super) static FILES: Axis = Axis {
 /// The targets, as modules: a target is typed as the path it is.
 pub(super) static TARGETS: Axis = Axis {
     column: Column::Target,
-    separator: "::",
+    separator: Some("::"),
     none: None,
     values: targets_of,
+    literal: string_literal,
+    read: read_string,
     paths: true,
     title: "Targets",
     noun: "targets",
@@ -77,14 +86,56 @@ fn targets_of(model: &Model) -> Vec<String> {
     model.targets().to_vec()
 }
 
+/// The threads, as a flat list: a thread is inside no other.
+///
+/// Filtered by name, which takes in every thread of that name, or by id for a
+/// thread with no name. `thread` compares a number with the id and text with
+/// the name, so the id has to be a number in the filter to ask for it.
+pub(super) static THREADS: Axis = Axis {
+    column: Column::Thread,
+    separator: None,
+    none: Some(NoneLine {
+        line: "<no thread>",
+        any: Model::has_threadless,
+    }),
+    values: Model::thread_labels,
+    literal: thread_literal,
+    read: read_thread,
+    paths: false,
+    title: "Threads",
+    noun: "threads",
+};
+
+/// A thread's line as the literal which asks for it: the id of a thread with
+/// no name is a number, and the rest are names.
+///
+/// A thread named `7` beside one numbered 7 with no name is one line, which
+/// asks for the numbered one: the two are drawn the same in the table too.
+fn thread_literal(model: &Model, label: &str) -> Atom {
+    match label.parse::<u64>() {
+        Ok(id) if model.is_unnamed_thread(label) => Atom::Number(id as f64),
+        _ => Atom::String(label.to_owned()),
+    }
+}
+
+/// The line a literal asks for: a name, or an id, which is a whole number.
+fn read_thread(atom: &Atom) -> Option<String> {
+    match atom {
+        Atom::String(s) => Some(s.clone()),
+        Atom::Number(n) if n.fract() == 0.0 && *n >= 0.0 => Some((*n as u64).to_string()),
+        _ => None,
+    }
+}
+
 /// The words the first argument can be, and the tree each one opens, in the
-/// order they are offered. Each starts with a letter none of the others does,
-/// so any prefix of one names it alone.
-const TREES: [(&str, &Axis); 4] = [
+/// order they are offered. `targets` and `threads` share a first letter, so a
+/// prefix of either may be the start of both; see [`axes_of`].
+const TREES: [(&str, &Axis); 5] = [
     ("spans", &SPANS),
     ("dirs", &FILES),
     ("fs", &FILES),
     ("targets", &TARGETS),
+    ("threads", &THREADS),
 ];
 
 /// The words in [`TREES`], for an error to list.
@@ -92,19 +143,29 @@ fn tree_words() -> Vec<String> {
     TREES.iter().map(|(w, _)| (*w).to_owned()).collect()
 }
 
-/// The tree the first argument names, if it names one: an unquoted prefix of
-/// one of [`TREES`]' words. Quoted, it is text rather than a word.
-fn axis_of(arg: &ParsedArg) -> Option<&'static Axis> {
+/// The words of [`TREES`] the first argument is an unquoted prefix of, with
+/// the tree each names. Quoted, it is text rather than a word, and starts
+/// none of them.
+fn axes_of(arg: &ParsedArg) -> Vec<(&'static str, &'static Axis)> {
     let ParsedArgKind::Atom(a) = &arg.kind else {
-        return None;
+        return Vec::new();
     };
     if a.quoted || a.text.is_empty() {
-        return None;
+        return Vec::new();
     }
     TREES
         .iter()
-        .find(|(word, _)| word.starts_with(a.text.as_str()))
-        .map(|(_, axis)| *axis)
+        .filter(|(word, _)| word.starts_with(a.text.as_str()))
+        .copied()
+        .collect()
+}
+
+/// The tree the first argument names, if it names one alone.
+fn axis_of(arg: &ParsedArg) -> Option<&'static Axis> {
+    match axes_of(arg).as_slice() {
+        [(_, axis)] => Some(axis),
+        _ => None,
+    }
 }
 
 /// The first argument is finished as one of the words in [`TREES`], and the
@@ -135,15 +196,33 @@ fn complete_arg(
     }
 }
 
+/// The error for a first argument which is the start of more than one word,
+/// pointing at it.
+fn ambiguous(arg: &ParsedArg, words: &[(&str, &Axis)]) -> UserError {
+    let typed = match &arg.kind {
+        ParsedArgKind::Atom(a) => a.text.as_str(),
+        _ => "",
+    };
+    let words = words.iter().map(|(w, _)| (*w).to_owned()).collect();
+    match arg.error(format!("`{typed}` is ambiguous")) {
+        error @ UserError::Other(_) => error,
+        error => error.suggesting("could be any of", words),
+    }
+}
+
 fn navigate(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(UserError::Other(
-            "Expected what to navigate: `spans`, `dirs` or `targets`".to_owned(),
+            "Expected what to navigate: `spans`, `dirs`, `targets` or `threads`".to_owned(),
         ));
     };
+    let axes = axes_of(first);
+    if axes.len() > 1 {
+        return Err(ambiguous(first, &axes));
+    }
     let axis = axis_of(first).ok_or_else(|| {
         match first.error(format!(
-            "Expected `spans`, `dirs` or `targets`: found {first}"
+            "Expected `spans`, `dirs`, `targets` or `threads`: found {first}"
         )) {
             // An argument with no span in the line has nowhere to draw the
             // suggestions under.
@@ -205,11 +284,13 @@ mod tests {
             ("dirs", "Files"),
             ("fs", "Files"),
             ("targets", "Targets"),
+            ("threads", "Threads"),
             // A prefix of a word is that word.
             ("s", "Spans"),
             ("d", "Files"),
             ("f", "Files"),
             ("tar", "Targets"),
+            ("th", "Threads"),
         ] {
             let view = exec_args(&Command::navigate(), line).unwrap().view_state;
             let sidebar = view.side_bar.as_ref().expect("the side bar it opens");
@@ -227,7 +308,7 @@ mod tests {
         };
         assert_eq!(
             error.message(),
-            "Expected what to navigate: `spans`, `dirs` or `targets`"
+            "Expected what to navigate: `spans`, `dirs`, `targets` or `threads`"
         );
         // Quoted, it is text rather than the word, as `fields`'s `by` is.
         for line in ["x", "'spans'", "spansx"] {
@@ -237,7 +318,7 @@ mod tests {
             assert!(e.message.starts_with("Expected `spans`"), "{line}");
             assert_eq!(
                 e.suggestion_line().unwrap(),
-                "- expected one of: spans, dirs, fs, targets"
+                "- expected one of: spans, dirs, fs, targets, threads"
             );
         }
         // A group has no span of its own to point at, so no suggestions
@@ -249,6 +330,22 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_of_both_targets_and_threads_is_ambiguous() {
+        // Rather than whichever is listed first: `t` read as `targets` would
+        // open a panel the user may not have meant, with no word of warning.
+        let Err(UserError::InputError(e)) = exec_args(&Command::navigate(), "t") else {
+            panic!("`t` is the start of two trees");
+        };
+        assert_eq!(e.message, "`t` is ambiguous");
+        assert_eq!(
+            e.suggestion_line().unwrap(),
+            "- could be any of: targets, threads"
+        );
+        // And there is nothing to complete after it.
+        assert_eq!(offered(&Model::new(), "t", None), Completion::None);
+    }
+
+    #[test]
     fn the_first_argument_is_completed_with_the_trees_it_begins() {
         let model = Model::new();
         let first = |typed: Option<&str>| {
@@ -257,9 +354,10 @@ mod tests {
         };
         assert_eq!(
             first(None),
-            expected(&["spans ", "dirs ", "fs ", "targets "])
+            expected(&["spans ", "dirs ", "fs ", "targets ", "threads "])
         );
-        assert_eq!(first(Some("t")), expected(&["targets "]));
+        assert_eq!(first(Some("t")), expected(&["targets ", "threads "]));
+        assert_eq!(first(Some("th")), expected(&["threads "]));
         assert_eq!(first(Some("x")), Completion::None);
         assert_eq!(first(Some("'s'")), Completion::None);
         // And a prefix after a word which names no tree is nothing to finish.
@@ -269,7 +367,7 @@ mod tests {
     #[test]
     fn reset_closes_the_side_bar_whichever_tree_it_shows() {
         // The side bar is `navigate`'s, whichever of its trees it holds.
-        for tree in ["spans", "dirs", "targets"] {
+        for tree in ["spans", "dirs", "targets", "threads"] {
             let mut session = session();
             session.handle_input(&format!("navigate {tree}"), &Blind::default());
             assert!(session.has_sidebar());
@@ -614,7 +712,7 @@ demo"
                 ])
             );
             // After a prefix of the word as much as after the word.
-            assert_eq!(offered(&model, "t", Some("d")), expected(&["demo "]));
+            assert_eq!(offered(&model, "ta", Some("d")), expected(&["demo "]));
             // Typed as a path, in quotes or not, and with the `::` still open
             // at the end of the line.
             for typed in ["app::d", "'app::d'", "app::db", "app::"] {
@@ -1006,6 +1104,161 @@ startup
             );
             // The line for no span is not a span to name.
             assert_eq!(offered(&model, "spans", Some("'<'")), Completion::None);
+        }
+    }
+
+    mod threads {
+        use super::*;
+
+        /// A model whose threads are: two workers sharing a name, with ids
+        /// either side of `main`'s; one with a name and no id; one with an id
+        /// and no name; and one named `7`, which the table draws the same
+        /// as the thread numbered 7. One event is on no thread.
+        fn model() -> Model {
+            Model::from_lines([
+                r#"{"level":"INFO","fields":{"message":"a"},"threadName":"worker","threadId":"ThreadId(3)"}"#,
+                r#"{"level":"INFO","fields":{"message":"b"},"threadName":"main","threadId":"ThreadId(1)"}"#,
+                r#"{"level":"INFO","fields":{"message":"c"},"threadName":"worker","threadId":"ThreadId(2)"}"#,
+                r#"{"level":"INFO","fields":{"message":"d"},"threadName":"solo"}"#,
+                r#"{"level":"INFO","fields":{"message":"e"},"threadId":"ThreadId(9)"}"#,
+                r#"{"level":"INFO","fields":{"message":"f"}}"#,
+            ])
+        }
+
+        fn opened(line: &str) -> (Session, Blind) {
+            opened_over(model(), line)
+        }
+
+        /// The messages of the events the filter keeps.
+        fn shown(session: &Session) -> Vec<String> {
+            use crate::data::display::{Cache, Data};
+            let Data::Table(table) = Cache::new().render(&session.model, &session.state) else {
+                panic!("not a table");
+            };
+            let message = table.headers.iter().position(|h| h == "message").unwrap();
+            table.rows.iter().map(|r| r[message].clone()).collect()
+        }
+
+        #[test]
+        fn the_threads_are_listed_flat_in_the_order_of_their_ids() {
+            // A thread with no id first, as the model orders it; the workers
+            // are one line, where the first of them is.
+            let (session, view) = opened("navigate threads");
+            assert_eq!(session.sidebar_text(), "<no thread>\nsolo\nmain\nworker\n9");
+            let sidebar = session.view_state().side_bar.as_ref().unwrap();
+            assert_eq!(sidebar.title(), "Threads");
+            assert_eq!(
+                *view.0.borrow(),
+                Some(Selection {
+                    line: 0,
+                    columns: 0..11
+                })
+            );
+        }
+
+        #[test]
+        fn a_thread_whose_name_has_a_separator_in_it_is_no_tree() {
+            // `tokio::worker` is a thread's name, not a module path.
+            let model = Model::from_lines([
+                r#"{"level":"INFO","fields":{},"threadName":"tokio","threadId":"ThreadId(1)"}"#,
+                r#"{"level":"INFO","fields":{},"threadName":"tokio::worker","threadId":"ThreadId(2)"}"#,
+            ]);
+            let (session, _) = opened_over(model, "navigate threads");
+            assert_eq!(session.sidebar_text(), "tokio\ntokio::worker");
+        }
+
+        #[test]
+        fn an_argument_keeps_the_threads_it_is_a_prefix_of() {
+            let (session, _) = opened("navigate threads w");
+            assert_eq!(session.sidebar_text(), "worker");
+            let (session, _) = opened("navigate threads x");
+            assert_eq!(session.sidebar_text(), "No threads starting with `x`.");
+            let (session, _) = opened_over(Model::new(), "navigate threads");
+            assert_eq!(session.sidebar_text(), "No threads.");
+        }
+
+        #[test]
+        fn a_thread_is_toggled_in_the_filter_by_its_name() {
+            // Both workers, whichever id each has.
+            let (mut session, view) = opened("navigate threads");
+            down(&mut session, &view, 3);
+            session.press_key(Key::Enter, &view);
+            assert_eq!(session.state.filter_text(), r#"thread == "worker""#);
+            assert_eq!(shown(&session), ["a", "c"]);
+            assert_eq!(marked_lines(&session), [3]);
+
+            // A second is ORed on, and taken out again on its own.
+            session.press_key(Key::Up, &view);
+            session.press_key(Key::Enter, &view);
+            assert_eq!(
+                session.state.filter_text(),
+                r#"(thread == "worker") | (thread == "main")"#
+            );
+            assert_eq!(marked_lines(&session), [2, 3]);
+            session.press_key(Key::Down, &view);
+            session.press_key(Key::Enter, &view);
+            assert_eq!(session.state.filter_text(), r#"thread == "main""#);
+        }
+
+        #[test]
+        fn a_thread_with_no_name_is_toggled_by_its_id_as_a_number() {
+            // Quoted, `9` would be the name `9`, which no thread has.
+            let (mut session, view) = opened("navigate threads");
+            down(&mut session, &view, 4);
+            session.press_key(Key::Enter, &view);
+            assert_eq!(session.state.filter_text(), "thread == 9");
+            assert_eq!(shown(&session), ["e"]);
+            assert_eq!(marked_lines(&session), [4]);
+            session.press_key(Key::Enter, &view);
+            assert_eq!(session.state.filter_text(), "");
+        }
+
+        #[test]
+        fn a_thread_named_as_a_number_is_asked_for_by_its_name() {
+            // No thread is numbered 7 without a name, so `7` is a name.
+            let model = Model::from_lines([
+                r#"{"level":"INFO","fields":{"message":"named"},"threadName":"7","threadId":"ThreadId(1)"}"#,
+                r#"{"level":"INFO","fields":{"message":"numbered"},"threadName":"x","threadId":"ThreadId(7)"}"#,
+            ]);
+            let (mut session, view) = opened_over(model, "navigate threads");
+            assert_eq!(session.sidebar_text(), "7\nx");
+            session.press_key(Key::Enter, &view);
+            assert_eq!(session.state.filter_text(), r#"thread == "7""#);
+            assert_eq!(shown(&session), ["named"]);
+        }
+
+        #[test]
+        fn no_thread_is_toggled_as_not_thread() {
+            let (mut session, view) = opened("navigate threads");
+            session.press_key(Key::Enter, &view);
+            assert_eq!(session.state.filter_text(), "!thread");
+            assert_eq!(shown(&session), ["f"]);
+            assert_eq!(marked_lines(&session), [0]);
+        }
+
+        #[test]
+        fn the_threads_in_the_filter_are_marked_however_it_was_written() {
+            // Typed rather than picked: a name either way round, and an id as
+            // the number it is.
+            let (mut session, view) =
+                opened(r#"filter level == info & (main == thread | thread == 9)"#);
+            session.handle_input("navigate threads", &view);
+            assert_eq!(marked_lines(&session), [2, 4]);
+            // `>>>` asks for no line of a flat list, which has no levels for
+            // it to take in: `worker` is not marked.
+            let (mut session, view) = opened(r#"filter thread >>> "wor""#);
+            session.handle_input("navigate threads", &view);
+            assert!(marked_lines(&session).is_empty());
+        }
+
+        #[test]
+        fn the_argument_is_completed_with_the_threads_it_begins() {
+            let model = model();
+            assert_eq!(
+                offered(&model, "threads", None),
+                expected(&["solo ", "main ", "worker ", "9 "])
+            );
+            assert_eq!(offered(&model, "th", Some("m")), expected(&["main "]));
         }
     }
 }
