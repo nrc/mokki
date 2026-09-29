@@ -39,7 +39,7 @@ mod tests {
             Column,
             cmds::{exec, session},
         },
-        session::Order,
+        session::{Order, ViewMode},
     };
 
     /// Run `clear` in a session whose state has been moved away from its
@@ -53,6 +53,8 @@ mod tests {
             sort_filters: vec![Column::Span],
             search: Some("warn".to_owned()),
             highlight: Some("fail".to_owned()),
+            group: vec![Column::Target],
+            view: ViewMode::Spans,
         };
         exec(&mut session, &Command::clear(), args)?;
         Ok(session)

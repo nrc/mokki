@@ -52,7 +52,7 @@ line is sure to run.
 | `cmd/` | `Command` and the `Dispatcher` which finds one, in `mod.rs`; a line into a `ParsedCmd` in `parse.rs`; its arguments in `args.rs`; `filter`'s grammar in `predicate.rs`. |
 | `cmd/cmds/` | One file per command, each an `impl Command` block and the function it runs. `COMMANDS` in `cmds/mod.rs` is the list, and the order the help prints them in; the helpers commands share are there too. `column_tree.rs` is behind `navigate`'s lists -- spans, files and targets as trees, threads flat (an `Axis` with no separator): each is an `Axis`, and picking a value toggles it in the filter, as the literal the `Axis` makes of it -- an unnamed thread's id is a number. |
 | `session/` | `Session`, `State` and the `SidebarController` trait in `mod.rs`; `ViewState`, the `View` trait and the status bar in `view.rs`; the frames a command can be walked back through in `history.rs`; the session file in `persist.rs`; the thread rereading watched input in `reload.rs`; a side bar of paths drawn as a tree in `tree.rs`. |
-| `tui/` | `Tui` state and event loop, in `mod.rs`; the command input in `prompt.rs`; `Screen` layout and the panel block in `screen.rs`; line fitting in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. |
+| `tui/` | `Tui` state and event loop, in `mod.rs`; the command input in `prompt.rs`; `Screen` layout and the panel block in `screen.rs`; the spans view's tree and walking it in `span_tree.rs`; line fitting in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. |
 
 Worth knowing before touching `model.rs`:
 
@@ -113,7 +113,7 @@ The line is read, parsed, dispatched and drawn: `filter`, `search`, `highlight`,
 rather than from this crate.
 
 Some of `Model` is built but not yet read outside its tests -- the directory tree,
-`by_thread`, `root_spans`, a span's `children`, and the event lists of spans and files --
+`by_thread`, and the event lists of files --
 and a command's output is only read into the model once, as it starts. These are for
 parts not yet reached. **Do not delete them as unused.**
 

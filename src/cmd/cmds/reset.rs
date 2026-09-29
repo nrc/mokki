@@ -100,7 +100,7 @@ mod tests {
             cmds::{COMMANDS, exec, exec_args, session},
             predicate::Predicate,
         },
-        session::Order,
+        session::{Order, ViewMode},
     };
 
     /// A state with every command's part of it moved away from the default.
@@ -114,6 +114,8 @@ mod tests {
             sort_filters: vec![Column::Level],
             search: Some("warn".to_owned()),
             highlight: Some("fail".to_owned()),
+            group: vec![Column::Target],
+            view: ViewMode::Spans,
         }
     }
 

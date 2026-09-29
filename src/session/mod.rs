@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     hash::Hash,
     mem::take,
     ops::Range,
@@ -386,6 +387,20 @@ impl Session {
         // session, with whatever it has to say about its selection already in
         // the view's hands.
         self.refresh_sidebar(view);
+    }
+
+    /// What the side bar has collapsed and selected, if it lists spans; see
+    /// [`SidebarController::span_fold`].
+    pub fn sidebar_span_fold(&self) -> Option<tree::Fold> {
+        self.view_state.side_bar.as_ref()?.span_fold()
+    }
+
+    /// Have a side bar listing spans collapse and select as `fold` says; see
+    /// [`SidebarController::set_span_fold`].
+    pub fn set_sidebar_span_fold(&mut self, fold: &tree::Fold, view: &dyn View) {
+        if let Some(side_bar) = self.view_state.side_bar.as_mut() {
+            side_bar.set_span_fold(fold, view);
+        }
     }
 
     /// Whether a side bar is shown, for tests in other modules.
@@ -808,6 +823,12 @@ impl Session {
         take(&mut self.view_state.sidebar_new)
     }
 
+    /// Whether a line has asked for the main panel to have the focus since
+    /// this was last called; see [`ViewState::main_focused`].
+    pub fn take_main_focused(&mut self) -> bool {
+        take(&mut self.view_state.main_focused)
+    }
+
     /// The frames the session has been through, for a side bar which shows
     /// them and for the keys which walk them.
     pub fn history(&self) -> &History {
@@ -1147,6 +1168,14 @@ pub struct State {
     /// A term drawn in bold wherever it is found, as the search term is, but
     /// which leaves every event in the table.
     pub highlight: Option<String>,
+    /// The columns events are grouped by, set by `group`: one column, or the
+    /// fields a `group(ID)` stands for. Empty when they are not grouped.
+    pub group: Vec<Column>,
+    /// Whether the table's rows are events or spans, set by `view`.
+    ///
+    /// Left out of the summary, unlike the rest: the table says which it is
+    /// showing by its rows.
+    pub view: ViewMode,
 }
 
 impl State {
@@ -1163,14 +1192,26 @@ impl State {
     /// history side bar -- which needs it for states the session has left, so
     /// it is worked out from the state rather than kept beside it.
     pub fn summary(&self) -> String {
-        match (self.filter_predicate(), &self.search) {
-            (None, None) => "Showing all events".to_owned(),
-            (Some(p), None) => format!("Filter: {p}"),
+        let summary = match (self.filter_predicate(), &self.search) {
+            (None, None) => None,
+            (Some(p), None) => Some(format!("Filter: {p}")),
             // Quoted the way a predicate's strings are, so a term holding a
             // quote or a newline is one line of text which could be typed
             // back in rather than something which breaks the bar.
-            (None, Some(t)) => format!("Search: {}", quote(t, '"')),
-            (Some(p), Some(t)) => format!("Search: {}; filter: {p}", quote(t, '"')),
+            (None, Some(t)) => Some(format!("Search: {}", quote(t, '"'))),
+            (Some(p), Some(t)) => Some(format!("Search: {}; filter: {p}", quote(t, '"'))),
+        };
+        let group = self
+            .group
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        match (summary, group.is_empty()) {
+            (None, true) => "Showing all events".to_owned(),
+            (Some(s), true) => s,
+            (None, false) => format!("Group: {group}"),
+            (Some(s), false) => format!("{s}; group: {group}"),
         }
     }
 
@@ -1201,6 +1242,31 @@ impl Default for State {
             sort_filters: Vec::new(),
             search: None,
             highlight: None,
+            group: Vec::new(),
+            view: ViewMode::Events,
+        }
+    }
+}
+
+/// What a row of the table is, as `view` names it.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    #[default]
+    Events,
+    Spans,
+}
+
+impl ViewMode {
+    /// Every mode, in the order completion offers them.
+    pub const ALL: [ViewMode; 2] = [ViewMode::Events, ViewMode::Spans];
+}
+
+impl fmt::Display for ViewMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ViewMode::Events => write!(f, "events"),
+            ViewMode::Spans => write!(f, "spans"),
         }
     }
 }
@@ -1340,6 +1406,17 @@ pub trait SidebarController: Send {
     /// whose it is from there; see [`ViewState::close_sidebar_of`].
     fn command(&self) -> &'static str;
 
+    /// What is collapsed and selected, for a side bar listing spans: the
+    /// spans view keeps its tree in step with it while both are shown. `None`
+    /// for any other side bar.
+    fn span_fold(&self) -> Option<tree::Fold> {
+        None
+    }
+
+    /// Collapse and select as the spans view has, for a side bar listing
+    /// spans; nothing for any other.
+    fn set_span_fold(&mut self, _fold: &tree::Fold, _view: &dyn View) {}
+
     fn title(&self) -> String;
     fn display(&self) -> String;
     /// Handle a key pressed while the side bar has the focus, which is every
@@ -1432,9 +1509,9 @@ mod tests {
 
     /// The rows the main panel would draw for a session.
     fn rows(session: &Session) -> usize {
-        match &session.view_state.content {
-            display::Data::Table(table) => table.rows.len(),
-            display::Data::None => 0,
+        match &session.view_state.content.kind {
+            display::DataKind::Table(table) => table.rows.len(),
+            _ => 0,
         }
     }
 
@@ -1874,9 +1951,9 @@ mod tests {
         // The events are still there, which is what the panel is drawn from:
         // clearing is about what the session was asked to show, not about what
         // it has read.
-        let rows = match &session.view_state.content {
-            display::Data::Table(table) => table.rows.len(),
-            display::Data::None => 0,
+        let rows = match &session.view_state.content.kind {
+            display::DataKind::Table(table) => table.rows.len(),
+            _ => 0,
         };
         assert_eq!(rows, 2);
         assert_eq!(session.history.input.to_string(), input);
@@ -1953,11 +2030,14 @@ mod tests {
 
     #[test]
     fn a_session_with_no_events_at_all_is_not_a_search_which_found_none() {
-        // `Data::None` is a model which has read nothing -- a command still
+        // `DataKind::None` is a model which has read nothing -- a command still
         // starting up -- and the opening message belongs there; only events
         // which were read and then left out are events not found.
         let (session, _) = handle("search nothing");
-        assert!(matches!(session.view_state.content, display::Data::None));
+        assert!(matches!(
+            session.view_state.content.kind,
+            display::DataKind::None
+        ));
         assert_eq!(session.view_state.status.message, StatusMessage::None);
     }
 

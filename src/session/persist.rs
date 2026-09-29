@@ -220,7 +220,7 @@ mod tests {
         TempDir,
         cmd::predicate::{Atom, Predicate, Range},
         input::InputSource,
-        session::{History, State, view::PersistedViewState, view::StatusMessage},
+        session::{History, State, ViewMode, view::PersistedViewState, view::StatusMessage},
     };
 
     /// A snapshot of a state with nothing to say about the screen it was on,
@@ -257,6 +257,8 @@ mod tests {
             sort_filters: vec![Column::Span],
             search: Some("boom".to_owned()),
             highlight: Some("bang".to_owned()),
+            group: vec![Column::Target],
+            view: ViewMode::Spans,
         }
     }
 

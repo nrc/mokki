@@ -44,6 +44,7 @@ mod columns;
 mod exit;
 mod fields;
 mod filter;
+mod group;
 mod help;
 mod highlight;
 mod history;
@@ -56,9 +57,10 @@ mod search;
 mod show;
 mod sort;
 mod stdout;
+mod view;
 
 #[rustfmt::skip]
-pub const COMMANDS: [Command; 18] = [
+pub const COMMANDS: [Command; 20] = [
     Command::help(),
     Command::exit(),
 
@@ -68,6 +70,8 @@ pub const COMMANDS: [Command; 18] = [
     Command::columns(),
     Command::fields(),
     Command::highlight(),
+    Command::group(),
+    Command::view(),
 
     Command::navigate(),
 
@@ -86,9 +90,9 @@ pub const COMMANDS: [Command; 18] = [
 /// Where the help message puts a blank line: after the command each `true` sits
 /// under, to break the list into the groups the commands fall into.
 #[rustfmt::skip]
-pub const CMD_HELP_BREAKS: [bool; 18] = [
+pub const CMD_HELP_BREAKS: [bool; 20] = [
     false, true,
-    false, false, false, false, false, true,
+    false, false, false, false, false, false, false, true,
     true,
     false, false, false, true,
     false, false, false, false, false,
@@ -188,6 +192,44 @@ fn state_of(arg: &ParsedArg) -> Result<StateOf<'_>, UserError> {
             .map(StateOf::Command)
             .map_err(|e| e.shift(a.position as usize)),
         _ => Err(arg.error(format!("Expected a command name: found {arg}"))),
+    }
+}
+
+/// The one of `words` which `typed` -- the text of `arg` -- names, by a prefix
+/// the way a command word names a command: a word which is the whole of one of
+/// them names that one however many longer words start with it, so `thread`
+/// is not ambiguous for being the start of `thread_id` too.
+///
+/// `expected` is what the argument should have been, for the error when it
+/// names none of them.
+fn by_prefix<T: Clone>(
+    arg: &ParsedArg,
+    typed: &str,
+    words: &[(String, T)],
+    expected: &str,
+) -> Result<T, UserError> {
+    if let Some((_, value)) = words.iter().find(|(w, _)| w == typed) {
+        return Ok(value.clone());
+    }
+    let matched: Vec<&(String, T)> = words.iter().filter(|(w, _)| w.starts_with(typed)).collect();
+    let (message, label, suggestions) = match matched.as_slice() {
+        [(_, value)] => return Ok(value.clone()),
+        [] => (
+            format!("Expected {expected}: found `{typed}`"),
+            "expected one of",
+            words.iter().map(|(w, _)| w.clone()).collect(),
+        ),
+        matched => (
+            format!("`{typed}` is ambiguous"),
+            "could be any of",
+            matched.iter().map(|(w, _)| w.clone()).collect(),
+        ),
+    };
+    match arg.error(message) {
+        // An argument with no span in the line has nowhere to draw the
+        // suggestions under.
+        error @ UserError::Other(_) => Err(error),
+        error => Err(error.suggesting(label, suggestions)),
     }
 }
 

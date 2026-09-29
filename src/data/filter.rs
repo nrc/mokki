@@ -9,7 +9,7 @@ use crate::{
     data::{
         display::{ColumnValue, field_value},
         json::Level,
-        model::{Event, Model, SPAN_SEPARATOR, parse_timestamp},
+        model::{Event, Model, SPAN_SEPARATOR, Span, parse_timestamp},
     },
     session::State,
 };
@@ -25,9 +25,22 @@ use crate::{
 /// The filter and the required columns are read one after the other rather
 /// than as the one predicate [`State::filter_predicate`] puts them into: this
 /// runs for every event, and that builds a predicate to do it.
-pub(super) fn shown(model: &Model, event: &Event, state: &State) -> Option<Vec<Found>> {
+///
+/// `nested` says whether the event is drawn inside its spans, as the spans
+/// view draws it, which is where the filter reads their fields as its own;
+/// see [`Subject::Nested`].
+pub(super) fn shown(
+    model: &Model,
+    event: &Event,
+    nested: bool,
+    state: &State,
+) -> Option<Vec<Found>> {
+    let subject = match nested {
+        true => Subject::Nested(event),
+        false => Subject::Event(event),
+    };
     if let Some(predicate) = &state.filter
-        && !matches(model, event, predicate)
+        && !matches(model, subject, predicate)
     {
         return None;
     }
@@ -154,27 +167,53 @@ fn occurrences<'a>(text: &'a str, term: &'a str) -> impl Iterator<Item = usize> 
     })
 }
 
-/// Whether an event passes a filter.
+/// Whether a span passes a filter, read as the spans view reads one: its
+/// path, its time and its fields, and the fields of the spans it is inside;
+/// see [`Subject::Span`].
+pub(super) fn span_matches(model: &Model, span: &Span, predicate: &Predicate) -> bool {
+    matches(model, Subject::Span(span), predicate)
+}
+
+/// What a filter is read against.
+#[derive(Debug, Clone, Copy)]
+enum Subject<'a> {
+    /// An event in the table of the events view, which has only its own
+    /// fields.
+    Event(&'a Event),
+    /// An event drawn inside its spans, as the spans view draws it: a field
+    /// it does not carry is read from the nearest of them which does, so
+    /// that `field(method)` keeps every event inside a span which carries
+    /// it.
+    Nested(&'a Event),
+    /// A span of the spans view, which has a path, a time and fields --
+    /// its own, or the nearest of the spans it is inside's, as a nested
+    /// event reads them -- and nothing for any other column.
+    Span(&'a Span),
+}
+
+/// Whether an event, or a span, passes a filter.
 ///
 /// A test which cannot be answered is failed rather than errored: an event
 /// with nothing in a column fails every comparison on that column, `!=`
 /// included, and so does a comparison between two kinds of value which do
 /// not compare -- `level > 3`. `!` is how to ask for the events a test
 /// leaves out, since it turns those failures into passes.
-fn matches(model: &Model, event: &Event, predicate: &Predicate) -> bool {
+fn matches(model: &Model, subject: Subject, predicate: &Predicate) -> bool {
     match predicate {
         // A column on its own asks whether the event has one: `span` is
         // the events inside a span, and `!span` the events outside every
         // span. A literal is always there, so it is always true.
         Predicate::Atom(atom) => match atom {
-            Atom::Column(column) => column.value(event, model).is_some(),
+            Atom::Column(column) => compared_value(model, column, subject).is_some(),
             Atom::Number(_) | Atom::String(_) | Atom::Range(_) => true,
         },
-        Predicate::Not(predicate) => !matches(model, event, predicate),
+        Predicate::Not(predicate) => !matches(model, subject, predicate),
         Predicate::Binary(lhs, op, rhs) => match (op, &**lhs, &**rhs) {
-            (Symbol::And, ..) => matches(model, event, lhs) && matches(model, event, rhs),
-            (Symbol::Or, ..) => matches(model, event, lhs) || matches(model, event, rhs),
-            (op, Predicate::Atom(lhs), Predicate::Atom(rhs)) => compare(model, event, op, lhs, rhs),
+            (Symbol::And, ..) => matches(model, subject, lhs) && matches(model, subject, rhs),
+            (Symbol::Or, ..) => matches(model, subject, lhs) || matches(model, subject, rhs),
+            (op, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
+                compare(model, subject, op, lhs, rhs)
+            }
             // The parser builds a comparison out of two atoms and nothing
             // else, so there is no event this can be asked about.
             _ => false,
@@ -183,20 +222,31 @@ fn matches(model: &Model, event: &Event, predicate: &Predicate) -> bool {
 }
 
 /// Whether an event passes `lhs op rhs`.
-fn compare(model: &Model, event: &Event, op: &Symbol, lhs: &Atom, rhs: &Atom) -> bool {
+fn compare(model: &Model, subject: Subject, op: &Symbol, lhs: &Atom, rhs: &Atom) -> bool {
     // Text compared with a span is read as a span path; anywhere else `|>`
     // is only two characters.
     let span = [lhs, rhs].contains(&&Atom::Column(Column::Span));
-    let atom_text = |atom| atom_text(model, atom, event, span);
+    let atom_text = |atom| atom_text(model, atom, subject, span, true);
     match op {
         // `>>` reads the text a column is shown as, so what is on the screen
         // is what is searched: `time >> 09:00` finds the events of an hour.
-        Symbol::Contains => match (atom_text(lhs), atom_text(rhs)) {
+        // In a span's path, a level with a `|>` after it is a whole id, but
+        // the last may be the start of one: `span >> 'request |> q'`.
+        Symbol::Contains => match (
+            self::atom_text(model, lhs, subject, span, false),
+            self::atom_text(model, rhs, subject, span, false),
+        ) {
             (Some(text), Some(sought)) => text.contains(&sought),
             _ => false,
         },
-        // Read as `>>` reads, the text on the screen.
+        // Read as `>>` reads, the text on the screen -- except a span's path,
+        // which is read a level at a time: `span >>> 'a |> b'` is `b` and
+        // everything inside it, and not `a |> bc` beside it, which is what
+        // the spans view's window takes it to be.
         Symbol::StartsWith => match (atom_text(lhs), atom_text(rhs)) {
+            (Some(text), Some(sought)) if *lhs == Atom::Column(Column::Span) => text
+                .strip_prefix(&sought)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(SPAN_SEPARATOR)),
             (Some(text), Some(sought)) => text.starts_with(&sought),
             _ => false,
         },
@@ -214,10 +264,10 @@ fn compare(model: &Model, event: &Event, op: &Symbol, lhs: &Atom, rhs: &Atom) ->
                 // else.
                 return false;
             };
-            let Some(value) = atom_value(model, lhs, event, span) else {
+            let Some(value) = atom_value(model, lhs, subject, span) else {
                 return false;
             };
-            let bound = |end| value.compare(&atom_value(model, end, event, span)?);
+            let bound = |end| value.compare(&atom_value(model, end, subject, span)?);
             match (bound(&range.start), bound(&range.end)) {
                 (Some(start), Some(end)) => {
                     start.is_ge()
@@ -231,8 +281,8 @@ fn compare(model: &Model, event: &Event, op: &Symbol, lhs: &Atom, rhs: &Atom) ->
         }
         symbol => {
             let ordering = match (
-                atom_value(model, lhs, event, span),
-                atom_value(model, rhs, event, span),
+                atom_value(model, lhs, subject, span),
+                atom_value(model, rhs, subject, span),
             ) {
                 (Some(lhs), Some(rhs)) => lhs.compare(&rhs),
                 _ => None,
@@ -254,9 +304,9 @@ fn compare(model: &Model, event: &Event, op: &Symbol, lhs: &Atom, rhs: &Atom) ->
 /// What an operand is worth for an event: what the column holds, or what
 /// the literal says -- as a span path, where `span` says it is compared with
 /// one.
-fn atom_value(model: &Model, atom: &Atom, event: &Event, span: bool) -> Option<ColumnValue> {
+fn atom_value(model: &Model, atom: &Atom, subject: Subject, span: bool) -> Option<ColumnValue> {
     match atom {
-        Atom::Column(column) => compared_value(model, column, event),
+        Atom::Column(column) => compared_value(model, column, subject),
         Atom::Number(number) => Some(ColumnValue::Number(*number)),
         Atom::String(string) if span => Some(ColumnValue::String(span_path(string))),
         Atom::String(string) => Some(ColumnValue::String(string.clone())),
@@ -266,45 +316,108 @@ fn atom_value(model: &Model, atom: &Atom, event: &Event, span: bool) -> Option<C
 }
 
 /// What a column is worth in a comparison: what is drawn for it, except for
-/// a span, which is its whole path.
+/// a span, which is its whole path of ids.
 ///
 /// The table draws a span's own name, and a name alone cannot say which of
 /// two spans called `query` is meant, or ask for a span and every one inside
-/// it -- which the path can, with `span >>> "outer"`. `span >>< "query"`
-/// still finds a span by its name.
-fn compared_value(model: &Model, column: &Column, event: &Event) -> Option<ColumnValue> {
-    match column {
-        Column::Span => event
+/// it -- which the path can, with `span >>> "outer"`. `span >>< "query.1"`
+/// still finds a span by its id, which starts as its name does.
+///
+/// A span or a nested event reads a field it does not carry from the spans
+/// it is inside; see [`Subject`].
+fn compared_value(model: &Model, column: &Column, subject: Subject) -> Option<ColumnValue> {
+    match (subject, column) {
+        (Subject::Span(span), Column::Span) => Some(ColumnValue::String(span.path.clone())),
+        (Subject::Span(span), Column::Field(name)) => inherited(model, Some(span), name),
+        (Subject::Span(span), column) => column.span_value(span),
+        (Subject::Event(event) | Subject::Nested(event), Column::Span) => event
             .span
             .map(|s| ColumnValue::String(model.span(s).path.clone())),
-        column => column.value(event, model),
+        (Subject::Nested(event), Column::Field(name)) => match event.field(name) {
+            Some(value) => Some(field_value(value)),
+            None => inherited(model, event.span.map(|s| model.span(s)), name),
+        },
+        (Subject::Event(event) | Subject::Nested(event), column) => column.value(event, model),
     }
 }
 
-/// Text written as a span path, in the form a span's path is kept in:
-/// `outer|>inner` is `outer |> inner`, however much space was typed around the
-/// `|>`.
-///
-fn span_path(text: &str) -> String {
-    match text.contains("|>") {
-        true => text
-            .split("|>")
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join(SPAN_SEPARATOR),
-        false => text.to_owned(),
+/// The field `name` of `span`, or of the nearest span it is inside which
+/// carries it.
+fn inherited<'a>(model: &'a Model, mut span: Option<&'a Span>, name: &str) -> Option<ColumnValue> {
+    while let Some(s) = span {
+        if let Some(value) = s.field(name) {
+            return Some(field_value(value));
+        }
+        span = s.parent().map(|p| model.span(p));
     }
+    None
+}
+
+/// Text written as a span path, in the form a span's path is kept in:
+/// `outer|>inner` is `outer.0 |> inner.0`, however much space was typed around
+/// the `|>`, and a level with no number is the first span of its prefix.
+///
+/// A span's id has a number however few others share its prefix, but it is
+/// drawn without one where none do, and that is what gets typed. A name
+/// which ends in a number of its own, `v1.2`, has to be typed with its id's:
+/// `v1.2.0`.
+pub(crate) fn span_path(text: &str) -> String {
+    span_levels(text)
+        .map(|level| match level.rsplit_once('.') {
+            Some((_, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                level.to_owned()
+            }
+            // Nothing before a `|>` is not an id; `span >> '|> q'` asks for
+            // a level inside another.
+            _ if level.is_empty() => String::new(),
+            _ => format!("{level}.0"),
+        })
+        .collect::<Vec<_>>()
+        .join(SPAN_SEPARATOR)
+}
+
+/// Text written as the start of a span path, in the form a span's path is
+/// kept in: the levels before the last are whole ids, read as [`span_path`]
+/// reads them, and the last may be the start of one.
+pub(crate) fn span_path_prefix(text: &str) -> String {
+    match text.rsplit_once("|>") {
+        Some((above, last)) => {
+            format!("{}{SPAN_SEPARATOR}{}", span_path(above.trim()), last.trim())
+        }
+        None => text.to_owned(),
+    }
+}
+
+/// The levels of text written as a span path, without the space around them.
+fn span_levels(text: &str) -> impl Iterator<Item = &str> {
+    let mut levels = text.split("|>");
+    // A path with one level is not trimmed: ` a` is not `a`.
+    let one = !text.contains("|>");
+    std::iter::from_fn(move || {
+        let level = levels.next()?;
+        Some(if one { level } else { level.trim() })
+    })
 }
 
 /// The text an operand reads as, for `>>`, `>>>` and `>><`. A column reads
 /// as the text it is drawn with, which is not the text it compares as: `time`
 /// is one instant and `09:00:00.000000` is how it looks. A span is the
 /// exception, and reads as its path; see [`compared_value`].
-fn atom_text(model: &Model, atom: &Atom, event: &Event, span: bool) -> Option<String> {
+///
+/// `ids` says whether text compared with a span is read as a whole path of
+/// ids, or as the start of one; see [`span_path_prefix`].
+fn atom_text(
+    model: &Model,
+    atom: &Atom,
+    subject: Subject,
+    span: bool,
+    ids: bool,
+) -> Option<String> {
     match atom {
-        Atom::Column(column) => compared_value(model, column, event).map(|v| column.stringify(v)),
+        Atom::Column(column) => compared_value(model, column, subject).map(|v| column.stringify(v)),
         Atom::Number(number) => Some(number.to_string()),
-        Atom::String(string) if span => Some(span_path(string)),
+        Atom::String(string) if span && ids => Some(span_path(string)),
+        Atom::String(string) if span => Some(span_path_prefix(string)),
         Atom::String(string) => Some(string.clone()),
         // Holds no text: `>>` and the rest are never written with one.
         Atom::Range(_) => None,
@@ -364,8 +477,8 @@ mod tests {
     use super::*;
     use crate::{
         cmd::{args::parse_args, predicate::Predicate},
-        data::display::{Cache, Data},
-        session::Order,
+        data::display::{Cache, DataKind},
+        session::{Order, ViewMode},
     };
 
     // Four events which differ in level, target, span and whether they have a
@@ -388,12 +501,14 @@ mod tests {
             sort_filters: required.to_vec(),
             search: search.map(str::to_owned),
             highlight: None,
+            group: Vec::new(),
+            view: ViewMode::Events,
         }
     }
 
     /// The messages a [`narrowed`] state leaves, in the order they are drawn.
     fn messages(model: &Model, state: &State) -> Vec<String> {
-        let Data::Table(table) = Cache::new().render(model, state) else {
+        let DataKind::Table(table) = Cache::new().render(model, state).kind else {
             panic!("not a table: {state:?}");
         };
         table.rows.iter().map(|row| row[0].clone()).collect()
@@ -486,24 +601,59 @@ mod tests {
             r#"{"level":"INFO","fields":{"message":"a|>b"}}"#,
         ]);
 
-        assert_eq!(filtered(&model, "span == 'request |> query'"), ["nested"]);
-        // The name alone is the span at the root, and not the one inside
-        // another.
-        assert_eq!(filtered(&model, "span == query"), ["alone"]);
+        // A path is of ids, and the two `query`s are numbered in the order
+        // they were seen.
+        assert_eq!(
+            filtered(&model, "span == 'request.0 |> query.0'"),
+            ["nested"]
+        );
+        // An id alone is a span at the root, and not one inside another.
+        assert_eq!(filtered(&model, "span == 'query.1'"), ["alone"]);
+        assert!(filtered(&model, "span == 'query.0'").is_empty());
         // However the `|>` is spaced, on either side of the comparison.
-        assert_eq!(filtered(&model, "span == 'request|>query'"), ["nested"]);
-        assert_eq!(filtered(&model, "'request  |>query' == span"), ["nested"]);
-        // A span and everything inside it, and a span by its name wherever it
+        assert_eq!(filtered(&model, "span == 'request.0|>query.0'"), ["nested"]);
+        assert_eq!(
+            filtered(&model, "'request.0  |>query.0' == span"),
+            ["nested"]
+        );
+        // A span and everything inside it, and a span by its id wherever it
         // is.
         assert_eq!(
-            filtered(&model, "span >>> request"),
+            filtered(&model, "span >>> request.0"),
             ["nested", "in request"]
         );
-        assert_eq!(filtered(&model, "span >>< query"), ["nested", "alone"]);
+        assert_eq!(filtered(&model, "span >>< 'query.1'"), ["alone"]);
+        assert_eq!(filtered(&model, "span >> query"), ["nested", "alone"]);
+        // A level at a time: `req` is no span, only the start of one's name.
+        assert!(filtered(&model, "span >>> req").is_empty());
         assert_eq!(filtered(&model, "span >> '|> q'"), ["nested"]);
         // Anything not compared with a span keeps its `|>` as it was typed.
         assert_eq!(filtered(&model, "message == 'a|>b'"), ["a|>b"]);
         assert!(filtered(&model, "message == 'a |> b'").is_empty());
+    }
+
+    #[test]
+    fn a_level_typed_without_a_number_is_the_first_span_of_its_id() {
+        // The side bar draws an id no other span shares without its `.0`, so
+        // that is what gets typed -- and what a filter written before a
+        // second span of the prefix arrived still says.
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"nested"},"spans":[{"name":"request"},{"name":"query"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"alone"},"spans":[{"name":"query"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"v"},"spans":[{"name":"v1.2"}]}"#,
+        ]);
+        assert_eq!(filtered(&model, "span == 'request |> query'"), ["nested"]);
+        assert_eq!(filtered(&model, "span >>> request"), ["nested"]);
+        assert_eq!(filtered(&model, "span >>< query"), ["nested"]);
+        assert_eq!(filtered(&model, "span >>< 'query.1'"), ["alone"]);
+        assert!(filtered(&model, "span == query").is_empty());
+        // `>>` reads the last level as the start of an id, and the levels
+        // before it as whole ones.
+        assert_eq!(filtered(&model, "span >> 'request |> q'"), ["nested"]);
+        assert_eq!(filtered(&model, "span >> 'request'"), ["nested"]);
+        // A name ending in what reads as a number is typed with its id's.
+        assert!(filtered(&model, "span == 'v1.2'").is_empty());
+        assert_eq!(filtered(&model, "span == 'v1.2.0'"), ["v"]);
     }
 
     #[test]
@@ -593,12 +743,15 @@ mod tests {
             sort_filters: Vec::new(),
             search: None,
             highlight: None,
+            group: Vec::new(),
+            view: ViewMode::Events,
         };
-        let Data::Table(table) = Cache::new().render(&model, &state) else {
+        let data = Cache::new().render(&model, &state);
+        let DataKind::Table(table) = data.kind else {
             panic!("not a table");
         };
 
-        assert_eq!(table.headers, ["message"]);
+        assert_eq!(data.headers, ["message"]);
         assert_eq!(
             table.rows,
             [["job failed"], ["slow query"], ["listening"]]

@@ -123,7 +123,7 @@ mod tests {
             cmds::{exec, exec_args, session},
             predicate::Predicate,
         },
-        session::Order,
+        session::{Order, ViewMode},
     };
 
     /// A state with every command's part of it moved away from the default.
@@ -140,6 +140,8 @@ mod tests {
             sort_filters: vec![Column::Span],
             search: Some("it's".to_owned()),
             highlight: Some("fail".to_owned()),
+            group: vec![Column::Target],
+            view: ViewMode::Spans,
         }
     }
 
@@ -215,7 +217,9 @@ mod tests {
              Search: \"it's\"\n\
              Sort order: -level, span!\n\
              Columns: message, level\n\
-             Highlight: \"fail\""
+             Highlight: \"fail\"\n\
+             Group: target\n\
+             View: spans"
         );
     }
 

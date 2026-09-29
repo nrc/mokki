@@ -13,7 +13,7 @@ use crate::{
         cmds::{Named, read_columns},
         column_text, quote,
     },
-    data::model::Model,
+    data::{filter::span_path, model::Model},
 };
 
 /// A test an event either passes or fails, written as an atom, or as an
@@ -605,6 +605,80 @@ fn check_compared(symbol: &Symbol, side: &str, atom: &Atom) -> Result<(), UserEr
         _ => return Ok(()),
     };
     Err(UserError::Other(message))
+}
+
+/// The spans view's window: the span whose children are the top of its tree,
+/// kept in the filter as `span >>> "path"` so that the events are held to the
+/// same part of the trace the tree is.
+impl Predicate {
+    /// The path of the window, if the filter has one: a `span >>> "path"` in
+    /// its top-level conjunction, the first where there are more. Anywhere
+    /// else -- ORed with something, or under a `!` -- it does not hold every
+    /// event to the span, so it is no window.
+    pub fn span_window(&self) -> Option<String> {
+        match self {
+            Predicate::Binary(lhs, Symbol::And, rhs) => {
+                lhs.span_window().or_else(|| rhs.span_window())
+            }
+            predicate => window_path(predicate).map(span_path),
+        }
+    }
+
+    /// `filter` with its window moved to `path`, or taken out for `None`.
+    ///
+    /// Put where the first window was, and every other one taken out, so
+    /// that there is one to read back; ANDed onto the end where there was
+    /// none. The rest of the filter is left as it was written.
+    pub fn with_span_window(filter: Option<Predicate>, path: Option<&str>) -> Option<Predicate> {
+        let mut window = path.map(|path| {
+            Predicate::Binary(
+                Box::new(Predicate::Atom(Atom::Column(Column::Span))),
+                Symbol::StartsWith,
+                Box::new(Predicate::Atom(Atom::String(path.to_owned()))),
+            )
+        });
+        let filter = filter.and_then(|filter| replace_window(filter, &mut window));
+        match (filter, window) {
+            (Some(filter), Some(window)) => Some(Predicate::Binary(
+                Box::new(filter),
+                Symbol::And,
+                Box::new(window),
+            )),
+            (filter, window) => filter.or(window),
+        }
+    }
+}
+
+/// The literal of `span >>> "path"`.
+fn window_path(predicate: &Predicate) -> Option<&str> {
+    match predicate {
+        Predicate::Binary(lhs, Symbol::StartsWith, rhs) => match (&**lhs, &**rhs) {
+            (Predicate::Atom(Atom::Column(Column::Span)), Predicate::Atom(Atom::String(path))) => {
+                Some(path)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The conjunction with its first window swapped for `window`, taking it,
+/// and the rest taken out; `None` where nothing is left.
+fn replace_window(predicate: Predicate, window: &mut Option<Predicate>) -> Option<Predicate> {
+    match predicate {
+        Predicate::Binary(lhs, Symbol::And, rhs) => {
+            let lhs = replace_window(*lhs, window);
+            let rhs = replace_window(*rhs, window);
+            match (lhs, rhs) {
+                (Some(lhs), Some(rhs)) => {
+                    Some(Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs)))
+                }
+                (one, None) | (None, one) => one,
+            }
+        }
+        predicate if window_path(&predicate).is_some() => window.take(),
+        predicate => Some(predicate),
+    }
 }
 
 #[cfg(test)]
@@ -1384,5 +1458,50 @@ mod tests {
             not_a_predicate("group(load)"),
             "no group of events with the id `load`"
         );
+    }
+
+    /// A filter with its window moved, written back out.
+    fn windowed(filter: &str, path: Option<&str>) -> String {
+        let filter = (!filter.is_empty()).then(|| predicate(filter));
+        Predicate::with_span_window(filter, path).map_or_else(String::new, |p| p.to_string())
+    }
+
+    #[test]
+    fn a_window_is_a_span_prefix_the_whole_filter_is_held_to() {
+        let window = |filter: &str| predicate(filter).span_window();
+        assert_eq!(window("span >>> 'a|>b'"), Some("a.0 |> b.0".to_owned()));
+        assert_eq!(window("level == info & span >>> a"), Some("a.0".to_owned()));
+        // Neither holds every event to the span.
+        assert_eq!(window("level == info | span >>> a"), None);
+        assert_eq!(window("!(span >>> a)"), None);
+        // The spans `a` starts with, not the spans starting with it.
+        assert_eq!(window("a >>> span"), None);
+        assert_eq!(window("span == a"), None);
+    }
+
+    #[test]
+    fn a_window_is_moved_where_it_is_and_the_rest_left_alone() {
+        // Compared as the parser writes the line it reads, so that the shape
+        // of the conjunction is checked and not only its text.
+        let written = |filter: &str| predicate(filter).to_string();
+        assert_eq!(
+            windowed("level == info & span >>> a & line > 3", Some("a |> b")),
+            written("(level == info & span >>> 'a |> b') & line > 3")
+        );
+        assert_eq!(
+            windowed("level == info", Some("a")),
+            written("level == info & span >>> a")
+        );
+        assert_eq!(windowed("", Some("a")), written("span >>> a"));
+        // A second window would narrow the first, so it goes.
+        assert_eq!(
+            windowed("span >>> a & span >>> b", Some("c")),
+            written("span >>> c")
+        );
+        assert_eq!(
+            windowed("span >>> a & level == info", None),
+            written("level == info")
+        );
+        assert_eq!(windowed("span >>> a", None), "");
     }
 }

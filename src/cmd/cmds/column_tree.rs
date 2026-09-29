@@ -1,3 +1,5 @@
+use std::{collections::HashMap, ops::Range};
+
 use crate::{
     UserError,
     cmd::{
@@ -6,10 +8,13 @@ use crate::{
         cmds::{typed, typed_target},
         predicate::{Atom, Predicate},
     },
-    data::model::Model,
+    data::{
+        filter::span_path_prefix,
+        model::{Model, id_prefix},
+    },
     session::{
         Completion, History, Session, State, View,
-        tree::{TreeSidebar, TreeSource, with_ancestors},
+        tree::{TreeSidebar, TreeSource, and_above, with_ancestors},
     },
 };
 
@@ -27,6 +32,9 @@ pub(super) struct Axis {
     /// them. A flat list is drawn in this order; a tree is ordered by its
     /// levels.
     pub(super) values: fn(&Model) -> Vec<String>,
+    /// The name and the id each value is drawn by, for values whose levels
+    /// are ids rather than names: a span's path; see [`label`].
+    pub(super) names: Option<fn(&Model) -> Names>,
     /// The literal a filter compares the column with to ask for a value
     /// listed.
     pub(super) literal: fn(&Model, &str) -> Atom,
@@ -56,6 +64,10 @@ pub(super) fn read_string(atom: &Atom) -> Option<String> {
     }
 }
 
+/// Each value of an [`Axis`] beside the name and the id it is drawn by; see
+/// [`Axis::names`].
+pub(super) type Names = HashMap<String, (String, String)>;
+
 /// The line an [`Axis`] lists for the events with nothing in its column.
 pub(super) struct NoneLine {
     pub(super) line: &'static str,
@@ -73,6 +85,9 @@ impl Axis {
     /// The prefix an argument names, or `None` for one which names none.
     fn prefix(&self, arg: &ParsedArg) -> Option<String> {
         match &arg.kind {
+            ParsedArgKind::Atom(a) if self.column == Column::Span => {
+                Some(span_path_prefix(&a.text))
+            }
             ParsedArgKind::Atom(a) => Some(a.text.clone()),
             ParsedArgKind::Path(p) if self.paths => Some(p.text()),
             _ => None,
@@ -99,6 +114,8 @@ struct ColumnTree {
     prefix: Option<String>,
     /// The values in the filter, as of the last refresh; see [`filtered`].
     filtered: Vec<String>,
+    /// The axis's `names`, as of the last refresh.
+    names: Names,
 }
 
 /// Open `axis`'s side bar, for `navigate`: its one argument after the tree,
@@ -125,6 +142,7 @@ pub(super) fn open(
             axis,
             prefix,
             filtered: Vec::new(),
+            names: HashMap::new(),
         })));
     Ok(())
 }
@@ -213,6 +231,11 @@ impl TreeSource for ColumnTree {
             .as_ref()
             .map(|f| filtered(f, self.axis))
             .unwrap_or_default();
+        self.names = self
+            .axis
+            .names
+            .map(|names| names(model))
+            .unwrap_or_default();
 
         // The line for no value first, and then the tree.
         let mut paths = Vec::new();
@@ -250,6 +273,53 @@ impl TreeSource for ColumnTree {
         };
         session.handle_input(&line, view);
     }
+
+    fn lists_spans(&self) -> bool {
+        self.axis.column == Column::Span
+    }
+
+    /// A span is drawn by its name and not its id. One a prefix left at the
+    /// top is drawn with the levels above it, whose names go in front.
+    fn label(&self, path: &str, last: &str) -> (String, Vec<Range<usize>>) {
+        let (Some((name, id)), Some(separator)) = (self.names.get(path), self.axis.separator)
+        else {
+            return (shown(last), Vec::new());
+        };
+        let mut above: Vec<&str> = and_above(path, separator)
+            .skip(1)
+            .take(last.matches(separator).count())
+            .map(|p| self.names.get(p).map_or(p, |(name, _)| name.as_str()))
+            .collect();
+        above.reverse();
+        let above: String = above
+            .iter()
+            .map(|n| format!("{}{separator}", shown(n)))
+            .collect();
+        let (name, bold) = label(id, name);
+        let at = above.chars().count();
+        (
+            above + &name,
+            std::iter::once(at + bold.start..at + bold.end).collect(),
+        )
+    }
+}
+
+/// What is drawn for a span with this id and name, and the characters of it
+/// in bold: the name, with the start of it which is the id in bold, or with
+/// the id in bold in brackets after it where it is drawn with its number -- as
+/// `fields by event` draws the id of a group.
+fn label(id: &str, name: &str) -> (String, Range<usize>) {
+    let id_is_prefix = id == id_prefix(name);
+    // Written out a character at a time, so the id written out is the start
+    // of the name written out -- and a newline in either is not a second
+    // line of the side bar.
+    let (id, name) = (shown(id), shown(name));
+    if id_is_prefix {
+        return (name, 0..id.chars().count());
+    }
+    let at = name.chars().count() + 2;
+    let bold = at..at + id.chars().count();
+    (format!("{name} [{id}]"), bold)
 }
 
 /// `column == "name"`, `"name" == column` or `column >>> "name"`: the value it

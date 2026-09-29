@@ -190,7 +190,7 @@ fn show_state(state: &State) -> String {
 
 /// Columns as a comma-separated list, for the commands which report the set
 /// they hold.
-fn column_list(columns: &[Column]) -> String {
+pub(super) fn column_list(columns: &[Column]) -> String {
     columns
         .iter()
         .map(ToString::to_string)

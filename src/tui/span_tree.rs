@@ -1,0 +1,1120 @@
+//! The spans view's tree: which spans are on show in the column down the left
+//! of the main panel, and walking it with the arrows.
+
+use std::{collections::HashSet, ops::Range};
+
+use crate::{
+    cmd::predicate::{Atom, Predicate},
+    data::{
+        display::{SpanNode, Tree},
+        model::{SPAN_SEPARATOR, SpanId},
+    },
+    session::{
+        Scroll,
+        tree::{Fold, and_above},
+    },
+};
+
+use super::wrap::truncate;
+
+/// The most the tree column is ever given, in characters: the tree in front
+/// of a name, the name, and the mark after it. A deep tree of long names would
+/// otherwise push every other column off the panel.
+pub(super) const TREE_WIDTH: u16 = 32;
+
+/// How many levels of spans are on show at once. A span at the last of them
+/// opens to its events and no further; opening it again moves the window down
+/// a level to show its spans, which keeps the tree in front of the names from
+/// eating the column.
+const LEVELS: usize = 3;
+
+/// Drawn after a span with something inside it which is not on show.
+const COLLAPSED: &str = " ▸";
+
+/// Drawn after a span whose spans are on show but whose events are not.
+const EXPANDED: &str = " ▾";
+
+/// How much of what is inside a span is on show.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Opening {
+    /// Nothing.
+    Collapsed,
+    /// The spans inside it, but not its own events: what a span opens to
+    /// unless the user asks for more.
+    Spans,
+    /// The spans inside it and its own events too.
+    Full,
+}
+
+/// What of the spans tree is open and which span is selected.
+///
+/// Kept by span rather than by line, so that it holds as the tree is rendered
+/// again -- a reload, a filter, the window moving -- and lines arrive in front
+/// of the selection. The window itself is not here: it is the filter's, so
+/// that the events are held to it too; see [`Predicate::span_window`].
+#[derive(Debug, Default)]
+pub(super) struct SpanNav {
+    /// The paths of the spans the user has collapsed. A span with nothing
+    /// inside it is never put here, so is never marked as though it had.
+    ///
+    /// By path, which is as much the span's own as its id, since it is made
+    /// of ids: it is what the side bar of spans keeps them by, so that the
+    /// two can be kept in step; see [`Fold`].
+    collapsed: HashSet<String>,
+    /// The paths of the spans the user has opened all the way, to their
+    /// events. Never one which is collapsed too: collapsing a span takes it
+    /// out, so that it opens again to its spans alone.
+    full: HashSet<String>,
+    /// The span the keys are on, once they have moved, and which of its
+    /// events if they are on one of those rather than the span's own line.
+    /// `None` for the span is the root.
+    selected: Option<(Option<SpanId>, Option<usize>)>,
+    /// The line it was on, for when it is no longer on show -- the tree
+    /// was rendered again without it -- so the selection stays where it was
+    /// on the screen rather than jumping back to the top.
+    index: usize,
+    /// Whether the whole trace is drawn as a span, the [`Tree::root`], above
+    /// the outermost spans: a level above the top of the tree with no window,
+    /// which left reaches from there. Here and not in the filter as the
+    /// window is, since it holds no event the whole trace does not.
+    ///
+    /// Only read with no window, so a window typed in its place leaves it to
+    /// be found again when the window goes; one moved from the keys takes it
+    /// out, as it goes either way.
+    rooted: bool,
+}
+
+/// A way for the window to move, which the view runs as a line: the filter
+/// it is kept in is the session's, and moving it is a frame in the history
+/// like any other change to the filter.
+#[derive(Debug, PartialEq)]
+pub(super) enum Shift {
+    /// Down to the span of this path: its children are the new top level.
+    Into(String),
+    /// Up a level, to the window's parent, or to the whole trace.
+    Out,
+}
+
+impl Shift {
+    /// The line which moves the window, from the filter it is in now.
+    pub(super) fn line(&self, tree: &Tree, filter: Option<Predicate>) -> String {
+        let parent = match self {
+            Shift::Into(path) => Some(path.as_str()),
+            Shift::Out => tree
+                .window
+                .as_deref()
+                .and_then(|w| w.rsplit_once(SPAN_SEPARATOR))
+                .map(|(parent, _)| parent),
+        };
+        match parent {
+            Some(path) => format!(
+                "view spans {}",
+                Predicate::Atom(Atom::String(path.to_owned()))
+            ),
+            // `view` has no path for the whole trace, so the window is taken
+            // out of the filter directly.
+            None => match Predicate::with_span_window(filter, None) {
+                Some(filter) => format!("filter {filter}"),
+                None => "filter".to_owned(),
+            },
+        }
+    }
+}
+
+/// A span on show, or one of its events, and what is drawn for it in the
+/// tree column.
+pub(super) struct TreeLine<'a> {
+    /// The span, or the span the event is in.
+    pub(super) node: &'a SpanNode,
+    /// Which row of the span's events this line is, or `None` for the
+    /// span's own.
+    event: Option<usize>,
+    /// The tree in front of the name, the name, and the mark after it, fitted
+    /// into [`TREE_WIDTH`].
+    pub(super) cell: String,
+    /// From one, at the top level on show.
+    level: usize,
+    /// The span at the top level this one is inside, or itself.
+    top: &'a SpanNode,
+}
+
+impl TreeLine<'_> {
+    /// The cells of the line after the tree column's.
+    pub(super) fn row(&self) -> &[String] {
+        match self.event {
+            Some(i) => &self.node.events.rows[i],
+            None => &self.node.row,
+        }
+    }
+
+    /// Where the search term is in [`TreeLine::row`]: only events are
+    /// searched.
+    pub(super) fn found(&self) -> &[(usize, Range<usize>)] {
+        self.event
+            .and_then(|i| self.node.events.found.get(i))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+impl SpanNav {
+    /// Every span on show, in the order drawn.
+    pub(super) fn lines<'a>(&self, tree: &'a Tree) -> Vec<TreeLine<'a>> {
+        let top = match self.shows_root(tree) {
+            true => std::slice::from_ref(&tree.root),
+            false => &tree.root.children,
+        };
+        let mut lines = Vec::new();
+        self.walk(top, 1, &mut String::new(), None, &mut lines);
+        lines
+    }
+
+    /// Whether the root is at the top of the tree; see [`SpanNav::rooted`].
+    fn shows_root(&self, tree: &Tree) -> bool {
+        self.rooted && tree.window.is_none()
+    }
+
+    /// The index into `lines` of the selected one.
+    pub(super) fn selected(&self, lines: &[TreeLine]) -> usize {
+        self.selected
+            .and_then(|(id, event)| {
+                lines
+                    .iter()
+                    .position(|l| l.node.id == id && l.event == event)
+            })
+            .unwrap_or_else(|| self.index.min(lines.len().saturating_sub(1)))
+    }
+
+    /// Move the selection by `by`, `page` lines to a page. Both ends stop
+    /// rather than wrap round, as the side bar's do.
+    pub(super) fn step(&mut self, tree: &Tree, by: Scroll, page: u16) {
+        let lines = self.lines(tree);
+        let at = self.selected(&lines);
+        let page = usize::from(page).max(1);
+        let last = lines.len().saturating_sub(1);
+        let to = match by {
+            Scroll::Up => at.saturating_sub(1),
+            Scroll::PageUp => at.saturating_sub(page),
+            Scroll::Down => (at + 1).min(last),
+            Scroll::PageDown => (at + page).min(last),
+        };
+        self.index = to;
+        self.selected = lines.get(to).map(|l| (l.node.id, l.event));
+    }
+
+    /// Move the selected span on to the next of collapsed, its spans on
+    /// show, and its events on show as well, and round to collapsed again.
+    /// With `all`, every span inside it down to the deepest level on show is
+    /// put the same way -- as the window will be, if this moves it --
+    /// otherwise those are left as they were. The spans below that are not
+    /// on screen to see change, so are left as they were too.
+    ///
+    /// A span without spans inside it has only collapsed and its events to
+    /// go between, since showing its spans would show nothing.
+    ///
+    /// A span at the deepest level has its spans past what is drawn, so it
+    /// opens to its events alone first. Opening it again moves the window
+    /// down to the span at the top it is under -- the top level goes, and
+    /// only what is inside that one span is kept, so the selection stays
+    /// among its own -- and there it shows its spans and its events.
+    pub(super) fn expand(&mut self, tree: &Tree, all: bool) -> Option<Shift> {
+        let lines = self.lines(tree);
+        let line = lines.get(self.selected(&lines))?;
+        let node = line.node;
+        let deepest = !node.children.is_empty() && line.level >= LEVELS;
+        let (to, down) = match self.opening(node, line.level)? {
+            // Its events alone would be nothing on show, so it goes straight
+            // on down.
+            Opening::Collapsed if deepest && node.events.rows.is_empty() => (Opening::Full, true),
+            Opening::Full if deepest => (Opening::Full, true),
+            Opening::Collapsed if !shows_spans(node, line.level) => (Opening::Full, false),
+            Opening::Collapsed => (Opening::Spans, false),
+            Opening::Spans => (Opening::Full, false),
+            Opening::Full => (Opening::Collapsed, false),
+        };
+        self.put(line, to, all, down)
+    }
+
+    /// [`SpanNav::expand`] the other way round: the span goes back from its
+    /// events to its spans, to collapsed, and round to its events again.
+    ///
+    /// Except that a collapsed span at the top of a window moves the window
+    /// up a level instead of going round, which is the way back from opening
+    /// the deepest level -- and so does any key here in a window with nothing
+    /// in it at all. At the top of the whole trace, up is to the root, and
+    /// only the root itself, with nothing above it, goes round. A span at the
+    /// deepest level goes between collapsed and its events, as one without
+    /// spans does: this never moves the window down.
+    pub(super) fn collapse(&mut self, tree: &Tree, all: bool) -> Option<Shift> {
+        let lines = self.lines(tree);
+        let up = tree.window.is_some() || !self.shows_root(tree);
+        let Some(line) = lines.get(self.selected(&lines)) else {
+            return up.then(|| self.up(tree)).flatten();
+        };
+        let node = line.node;
+        let to = match self.opening(node, line.level) {
+            Some(Opening::Collapsed) | None if line.level == 1 && up => {
+                self.selected = Some((node.id, None));
+                return self.up(tree);
+            }
+            None => return None,
+            Some(Opening::Full) if shows_spans(node, line.level) => Opening::Spans,
+            Some(Opening::Full | Opening::Spans) => Opening::Collapsed,
+            Some(Opening::Collapsed) => Opening::Full,
+        };
+        self.put(line, to, all, false)
+    }
+
+    /// Up a level from the top of the tree: the window up, or from the
+    /// whole trace to the root above it, which leaves the filter alone.
+    fn up(&mut self, tree: &Tree) -> Option<Shift> {
+        let shift = tree.window.is_some().then_some(Shift::Out);
+        self.rooted = shift.is_none();
+        shift
+    }
+
+    /// Put the span of `line` as `to`, and with `all` every span inside it
+    /// which is on show once it is, selecting the span -- its events may
+    /// just have gone -- and, with `down`, moving the window down a level to
+    /// show it so.
+    fn put(&mut self, line: &TreeLine, to: Opening, all: bool, down: bool) -> Option<Shift> {
+        let node = line.node;
+        // Moving the window down takes the top level away, so the span is
+        // drawn a level higher and one more level inside it comes on show.
+        let level = if down { line.level - 1 } else { line.level };
+        let depth = if all { LEVELS - level } else { 0 };
+        self.open(node, to, depth);
+        self.selected = Some((node.id, None));
+        if !down {
+            return None;
+        }
+        // Down from the root is to the whole trace, which is no window.
+        self.rooted = false;
+        line.top
+            .id
+            .is_some()
+            .then(|| Shift::Into(line.top.path.clone()))
+    }
+
+    /// What is collapsed and the path of the span selected, for the side bar
+    /// of spans to follow. The root is not one of its spans, so it is told
+    /// of neither.
+    pub(super) fn fold(&self, tree: &Tree) -> Fold {
+        let lines = self.lines(tree);
+        let mut collapsed = self.collapsed.clone();
+        collapsed.remove(&tree.root.path);
+        Fold {
+            collapsed,
+            selected: lines
+                .get(self.selected(&lines))
+                .filter(|l| l.node.id.is_some())
+                .map(|l| l.node.path.clone()),
+        }
+    }
+
+    /// Collapse and select as the side bar of spans has.
+    ///
+    /// A path not on show -- deeper than the tree goes, or outside the window
+    /// -- selects the nearest span above it which is, and one with nothing
+    /// above it on show leaves the selection alone: the window is the
+    /// filter's, and is not moved by a selection.
+    ///
+    /// The side bar has spans and nothing else, so it opens and closes
+    /// spans with nothing between: a span it opens is opened all the way,
+    /// and one it closes is closed.
+    pub(super) fn follow(&mut self, tree: &Tree, fold: &Fold) {
+        // The side bar has no root to have opened or closed, so it is kept
+        // as it is.
+        let root = &tree.root.path;
+        let root_collapsed = self.collapsed.contains(root);
+        let opened: Vec<String> = self
+            .collapsed
+            .difference(&fold.collapsed)
+            .filter(|path| *path != root)
+            .cloned()
+            .collect();
+        self.full.extend(opened);
+        self.full.retain(|path| !fold.collapsed.contains(path));
+        self.collapsed = fold.collapsed.clone();
+        if root_collapsed {
+            self.collapsed.insert(root.clone());
+        }
+        let Some(selected) = &fold.selected else {
+            return;
+        };
+        let lines = self.lines(tree);
+        let to = and_above(selected, SPAN_SEPARATOR)
+            .find_map(|path| lines.iter().map(|l| l.node).find(|n| n.path == path));
+        if let Some(node) = to {
+            self.selected = Some((node.id, None));
+            self.index = self.selected(&lines);
+        }
+    }
+
+    /// How much of what is inside `node`, at `level`, is on show, or `None`
+    /// for a span with nothing inside it to show: no spans and no events.
+    ///
+    /// A span at the deepest level with spans inside it is taken as one
+    /// with only events, since its spans are past what is drawn: it is
+    /// collapsed unless its events are on show, whatever it was left as.
+    fn opening(&self, node: &SpanNode, level: usize) -> Option<Opening> {
+        if node.children.is_empty() && node.events.rows.is_empty() {
+            return None;
+        }
+        let spans = shows_spans(node, level);
+        Some(if self.collapsed.contains(&node.path) {
+            Opening::Collapsed
+        } else if self.full.contains(&node.path) {
+            Opening::Full
+        } else if spans {
+            Opening::Spans
+        } else {
+            Opening::Collapsed
+        })
+    }
+
+    /// Put `node` as `to`, and the spans inside it `depth` levels down.
+    fn open(&mut self, node: &SpanNode, to: Opening, depth: usize) {
+        // Only a span with spans inside it is ever put in `collapsed`: one
+        // with only events is collapsed by being left out of `full`, so that
+        // the side bar of spans, which has no events, never marks it.
+        let spans = !node.children.is_empty();
+        match to {
+            Opening::Collapsed => {
+                if spans {
+                    self.collapsed.insert(node.path.clone());
+                }
+                self.full.remove(&node.path);
+            }
+            Opening::Spans => {
+                self.collapsed.remove(&node.path);
+                self.full.remove(&node.path);
+            }
+            Opening::Full => {
+                self.collapsed.remove(&node.path);
+                self.full.insert(node.path.clone());
+            }
+        }
+        if depth > 0 {
+            for child in &node.children {
+                self.open(child, to, depth - 1);
+            }
+        }
+    }
+
+    /// Add the lines for `nodes`, siblings at `level`, and those of what is
+    /// on show inside them. `rails` is the tree drawn in front of their
+    /// branches: a line down past them for each level above with more to
+    /// come below.
+    fn walk<'a>(
+        &self,
+        nodes: &'a [SpanNode],
+        level: usize,
+        rails: &mut String,
+        top: Option<&'a SpanNode>,
+        lines: &mut Vec<TreeLine<'a>>,
+    ) {
+        for (i, node) in nodes.iter().enumerate() {
+            let last = i + 1 == nodes.len();
+            // The top level hangs from nothing, so has no branch to draw.
+            let branch = match (level, last) {
+                (1, _) => "",
+                (_, true) => "└─ ",
+                (_, false) => "├─ ",
+            };
+            let opening = self.opening(node, level);
+            let shown = shows_spans(node, level);
+            let mark = match opening {
+                Some(Opening::Collapsed) => COLLAPSED,
+                Some(Opening::Spans) => EXPANDED,
+                // Its events are on show, but not the spans past the deepest
+                // level.
+                Some(Opening::Full) if !shown && !node.children.is_empty() => COLLAPSED,
+                Some(Opening::Full) | None => "",
+            };
+            let top = top.unwrap_or(node);
+            lines.push(TreeLine {
+                node,
+                event: None,
+                cell: cell(&format!("{rails}{branch}"), &node.name, mark),
+                level,
+                top,
+            });
+
+            let spans = shown && opening != Some(Opening::Collapsed);
+            let len = rails.len();
+            if level > 1 {
+                rails.push_str(if last { "   " } else { "│  " });
+            }
+            if opening == Some(Opening::Full) {
+                // The tree carries on down past the events to the spans
+                // after them, so the line down to those is drawn beside them.
+                let cell = format!("{rails}{}", if spans { "│" } else { "" });
+                for i in 0..node.events.rows.len() {
+                    lines.push(TreeLine {
+                        node,
+                        event: Some(i),
+                        cell: cell.clone(),
+                        level,
+                        top,
+                    });
+                }
+            }
+            if spans {
+                self.walk(&node.children, level + 1, rails, Some(top), lines);
+            }
+            rails.truncate(len);
+        }
+    }
+}
+
+/// Whether the spans inside `node`, at `level`, can be drawn: whether it has
+/// any, and they are not past the deepest level.
+fn shows_spans(node: &SpanNode, level: usize) -> bool {
+    !node.children.is_empty() && level < LEVELS
+}
+
+/// A line of the tree column, the name cut short so that the tree in front
+/// of it and the mark after it both fit: those are what say where the span
+/// is, and a name can be read from its start.
+fn cell(tree: &str, name: &str, mark: &str) -> String {
+    let taken = tree.chars().count() + mark.chars().count();
+    let room = usize::from(TREE_WIDTH).saturating_sub(taken);
+    // At least a column, since `truncate` leaves a line alone at a width of
+    // nothing.
+    let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
+    // A name is one line of the column, whatever the span was given.
+    let name = name.lines().next().unwrap_or("");
+    format!("{tree}{}{mark}", truncate(name, room))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        cmd::{Column, args::parse_args},
+        data::{
+            display::{Cache, DataKind},
+            model::Model,
+        },
+        session::{State, ViewMode},
+    };
+
+    /// An event at a time, in the spans named, root first.
+    fn spanned(micros: u32, spans: &[&str]) -> String {
+        let spans: Vec<String> = spans
+            .iter()
+            .map(|name| format!(r#"{{"name":"{name}"}}"#))
+            .collect();
+        format!(
+            r#"{{"timestamp":"2026-08-24T07:04:38.{micros:06}Z","level":"INFO","fields":{{"message":"m"}},"spans":[{}]}}"#,
+            spans.join(",")
+        )
+    }
+
+    /// A filter as a line reads it.
+    fn filter(line: &str) -> Predicate {
+        Predicate::parse(&parse_args(line).unwrap(), &Model::new()).unwrap()
+    }
+
+    /// The spans view of a model with an event in each of `paths`, in order,
+    /// filtered by `filter`.
+    fn filtered(paths: &[&[&str]], filter: Option<Predicate>) -> Arc<Tree> {
+        let lines = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| spanned(i as u32, path));
+        let state = State {
+            columns: vec![Column::Message],
+            view: ViewMode::Spans,
+            filter,
+            ..State::default()
+        };
+        match Cache::new().render(&Model::from_lines(lines), &state).kind {
+            DataKind::Tree(tree) => tree,
+            other => panic!("not a tree: {other:?}"),
+        }
+    }
+
+    /// The spans view of `paths` with its window on `window`.
+    fn windowed(paths: &[&[&str]], window: Option<&str>) -> Arc<Tree> {
+        filtered(paths, Predicate::with_span_window(None, window))
+    }
+
+    /// `a > b > c > d`, with `b2` beside `b` and `x > y` beside `a`: four
+    /// levels, one more than is shown at once.
+    const DEEP: &[&[&str]] = &[&["a", "b", "c", "d"], &["a", "b2"], &["x", "y"]];
+
+    fn cells(nav: &SpanNav, tree: &Tree) -> Vec<String> {
+        nav.lines(tree).into_iter().map(|l| l.cell).collect()
+    }
+
+    fn selected(nav: &SpanNav, tree: &Tree) -> String {
+        let lines = nav.lines(tree);
+        lines[nav.selected(&lines)].node.name.clone()
+    }
+
+    /// Move the selection down to the span named `name`.
+    fn select(nav: &mut SpanNav, tree: &Tree, name: &str) {
+        nav.step(tree, Scroll::PageUp, u16::MAX);
+        while selected(nav, tree) != name {
+            nav.step(tree, Scroll::Down, 1);
+        }
+    }
+
+    #[test]
+    fn the_tree_opens_three_levels_deep_and_shows_the_fourth_collapsed() {
+        let tree = windowed(DEEP, None);
+        assert_eq!(
+            cells(&SpanNav::default(), &tree),
+            ["a ▾", "├─ b ▾", "│  └─ c ▸", "└─ b2 ▸", "x ▾", "└─ y ▸"]
+        );
+    }
+
+    #[test]
+    fn the_selection_stops_at_both_ends() {
+        let tree = windowed(DEEP, None);
+        let mut nav = SpanNav::default();
+        nav.step(&tree, Scroll::Up, 1);
+        assert_eq!(selected(&nav, &tree), "a");
+        nav.step(&tree, Scroll::PageDown, 100);
+        assert_eq!(selected(&nav, &tree), "y");
+        nav.step(&tree, Scroll::Down, 1);
+        assert_eq!(selected(&nav, &tree), "y");
+    }
+
+    #[test]
+    fn left_collapses_a_span_and_right_opens_it_as_it_was() {
+        let tree = windowed(DEEP, None);
+        let mut nav = SpanNav::default();
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(cells(&nav, &tree), ["a ▸", "x ▾", "└─ y ▸"]);
+
+        // Only `a` opens: what is inside it is left as it was, open here.
+        assert_eq!(nav.expand(&tree, false), None);
+        assert_eq!(cells(&nav, &tree), cells(&SpanNav::default(), &tree));
+
+        // And shut, where it was shut before `a` was.
+        select(&mut nav, &tree, "b");
+        nav.collapse(&tree, false);
+        select(&mut nav, &tree, "a");
+        nav.collapse(&tree, false);
+        nav.expand(&tree, false);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["a ▾", "├─ b ▸", "└─ b2 ▸", "x ▾", "└─ y ▸"]
+        );
+    }
+
+    #[test]
+    fn left_and_right_do_nothing_to_a_span_with_nothing_inside_it() {
+        // Collapsing it would mark it as though it had something to hide.
+        // The filter leaves out every event, which `b2` has.
+        let tree = filtered(DEEP, Some(filter("level == error")));
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "b2");
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(nav.expand(&tree, false), None);
+        assert_eq!(cells(&nav, &tree), cells(&SpanNav::default(), &tree));
+    }
+
+    #[test]
+    fn opening_the_deepest_level_moves_the_window_to_its_top_span() {
+        // `x` is beside `a`, not inside it, so it goes with the level `a` is
+        // on; `b2` is inside `a`, so it stays. `c` has no events of its own
+        // to show first, so it goes straight down.
+        let mut nav = SpanNav::default();
+        let tree = windowed(DEEP, None);
+        select(&mut nav, &tree, "c");
+        let shift = nav.expand(&tree, false);
+        assert_eq!(shift, Some(Shift::Into("a.0".to_owned())));
+        assert_eq!(shift.unwrap().line(&tree, None), r#"view spans "a.0""#);
+
+        let tree = windowed(DEEP, Some("a"));
+        assert_eq!(cells(&nav, &tree), ["b ▾", "└─ c", "   └─ d ▸", "b2 ▸"]);
+        assert_eq!(selected(&nav, &tree), "c");
+    }
+
+    #[test]
+    fn the_deepest_level_opens_to_its_events_and_then_moves_the_window() {
+        // Its spans are past what is drawn, but its events are not: those
+        // are shown where it is, and its spans only once asked for again.
+        let mut nav = SpanNav::default();
+        let tree = windowed(DEEPER, None);
+        select(&mut nav, &tree, "c");
+        assert_eq!(nav.expand(&tree, false), None);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["a ▾", "├─ b ▾", "│  └─ c ▸", "│     ", "└─ b2 ▸"]
+        );
+        assert_eq!(selected(&nav, &tree), "c");
+
+        assert_eq!(
+            nav.expand(&tree, false),
+            Some(Shift::Into("a.0".to_owned()))
+        );
+        let tree = windowed(DEEPER, Some("a"));
+        assert_eq!(
+            cells(&nav, &tree),
+            ["b ▾", "└─ c", "   │", "   └─ d ▸", "b2 ▸"]
+        );
+    }
+
+    #[test]
+    fn left_at_the_top_moves_the_window_up_a_level() {
+        let mut nav = SpanNav::default();
+        let tree = windowed(DEEP, Some("a |> b"));
+        assert_eq!(cells(&nav, &tree), ["c ▾", "└─ d ▸"]);
+
+        // `c` is open, so the first press closes it and the second, with
+        // nothing of it left on show, goes up.
+        assert_eq!(nav.collapse(&tree, false), None);
+        let shift = nav.collapse(&tree, false).unwrap();
+        assert_eq!(shift, Shift::Out);
+        assert_eq!(shift.line(&tree, None), r#"view spans "a.0""#);
+        // Below the top, a span with nothing open does nothing.
+        nav.step(&tree, Scroll::Down, 1);
+        assert_eq!(cells(&nav, &tree), ["c ▸"]);
+    }
+
+    #[test]
+    fn up_from_a_root_takes_the_window_out_of_the_filter() {
+        // `view` has no path for the whole trace, and the rest of the filter
+        // is not the tree's to touch.
+        let with = filter("level == info & span >>> a");
+        let tree = filtered(DEEP, Some(with.clone()));
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "b2");
+
+        let shift = nav.collapse(&tree, false).unwrap();
+        assert_eq!(
+            shift.line(&tree, Some(with)),
+            format!("filter {}", filter("level == info"))
+        );
+        let alone = windowed(DEEP, Some("a"));
+        let window = Predicate::with_span_window(None, Some("a"));
+        assert_eq!(shift.line(&alone, window), "filter");
+    }
+
+    /// `DEEP`, with an event outside every span as well.
+    const UNSPANNED: &[&[&str]] = &[&["a", "b", "c", "d"], &["a", "b2"], &[], &["x", "y"]];
+
+    #[test]
+    fn the_root_is_not_on_show_until_left_is_pressed_at_the_top() {
+        // The first three levels are the trace's own spans: the root would
+        // take one of them for a line with nothing of its own.
+        let tree = windowed(UNSPANNED, None);
+        let mut nav = SpanNav::default();
+        assert_eq!(
+            cells(&nav, &tree),
+            cells(&SpanNav::default(), &windowed(DEEP, None))
+        );
+
+        // From any span at the top, once it is collapsed, as up out of a
+        // window is; the filter is left alone, so there is no line to run.
+        select(&mut nav, &tree, "x");
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["<root> ▾", "├─ a ▾", "│  ├─ b ▸", "│  └─ b2 ▸", "└─ x ▸"]
+        );
+        // The selection stays on the span it went up from.
+        assert_eq!(selected(&nav, &tree), "x");
+    }
+
+    #[test]
+    fn the_root_opens_to_the_events_outside_every_span() {
+        let tree = windowed(UNSPANNED, None);
+        let mut nav = SpanNav::default();
+        nav.collapse(&tree, false);
+        nav.collapse(&tree, false);
+        select(&mut nav, &tree, "<root>");
+        nav.expand(&tree, false);
+        let lines = nav.lines(&tree);
+        assert_eq!(lines[1].cell, "│");
+        assert_eq!(lines[1].row(), tree.root.events.rows[0]);
+        assert_eq!(lines[2].cell, "├─ a ▸");
+    }
+
+    #[test]
+    fn at_the_root_there_is_nothing_further_up_so_left_goes_round() {
+        // Round to its events, as a span below the top goes.
+        let tree = windowed(UNSPANNED, None);
+        let mut nav = SpanNav::default();
+        nav.collapse(&tree, false);
+        nav.collapse(&tree, false);
+        select(&mut nav, &tree, "<root>");
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(cells(&nav, &tree), ["<root> ▸"]);
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(cells(&nav, &tree)[..2], ["<root>", "│"]);
+    }
+
+    #[test]
+    fn opening_the_deepest_level_under_the_root_goes_back_to_the_whole_trace() {
+        // Down from the root is to no window at all, which has no line to
+        // run either.
+        let tree = windowed(UNSPANNED, None);
+        let mut nav = SpanNav::default();
+        nav.collapse(&tree, false);
+        nav.collapse(&tree, false);
+        nav.expand(&tree, false);
+        select(&mut nav, &tree, "b");
+        assert_eq!(nav.expand(&tree, false), None);
+        assert_eq!(cells(&nav, &tree)[..3], ["a ▾", "├─ b", "│  └─ c ▸"]);
+        assert_eq!(selected(&nav, &tree), "b");
+    }
+
+    #[test]
+    fn the_root_is_not_a_span_the_side_bar_is_told_of() {
+        // It lists only the trace's spans, so has no line for it.
+        let tree = windowed(UNSPANNED, None);
+        let mut nav = SpanNav::default();
+        nav.collapse(&tree, false);
+        nav.collapse(&tree, false);
+        select(&mut nav, &tree, "<root>");
+        nav.collapse(&tree, false);
+        assert_eq!(nav.fold(&tree), fold(&["a.0"], None));
+
+        // And what it hands back leaves the root as it was.
+        nav.follow(&tree, &fold(&["a.0"], Some("x.0")));
+        assert_eq!(cells(&nav, &tree), ["<root> ▸"]);
+    }
+
+    #[test]
+    fn up_out_of_a_window_is_to_the_whole_trace_without_its_root() {
+        // A window typed over the root leaves it for when the window goes,
+        // but the keys go up a level at a time. `a` was collapsed on the way
+        // up to the root, and is still.
+        let mut nav = SpanNav::default();
+        let tree = windowed(UNSPANNED, None);
+        nav.collapse(&tree, false);
+        nav.collapse(&tree, false);
+        let tree = windowed(UNSPANNED, Some("a"));
+        assert_eq!(cells(&nav, &tree)[0], "b ▾");
+        select(&mut nav, &tree, "b");
+        nav.collapse(&tree, false);
+        assert_eq!(nav.collapse(&tree, false), Some(Shift::Out));
+        let tree = windowed(UNSPANNED, None);
+        assert_eq!(cells(&nav, &tree)[0], "a ▸");
+    }
+
+    #[test]
+    fn a_window_with_nothing_in_it_still_has_a_way_up() {
+        // The tree is empty, so there is no line to press left on: without
+        // this, the only way out would be to retype the filter.
+        let tree = windowed(DEEP, Some("x |> y"));
+        assert!(cells(&SpanNav::default(), &tree).is_empty());
+        let shift = SpanNav::default().collapse(&tree, false).unwrap();
+        assert_eq!(shift.line(&tree, None), r#"view spans "x.0""#);
+    }
+
+    #[test]
+    fn a_window_is_the_one_span_its_path_names() {
+        // Two spans called `call`, told apart only by their fields: a path
+        // is ids, which tell them apart, so the window is one of them.
+        let lines = [
+            r#"{"timestamp":"2026-08-24T07:04:38.000001Z","fields":{"message":"m"},"spans":[{"name":"call","n":1},{"name":"one"}]}"#,
+            r#"{"timestamp":"2026-08-24T07:04:38.000002Z","fields":{"message":"m"},"spans":[{"name":"call","n":2},{"name":"two"}]}"#,
+        ];
+        let state = State {
+            columns: vec![Column::Message],
+            view: ViewMode::Spans,
+            filter: Predicate::with_span_window(None, Some("call.1")),
+            ..State::default()
+        };
+        let DataKind::Tree(tree) = Cache::new().render(&Model::from_lines(lines), &state).kind
+        else {
+            panic!("not a tree");
+        };
+        assert_eq!(cells(&SpanNav::default(), &tree), ["two ▸"]);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_short_and_its_mark_kept() {
+        // The mark is what says there is more inside, so it outlives the name.
+        let long = "n".repeat(40);
+        let tree = windowed(&[&["a", "b", &long, "d"]], None);
+        let cells = cells(&SpanNav::default(), &tree);
+
+        assert!(cells[2].chars().count() <= usize::from(TREE_WIDTH));
+        assert!(cells[2].starts_with("   └─ nnn"), "{cells:?}");
+        assert!(cells[2].ends_with("n... ▸"), "{cells:?}");
+    }
+
+    /// What `nav` has collapsed and selected, as the side bar would be told.
+    fn fold(collapsed: &[&str], selected: Option<&str>) -> Fold {
+        Fold {
+            collapsed: collapsed.iter().map(|p| p.to_string()).collect(),
+            selected: selected.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_tree_hands_over_what_it_has_collapsed_and_the_path_selected() {
+        let tree = windowed(DEEP, None);
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "b");
+        nav.collapse(&tree, false);
+        assert_eq!(nav.fold(&tree), fold(&["a.0 |> b.0"], Some("a.0 |> b.0")));
+    }
+
+    #[test]
+    fn the_tree_follows_what_the_side_bar_collapses_and_selects() {
+        let tree = windowed(DEEP, None);
+        let mut nav = SpanNav::default();
+        nav.follow(&tree, &fold(&["a.0"], Some("x.0 |> y.0")));
+        assert_eq!(cells(&nav, &tree), ["a ▸", "x ▾", "└─ y ▸"]);
+        assert_eq!(selected(&nav, &tree), "y");
+    }
+
+    #[test]
+    fn a_path_deeper_than_the_tree_shows_selects_the_nearest_span_above_it() {
+        // The side bar shows every level, the tree three: `d` is behind `c`'s
+        // mark, and the window is the filter's, not the selection's, to move.
+        let tree = windowed(DEEP, None);
+        let mut nav = SpanNav::default();
+        nav.follow(&tree, &fold(&[], Some("a.0 |> b.0 |> c.0 |> d.0")));
+        assert_eq!(selected(&nav, &tree), "c");
+    }
+
+    #[test]
+    fn a_path_with_nothing_on_show_leaves_the_selection_alone() {
+        // `<no span>`, or a span outside the window: jumping to the top would
+        // lose the user's place for nothing.
+        let tree = windowed(DEEP, Some("a"));
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "b2");
+        for path in ["<no span>", "x.0 |> y.0"] {
+            nav.follow(&tree, &fold(&[], Some(path)));
+            assert_eq!(selected(&nav, &tree), "b2", "{path}");
+        }
+    }
+
+    #[test]
+    fn spans_with_the_same_name_are_collapsed_and_selected_apart() {
+        // Their ids are numbered, so their paths are their own: collapsing
+        // or selecting the second leaves the first alone.
+        let lines = [
+            r#"{"timestamp":"2026-08-24T07:04:38.000000Z","level":"INFO","fields":{"message":"m"},"spans":[{"name":"a","n":1},{"name":"b"}]}"#,
+            r#"{"timestamp":"2026-08-24T07:04:38.000001Z","level":"INFO","fields":{"message":"m"},"spans":[{"name":"a","n":2},{"name":"b"}]}"#,
+        ];
+        let state = State {
+            columns: vec![Column::Message],
+            view: ViewMode::Spans,
+            ..State::default()
+        };
+        let DataKind::Tree(tree) = Cache::new().render(&Model::from_lines(lines), &state).kind
+        else {
+            panic!("not a tree");
+        };
+        let mut nav = SpanNav::default();
+        nav.follow(&tree, &fold(&["a.1"], Some("a.1")));
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸", "a ▸"]);
+        let lines = nav.lines(&tree);
+        assert_eq!(nav.selected(&lines), 2);
+
+        nav.step(&tree, Scroll::Up, 1);
+        nav.step(&tree, Scroll::Up, 1);
+        nav.collapse(&tree, false);
+        nav.step(&tree, Scroll::Down, 1);
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▸", "a ▾", "└─ b ▸"]);
+        assert_eq!(nav.fold(&tree), fold(&["a.0"], Some("a.1")));
+    }
+
+    /// `a`, with an event of its own and `b` inside it, which has one too.
+    const NESTED: &[&[&str]] = &[&["a"], &["a", "b"]];
+
+    #[test]
+    fn space_steps_a_span_through_its_spans_its_events_and_collapsed() {
+        // Only `a` opens to its events: `b` is left showing as it was.
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav::default();
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+        assert_eq!(nav.expand(&tree, false), None);
+        assert_eq!(cells(&nav, &tree), ["a", "│", "└─ b ▸"]);
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▸"]);
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+    }
+
+    #[test]
+    fn a_span_with_only_events_goes_between_collapsed_and_its_events() {
+        // Its spans on show would be nothing on show, the same as collapsed.
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "b");
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b", "   "]);
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+        // Right opens it as well, and left closes it.
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree).len(), 3);
+        nav.collapse(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+    }
+
+    #[test]
+    fn with_shift_the_spans_inside_go_the_same_way() {
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav::default();
+        nav.expand(&tree, true);
+        assert_eq!(cells(&nav, &tree), ["a", "│", "└─ b", "   "]);
+        nav.expand(&tree, true);
+        assert_eq!(cells(&nav, &tree), ["a ▸"]);
+        // Collapsed inside, so opening `a` alone shows `b` collapsed.
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+    }
+
+    /// `a > b > c > d > e`, with `b2` beside `b`: each with an event of its
+    /// own, and two levels past what is shown at once.
+    const DEEPER: &[&[&str]] = &[
+        &["a"],
+        &["a", "b"],
+        &["a", "b", "c"],
+        &["a", "b", "c", "d"],
+        &["a", "b", "c", "d", "e"],
+        &["a", "b2"],
+    ];
+
+    /// The names of the spans `nav` has opened to their events, sorted.
+    fn full(nav: &SpanNav) -> Vec<&str> {
+        let mut names: Vec<&str> = nav
+            .full
+            .iter()
+            .map(|path| path.rsplit(SPAN_SEPARATOR).next().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn with_shift_only_the_spans_on_show_go_the_same_way() {
+        // `d` and `e` are past the deepest level, so are not on screen to
+        // see change: they are left as they were, and are found so when the
+        // window moves down to them.
+        let tree = windowed(DEEPER, None);
+        let mut nav = SpanNav::default();
+        nav.expand(&tree, true);
+        assert_eq!(full(&nav), ["a.0", "b.0", "b2.0", "c.0"]);
+        // `c`'s events with them, but not its spans.
+        assert_eq!(
+            cells(&nav, &tree),
+            [
+                "a",
+                "│",
+                "├─ b",
+                "│  │",
+                "│  └─ c ▸",
+                "│     ",
+                "└─ b2",
+                "   "
+            ]
+        );
+        nav.expand(&tree, true);
+        assert_eq!(full(&nav), Vec::<&str>::new());
+        assert!(nav.collapsed.iter().all(|path| !path.contains("d.0")));
+    }
+
+    #[test]
+    fn with_shift_a_span_which_moves_the_window_puts_the_level_it_brings_on_show() {
+        // Moving the window down a level shows `d` beneath `c`, but not `e`;
+        // before it moves, `c` has nothing inside on show to go with it.
+        let tree = windowed(DEEPER, None);
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "c");
+        assert_eq!(nav.expand(&tree, true), None);
+        assert_eq!(full(&nav), ["c.0"]);
+        assert_eq!(nav.expand(&tree, true), Some(Shift::Into("a.0".to_owned())));
+        assert_eq!(full(&nav), ["c.0", "d.0"]);
+    }
+
+    #[test]
+    fn an_event_can_be_selected_and_space_on_it_closes_its_span() {
+        // The events would be past reach of the panel otherwise: it scrolls
+        // to keep the selection in sight.
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav::default();
+        nav.expand(&tree, false);
+        nav.step(&tree, Scroll::Down, 1);
+        let lines = nav.lines(&tree);
+        let line = &lines[nav.selected(&lines)];
+        assert_eq!(line.event, Some(0));
+        assert_eq!(line.row(), tree.root.children[0].events.rows[0]);
+
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▸"]);
+        assert_eq!(selected(&nav, &tree), "a");
+    }
+
+    #[test]
+    fn a_span_the_side_bar_opens_is_opened_to_its_events() {
+        // The side bar has only open and shut, and shut is collapsed.
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav::default();
+        nav.follow(&tree, &fold(&["a.0"], None));
+        assert_eq!(cells(&nav, &tree), ["a ▸"]);
+        nav.follow(&tree, &fold(&[], None));
+        assert_eq!(cells(&nav, &tree), ["a", "│", "└─ b ▸"]);
+        assert_eq!(nav.fold(&tree).collapsed, HashSet::new());
+    }
+
+    #[test]
+    fn left_steps_a_span_back_through_its_events_its_spans_and_collapsed() {
+        // Under the root, since left on a collapsed span at the top goes up
+        // to it rather than round.
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav {
+            rooted: true,
+            ..SpanNav::default()
+        };
+        select(&mut nav, &tree, "a");
+        nav.collapse(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▸"]);
+        nav.collapse(&tree, false);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["<root> ▾", "└─ a", "   │", "   └─ b ▸"]
+        );
+        nav.collapse(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▾", "   └─ b ▸"]);
+        // And with shift, `b` goes back with it.
+        nav.expand(&tree, true);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["<root> ▾", "└─ a", "   │", "   └─ b", "      "]
+        );
+        nav.collapse(&tree, true);
+        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▾", "   └─ b ▸"]);
+    }
+
+    #[test]
+    fn left_goes_back_from_events_to_collapsed_for_a_span_with_only_events() {
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "b");
+        nav.collapse(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b", "   "]);
+        nav.collapse(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+    }
+
+    #[test]
+    fn left_at_the_deepest_level_goes_between_collapsed_and_its_events() {
+        // As a span without spans does: its spans are past what is drawn,
+        // and the way down to them is right.
+        let tree = windowed(DEEPER, None);
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "c");
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(cells(&nav, &tree)[2..4], ["│  └─ c ▸", "│     "]);
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(cells(&nav, &tree)[2..4], ["│  └─ c ▸", "└─ b2 ▸"]);
+    }
+}

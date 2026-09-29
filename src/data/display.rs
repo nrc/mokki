@@ -8,36 +8,130 @@ use std::{
 use jiff::Timestamp;
 
 use crate::{
-    cmd::Column,
-    data::{
-        filter::{Found, shown},
-        json::Level,
-        model::{Event, Model, Thread, Value},
+    cmd::{
+        Column,
+        predicate::{Atom, Predicate},
     },
-    session::{Order, State},
+    data::{
+        filter::{Found, shown, span_matches},
+        json::Level,
+        model::{Event, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
+    },
+    session::{Order, State, ViewMode},
 };
 
 #[derive(Debug, Clone, Default)]
-pub enum Data {
+pub struct Data {
+    /// The heading over each column. Empty for [`DataKind::None`], which has
+    /// nothing yet to put headings over.
+    pub headers: Vec<String>,
+    pub kind: DataKind,
+}
+
+impl Data {
+    /// Whether this is a table which came out with no rows in it, or a tree
+    /// with nothing to draw; see [`Tree::is_empty`].
+    ///
+    /// Not the same as [`DataKind::None`], which is a model with nothing in it
+    /// at all: this is events which were read and then all left out, and the
+    /// two are shown differently -- see
+    /// [`ViewState::set_content`](crate::session::ViewState::set_content).
+    pub fn is_empty_table(&self) -> bool {
+        match &self.kind {
+            DataKind::Table(table) => table.rows.is_empty(),
+            DataKind::Tree(tree) => tree.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum DataKind {
     /// Shared rather than copied: a rendering goes into the cache and onto the
     /// screen both. `Arc` and not `Rc` because the session it belongs to is
     /// read on the thread which rereads the input; see
     /// [`session::reload`](crate::session).
     Table(Arc<Table>),
-    //Tree,
+    Tree(Arc<Tree>),
+    Grouped(Vec<(String, Vec<String>, DataKind)>),
     #[default]
     None,
 }
 
-impl Data {
-    /// Whether this is a table which came out with no rows in it.
-    ///
-    /// Not the same as [`Data::None`], which is a model with nothing in it at
-    /// all: this is events which were read and then all left out, and the two
-    /// are shown differently -- see
-    /// [`ViewState::set_content`](crate::session::ViewState::set_content).
-    pub fn is_empty_table(&self) -> bool {
-        matches!(self, Data::Table(table) if table.rows.is_empty())
+/// The spans view: every span, as a tree, with the events on show recorded in
+/// each as a table of its own. Every table is drawn under the one row of
+/// headings in [`Data::headers`], so they share its columns.
+#[derive(Debug, Clone)]
+pub struct Tree {
+    /// The heading over the tree column, which is the `span` column's: the
+    /// spans view draws it there rather than in a column of its own.
+    pub heading: String,
+    /// The path of the span whose children are the top of the tree, from the
+    /// filter's window; see [`Predicate::span_window`]. `None` for the whole
+    /// trace.
+    pub window: Option<String>,
+    /// The whole trace as a span: its children are the spans at the top of
+    /// the tree -- the outermost ones, or the children of the window -- and
+    /// its events those outside every span, which have nowhere else to be
+    /// drawn. Those are held out by a window's filter, so are only ever on
+    /// show without one.
+    pub root: SpanNode,
+}
+
+impl Tree {
+    /// Whether there is nothing to draw: no spans, and no event outside them
+    /// on show. Every span is kept whether or not its events are, so a filter
+    /// which leaves nothing in a model with spans is not an empty tree --
+    /// unless it asks about a field, which leaves out the spans it finds
+    /// nothing in; see [`span_nodes`].
+    pub fn is_empty(&self) -> bool {
+        self.root.children.is_empty() && self.root.events.rows.is_empty()
+    }
+
+    /// Every span's own row and every row of its table, depth first, for
+    /// measuring the columns they all share -- all of them, and not only
+    /// those on the screen, so that the columns hold still as the tree is
+    /// walked.
+    pub fn rows(&self) -> impl Iterator<Item = &Vec<String>> {
+        self.root.rows()
+    }
+}
+
+/// The name drawn for [`Tree::root`].
+pub const ROOT_NAME: &str = "<root>";
+
+/// One span in the [`Tree`], and the spans opened inside it.
+#[derive(Debug, Clone)]
+pub struct SpanNode {
+    /// Which span this is, for the view to keep what it has opened and
+    /// selected by as the tree is rendered again under it. `None` for the
+    /// [`Tree::root`], which is no span of the model's.
+    pub id: Option<SpanId>,
+    pub name: String,
+    /// The names from the outermost span down to this one, as a filter
+    /// compares the `span` column with. Empty for the root, which no path
+    /// can name.
+    pub path: String,
+    /// The span's own cells, a column to each heading: what it has of its
+    /// own for a column, and nothing for the columns only an event fills.
+    pub row: Vec<String>,
+    /// The events on show recorded directly in this span. No rows for a span
+    /// whose events the filter left out, or which has none of its own.
+    pub events: Table,
+    /// The spans inside this one, in the order the state sorts by and then
+    /// the order they started.
+    pub children: Vec<SpanNode>,
+}
+
+impl SpanNode {
+    /// This span's own row, every row of its table, and the same of the
+    /// spans inside it, depth first. Boxed because it recurses.
+    fn rows(&self) -> Box<dyn Iterator<Item = &Vec<String>> + '_> {
+        Box::new(
+            std::iter::once(&self.row)
+                .chain(&self.events.rows)
+                .chain(self.children.iter().flat_map(SpanNode::rows)),
+        )
     }
 }
 
@@ -92,11 +186,11 @@ impl Cache {
     /// What the main panel should draw for this model and state: the rendering
     /// already done for the pair, or a fresh one, which is kept for next time.
     ///
-    /// An empty model is [`Data::None`] and is not cached: there is nothing to
-    /// draw and nothing much to do again.
+    /// An empty model is [`DataKind::None`] and is not cached: there is
+    /// nothing to draw and nothing much to do again.
     pub fn render(&mut self, model: &Model, state: &State) -> Data {
         if model.events().is_empty() {
-            return Data::None;
+            return Data::default();
         }
 
         let hash = hash(model, state);
@@ -125,7 +219,6 @@ fn hash(model: &Model, state: &State) -> u64 {
 
 #[derive(Debug, Clone)]
 pub struct Table {
-    pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,
     /// Where the search term is in each row, as the index of a column and the
     /// characters of its cell the term covers. A row for each of `rows`, or
@@ -134,38 +227,232 @@ pub struct Table {
 }
 
 /// Draw a model as the state says to: the columns it asks for, in the order it
-/// sorts by, holding the events its filter and its search term leave.
+/// sorts by, holding the events its filter and its search term leave -- as one
+/// table, or as a table for each span.
 ///
 /// Everything goes through [`Cache::render`], which is where an empty model is
-/// turned away -- a model with no events at all is [`Data::None`] rather than a
-/// table with no rows, since there is nothing yet to put headings over.
+/// turned away -- a model with no events at all is [`DataKind::None`] rather
+/// than a table with no rows, since there is nothing yet to put headings over.
 fn render(model: &Model, state: &State) -> Data {
-    let (columns, sort) = columns_to_read(state);
-    let mut rows: Vec<(Vec<Option<ColumnValue>>, Vec<Found>)> = model
-        .events()
+    let columns = shown_columns(state);
+    let kind = match state.view {
+        ViewMode::Events => DataKind::Table(Arc::new(table(
+            model,
+            state,
+            &columns,
+            false,
+            model.events(),
+        ))),
+        ViewMode::Spans => DataKind::Tree(Arc::new(span_tree(model, state, &columns))),
+    };
+
+    Data {
+        headers: columns.iter().map(|c| heading(c, state)).collect(),
+        kind,
+    }
+}
+
+/// The columns drawn in the main panel's table, or under its tree. The spans
+/// view leaves out the `span` column wherever it is in the list: the tree
+/// down the left is that column, and every event under a span would have
+/// the one name in it.
+fn shown_columns(state: &State) -> Vec<Column> {
+    match state.view {
+        ViewMode::Events => state.columns.clone(),
+        ViewMode::Spans => state
+            .columns
+            .iter()
+            .filter(|c| **c != Column::Span)
+            .cloned()
+            .collect(),
+    }
+}
+
+/// Every span in the window, each with a table of its own events which are
+/// on show.
+///
+/// Every table is sorted as the state says, on its own, and so is every list
+/// of sibling spans; see [`span_nodes`].
+fn span_tree(model: &Model, state: &State, columns: &[Column]) -> Tree {
+    let window = state.filter.as_ref().and_then(Predicate::span_window);
+    let children = match &window {
+        // A path is ids, so it is one span's at most.
+        Some(path) => windows(model, model.root_spans(), path)
+            .into_iter()
+            .flat_map(|id| span_nodes(model, state, columns, model.span(id).children()))
+            .collect(),
+        None => span_nodes(model, state, columns, model.root_spans()),
+    };
+    let unspanned = model.events().iter().filter(|e| e.span.is_none());
+    Tree {
+        heading: heading(&Column::Span, state),
+        window,
+        // It has no fields, and its time is every event's: nothing of its
+        // own for any column.
+        root: SpanNode {
+            id: None,
+            name: ROOT_NAME.to_owned(),
+            path: String::new(),
+            row: vec![String::new(); columns.len()],
+            events: table(model, state, columns, true, unspanned),
+            children,
+        },
+    }
+}
+
+/// The spans among `spans`, or inside them, whose path is `path`: only those
+/// the path goes through are looked inside.
+fn windows(model: &Model, spans: &[SpanId], path: &str) -> Vec<SpanId> {
+    spans
         .iter()
+        .flat_map(|&id| {
+            let span_path = &model.span(id).path;
+            match path.strip_prefix(span_path.as_str()) {
+                Some("") => vec![id],
+                Some(rest) if rest.starts_with(SPAN_SEPARATOR) => {
+                    windows(model, model.span(id).children(), path)
+                }
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The nodes for a list of sibling spans. A span the filter left no event in
+/// is kept, with an empty table: the tree is the shape of the trace, which
+/// the filter narrows the events of rather than the spans.
+///
+/// Unless the filter asks about a field, which spans carry as events do: then
+/// a span is kept where it passes the filter itself, or holds something which
+/// does -- an event, or a span which is kept -- so that the spans a field is
+/// found in are drawn with what is inside them, and the spans around an
+/// event it is found in are drawn for the event to be inside. What is inside
+/// a span reads the span's fields as its own; see
+/// [`Subject`](crate::data::filter).
+///
+/// The siblings are sorted as events are, by what each span has of its own
+/// for the sort columns, `span` being its name. A column no span has a value
+/// for -- the level, the message -- tells no two apart and is passed over,
+/// so siblings it would have sorted keep the order they started in.
+fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]) -> Vec<SpanNode> {
+    let (to_read, sort) = columns_to_read(columns, &state.sort);
+    let mut spans: Vec<(SpanId, Vec<Option<ColumnValue>>)> = spans
+        .iter()
+        .map(|&id| {
+            let span = model.span(id);
+            (id, to_read.iter().map(|c| c.span_value(span)).collect())
+        })
+        .collect();
+    spans.sort_by(|(_, a), (_, b)| compare_rows(a, b, &sort));
+    let pruned = state.filter.as_ref().filter(|f| asks_about_a_field(f));
+
+    spans
+        .into_iter()
+        .filter_map(|(id, values)| {
+            let span = model.span(id);
+            let events = table(
+                model,
+                state,
+                columns,
+                true,
+                span.events().iter().map(|&e| model.event(e)),
+            );
+            let children = span_nodes(model, state, columns, span.children());
+            if let Some(filter) = pruned
+                && events.rows.is_empty()
+                && children.is_empty()
+                && !span_matches(model, span, filter)
+            {
+                return None;
+            }
+            Some(SpanNode {
+                id: Some(id),
+                name: span.name.clone(),
+                path: span.path.clone(),
+                row: span_row(span, values, columns),
+                events,
+                children,
+            })
+        })
+        .collect()
+}
+
+/// Whether a filter asks about a field anywhere in it.
+fn asks_about_a_field(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::Atom(atom) => matches!(atom, Atom::Column(Column::Field(_))),
+        Predicate::Not(predicate) => asks_about_a_field(predicate),
+        Predicate::Binary(lhs, _, rhs) => asks_about_a_field(lhs) || asks_about_a_field(rhs),
+    }
+}
+
+/// A span's row: its values as text, as an event's are, except its time,
+/// which is the stretch from its first event to its last rather than the
+/// first alone, which is what it sorts by.
+fn span_row(span: &Span, values: Vec<Option<ColumnValue>>, columns: &[Column]) -> Vec<String> {
+    let mut row = stringify_row(values, columns);
+    if let (Some(first), Some(last)) = (span.first_time(), span.last_time()) {
+        for (cell, column) in row.iter_mut().zip(columns) {
+            if *column == Column::Time {
+                *cell = time_range(first, last);
+            }
+        }
+    }
+    row
+}
+
+/// Two times as one, `09:00:00.001200-001350`: the second leaves off the
+/// hours, minutes and seconds it shares with the first, so what is left is
+/// what changed. A span whose events all came at once has the one time.
+fn time_range(first: Timestamp, last: Timestamp) -> String {
+    let text = |t| Column::Time.stringify(ColumnValue::Timestamp(t));
+    let date = |t| Column::Date.stringify(ColumnValue::Timestamp(t));
+    let (first_text, last_text) = (text(first), text(last));
+    if first == last {
+        return first_text;
+    }
+
+    // Where each part of `HH:MM:SS.ffffff` starts. A span running into
+    // another day keeps the whole of its last time, which could otherwise
+    // read as the same time, or an earlier one.
+    let start = if date(first) == date(last) {
+        [0, 3, 6, 9]
+            .into_iter()
+            .take_while(|&i| first_text[..i] == last_text[..i])
+            .last()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    format!("{first_text}-{}", &last_text[start..])
+}
+
+/// A table of those of `events` the state leaves, in the order it sorts by.
+/// Rows no sort column separates keep the order `events` is in. `nested`
+/// says whether they are drawn inside their spans; see [`shown`].
+fn table<'a>(
+    model: &Model,
+    state: &State,
+    columns: &[Column],
+    nested: bool,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Table {
+    let (to_read, sort) = columns_to_read(columns, &state.sort);
+    let mut rows: Vec<(Vec<Option<ColumnValue>>, Vec<Found>)> = events
+        .into_iter()
         .filter_map(|e| {
-            let found = shown(model, e, state)?;
-            Some((columns.iter().map(|c| c.value(e, model)).collect(), found))
+            let found = shown(model, e, nested, state)?;
+            Some((to_read.iter().map(|c| c.value(e, model)).collect(), found))
         })
         .collect();
     rows.sort_by(|(a, _), (b, _)| compare_rows(a, b, &sort));
 
     let (rows, found) = rows
         .into_iter()
-        .map(|(values, found)| {
-            (
-                stringify_row(values, &state.columns),
-                found_cells(found, &state.columns),
-            )
-        })
+        .map(|(values, found)| (stringify_row(values, columns), found_cells(found, columns)))
         .unzip();
 
-    Data::Table(Arc::new(Table {
-        headers: headers(state),
-        rows,
-        found,
-    }))
+    Table { rows, found }
 }
 
 /// Where in a row's cells the search and highlighted terms were found.
@@ -183,20 +470,16 @@ fn found_cells(found: Vec<Found>, columns: &[Column]) -> Vec<(usize, Range<usize
         .collect()
 }
 
-/// The heading over each displayed column.
+/// The heading over a column.
 ///
 /// A column which is sorted by carries an arrow saying which way, so that an
 /// order set by a column off to the side of the table -- or one which is not
 /// in it at all -- can still be read off the screen.
-fn headers(state: &State) -> Vec<String> {
-    state
-        .columns
-        .iter()
-        .map(|c| match state.sort.iter().find(|(sc, _)| sc == c) {
-            Some((_, order)) => format!("{c} {}", order.indicator()),
-            None => c.to_string(),
-        })
-        .collect()
+fn heading(column: &Column, state: &State) -> String {
+    match state.sort.iter().find(|(c, _)| c == column) {
+        Some((_, order)) => format!("{column} {}", order.indicator()),
+        None => column.to_string(),
+    }
 }
 
 /// The columns to read a value for, and which of them to sort by.
@@ -206,10 +489,12 @@ fn headers(state: &State) -> Vec<String> {
 /// is not one of them, and the sort is given as indices into that list. The
 /// extra values are dropped again by [`stringify_row`], once the rows are in
 /// order.
-fn columns_to_read(state: &State) -> (Vec<Column>, Vec<(usize, Order)>) {
-    let mut columns = state.columns.clone();
-    let sort = state
-        .sort
+fn columns_to_read(
+    columns: &[Column],
+    sort: &[(Column, Order)],
+) -> (Vec<Column>, Vec<(usize, Order)>) {
+    let mut columns = columns.to_vec();
+    let sort = sort
         .iter()
         .map(|(c, order)| match columns.iter().position(|cc| cc == c) {
             Some(i) => (i, *order),
@@ -351,6 +636,18 @@ impl Column {
         }
     }
 
+    /// A span's value for a column, where it has one of its own: its name,
+    /// its fields, and the time of its first event for when it started --
+    /// tracing's JSON records no opening, so that is as near as there is.
+    pub(super) fn span_value(&self, span: &Span) -> Option<ColumnValue> {
+        match self {
+            Column::Date | Column::Time => span.first_time().map(ColumnValue::Timestamp),
+            Column::Span => Some(ColumnValue::String(span.name.clone())),
+            Column::Field(name) => span.field(name).map(field_value),
+            _ => None,
+        }
+    }
+
     pub(super) fn stringify(&self, value: ColumnValue) -> String {
         match self {
             Column::Date => value.timestamp().strftime("%F").to_string(),
@@ -451,6 +748,7 @@ impl ColumnValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::ViewMode;
 
     /// An event with no time and no target, for the tests about what a column
     /// with nothing in it does to an order or a search.
@@ -467,7 +765,7 @@ mod tests {
 
     /// The table a state renders to, through a cache of its own -- these tests
     /// are about the rendering rather than about what is kept.
-    fn rendered(model: &Model, columns: &[Column], sort: &[(Column, Order)]) -> Arc<Table> {
+    fn rendered(model: &Model, columns: &[Column], sort: &[(Column, Order)]) -> Data {
         let state = State {
             columns: columns.to_vec(),
             sort: sort.to_vec(),
@@ -475,22 +773,31 @@ mod tests {
             sort_filters: Vec::new(),
             search: None,
             highlight: None,
+            group: Vec::new(),
+            view: ViewMode::Events,
         };
-        match Cache::new().render(model, &state) {
-            Data::Table(table) => table,
-            other => panic!("not a table: {other:?}"),
+        Cache::new().render(model, &state)
+    }
+
+    impl Data {
+        /// The table this is, for the tests which only render tables.
+        fn table(&self) -> &Table {
+            match &self.kind {
+                DataKind::Table(table) => table,
+                other => panic!("not a table: {other:?}"),
+            }
         }
     }
 
     /// The one column a table holds, row by row.
-    fn column(table: &Table) -> Vec<&str> {
-        table
+    fn column(data: &Data) -> Vec<&str> {
+        data.table()
             .rows
             .iter()
             .map(|row| {
                 assert_eq!(
                     row.len(),
-                    table.headers.len(),
+                    data.headers.len(),
                     "row is not the table's width"
                 );
                 row[0].as_str()
@@ -503,25 +810,25 @@ mod tests {
         // The sort column's value is computed for the comparison and then
         // dropped: the table is still one column wide, and it is the message.
         let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Message],
             &[(Column::Level, Order::Ascending)],
         );
 
-        assert_eq!(table.headers, ["message"]);
-        assert_eq!(column(&table), ["b", "c", "a"]);
+        assert_eq!(data.headers, ["message"]);
+        assert_eq!(column(&data), ["b", "c", "a"]);
     }
 
     #[test]
     fn events_are_sorted_by_a_column_which_is_displayed() {
         let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Message],
             &[(Column::Message, Order::Ascending)],
         );
-        assert_eq!(column(&table), ["a", "b", "c"]);
+        assert_eq!(column(&data), ["a", "b", "c"]);
     }
 
     #[test]
@@ -529,7 +836,7 @@ mod tests {
         // Both events are at the same level, so the order is the one the time
         // gives -- and neither column is on show.
         let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Message],
             &[
@@ -539,14 +846,14 @@ mod tests {
         );
 
         // `MINIMAL` has no timestamp, and a missing value sorts first.
-        assert_eq!(column(&table), ["b", "minimal", "c", "a"]);
+        assert_eq!(column(&data), ["b", "minimal", "c", "a"]);
     }
 
     #[test]
     fn an_empty_sort_leaves_the_events_in_the_order_they_were_read() {
         let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(&model, &[Column::Message], &[]);
-        assert_eq!(column(&table), ["c", "a", "b"]);
+        let data = rendered(&model, &[Column::Message], &[]);
+        assert_eq!(column(&data), ["c", "a", "b"]);
     }
 
     #[test]
@@ -555,7 +862,7 @@ mod tests {
         // column on show is not computed again to sort by -- and a column
         // sorted by does not widen the table.
         let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Message, Column::Level],
             &[
@@ -565,21 +872,21 @@ mod tests {
         );
 
         // `level` is sorted by, so its heading carries the arrow.
-        assert_eq!(table.headers, ["message", "level ▲"]);
-        assert_eq!(table.rows[0], ["b", "debug"]);
-        assert!(table.rows.iter().all(|row| row.len() == 2));
+        assert_eq!(data.headers, ["message", "level ▲"]);
+        assert_eq!(data.table().rows[0], ["b", "debug"]);
+        assert!(data.table().rows.iter().all(|row| row.len() == 2));
     }
 
     #[test]
     fn a_descending_column_reads_the_other_way() {
         let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Message],
             &[(Column::Level, Order::Descending)],
         );
 
-        assert_eq!(column(&table), ["a", "c", "b"]);
+        assert_eq!(column(&data), ["a", "c", "b"]);
     }
 
     #[test]
@@ -609,7 +916,7 @@ mod tests {
         // reversing the first reverses the whole table even though the second
         // still reads forwards.
         let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Message],
             &[
@@ -618,13 +925,13 @@ mod tests {
             ],
         );
 
-        assert_eq!(column(&table), ["a", "c", "b"]);
+        assert_eq!(column(&data), ["a", "c", "b"]);
     }
 
     #[test]
     fn a_sorted_column_heading_says_which_way_it_reads() {
         let model = Model::from_lines([FIRST_READ]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Message, Column::Level, Column::Target],
             &[
@@ -633,7 +940,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(table.headers, ["message ▲", "level ▼", "target"]);
+        assert_eq!(data.headers, ["message ▲", "level ▼", "target"]);
     }
 
     #[test]
@@ -641,12 +948,12 @@ mod tests {
         // `date` and `time` read the same value, so sorting by one of them
         // orders the table without putting the other's text in it.
         let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Message],
             &[(Column::Date, Order::Ascending)],
         );
-        assert_eq!(column(&table), ["a", "b", "c"]);
+        assert_eq!(column(&data), ["a", "b", "c"]);
     }
 
     /// Two events from different files, lines and threads, for the columns
@@ -657,7 +964,7 @@ mod tests {
     #[test]
     fn the_source_and_thread_columns_are_drawn_from_the_event() {
         let model = Model::from_lines([IN_FILE]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[
                 Column::Filename,
@@ -669,12 +976,12 @@ mod tests {
         );
 
         assert_eq!(
-            table.headers,
+            data.headers,
             ["filename", "line", "thread_name", "thread_id"]
         );
         // The whole path as the formatter emitted it, and the numbers without
         // a decimal point although they are carried as floats.
-        assert_eq!(table.rows, [["src/main.rs", "9", "worker", "2"]]);
+        assert_eq!(data.table().rows, [["src/main.rs", "9", "worker", "2"]]);
     }
 
     #[test]
@@ -682,7 +989,7 @@ mod tests {
         // The formatter gates each of these behind a builder flag, so an
         // event without them is the usual case rather than a broken one.
         let model = Model::from_lines([MINIMAL]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[
                 Column::Filename,
@@ -693,7 +1000,7 @@ mod tests {
             &[],
         );
 
-        assert_eq!(table.rows, [["", "", "", ""]]);
+        assert_eq!(data.table().rows, [["", "", "", ""]]);
     }
 
     /// One event carrying a field of every kind there is to draw.
@@ -702,7 +1009,7 @@ mod tests {
     #[test]
     fn a_field_column_is_headed_and_drawn_as_it_was_asked_for() {
         let model = Model::from_lines([FIELDS, MINIMAL]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[
                 Column::Field("count".to_owned()),
@@ -715,18 +1022,18 @@ mod tests {
         // The heading is the column as it was typed, since that is the only
         // name it has.
         assert_eq!(
-            table.headers,
+            data.headers,
             ["field(count)", "field(route)", "field(nonesuch)"]
         );
         // A field no event carries is an empty cell, the way any other
         // column with nothing in it is.
-        assert_eq!(table.rows, [["3", "/api", ""], ["", "", ""]]);
+        assert_eq!(data.table().rows, [["3", "/api", ""], ["", "", ""]]);
     }
 
     #[test]
     fn a_field_is_drawn_as_whichever_kind_of_value_it_holds() {
         let model = Model::from_lines([FIELDS]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[
                 Column::Field("ratio".to_owned()),
@@ -744,7 +1051,7 @@ mod tests {
         // blank; a list and an object keep their brackets, since without them
         // there is no telling either from a string.
         assert_eq!(
-            table.rows,
+            data.table().rows,
             [["1.5", "null", "[x, y]", "{host: h, port: 80}", "a"]]
         );
     }
@@ -755,12 +1062,12 @@ mod tests {
         const TEN: &str = r#"{"level":"INFO","fields":{"message":"b","count":10}}"#;
         let model = Model::from_lines([TEN, FIELDS]);
         let count = Column::Field("count".to_owned());
-        let table = rendered(
+        let data = rendered(
             &model,
             std::slice::from_ref(&count),
             &[(count.clone(), Order::Ascending)],
         );
-        assert_eq!(column(&table), ["3", "10"]);
+        assert_eq!(column(&data), ["3", "10"]);
     }
 
     #[test]
@@ -770,9 +1077,12 @@ mod tests {
         // A line number with no file to put it in is no location at all.
         const NO_FILE: &str = r#"{"level":"INFO","fields":{"message":"c"},"line_number":20}"#;
         let model = Model::from_lines([IN_FILE, NO_LINE, NO_FILE, MINIMAL]);
-        let table = rendered(&model, &[Column::Location], &[]);
+        let data = rendered(&model, &[Column::Location], &[]);
 
-        assert_eq!(table.rows, [["src/main.rs:9"], ["src/lib.rs"], [""], [""]]);
+        assert_eq!(
+            data.table().rows,
+            [["src/main.rs:9"], ["src/lib.rs"], [""], [""]]
+        );
     }
 
     #[test]
@@ -782,10 +1092,10 @@ mod tests {
         const NAMELESS: &str =
             r#"{"level":"INFO","fields":{"message":"a"},"threadId":"ThreadId(7)"}"#;
         let model = Model::from_lines([IN_FILE, NAMELESS, MINIMAL]);
-        let table = rendered(&model, &[Column::Thread], &[]);
+        let data = rendered(&model, &[Column::Thread], &[]);
 
         // The event with no thread at all leaves the cell empty.
-        assert_eq!(table.rows, [["worker"], ["7"], [""]]);
+        assert_eq!(data.table().rows, [["worker"], ["7"], [""]]);
     }
 
     #[test]
@@ -795,13 +1105,13 @@ mod tests {
         // which is what makes it true exactly when one of the two halves is.
         const ODD_ID: &str = r#"{"level":"INFO","fields":{"message":"a"},"threadId":"worker-3"}"#;
         let model = Model::from_lines([ODD_ID]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Thread, Column::ThreadName, Column::ThreadId],
             &[],
         );
 
-        assert_eq!(table.rows, [["", "", ""]]);
+        assert_eq!(data.table().rows, [["", "", ""]]);
     }
 
     #[test]
@@ -810,20 +1120,20 @@ mod tests {
         // every thread which has one rather than by its name against theirs.
         const NAMED_ONLY: &str = r#"{"timestamp":"2026-08-24T07:04:38.000003Z","level":"INFO","fields":{"message":"c"},"threadName":"aaa"}"#;
         let model = Model::from_lines([IN_FILE, IN_OTHER_FILE, NAMED_ONLY]);
-        let table = rendered(
+        let data = rendered(
             &model,
             &[Column::Thread],
             &[(Column::Thread, Order::Ascending)],
         );
-        assert_eq!(column(&table), ["aaa", "main", "worker"]);
+        assert_eq!(column(&data), ["aaa", "main", "worker"]);
     }
 
     #[test]
     fn a_line_orders_as_a_number_not_as_its_text() {
         // The case the number is for: as text, `100` sorts before `9`.
         let model = Model::from_lines([IN_OTHER_FILE, IN_FILE]);
-        let table = rendered(&model, &[Column::Line], &[(Column::Line, Order::Ascending)]);
-        assert_eq!(column(&table), ["9", "100"]);
+        let data = rendered(&model, &[Column::Line], &[(Column::Line, Order::Ascending)]);
+        assert_eq!(column(&data), ["9", "100"]);
     }
 
     #[test]
@@ -863,7 +1173,7 @@ mod tests {
         // by handing them over oldest first.
         for hash in hashes {
             cache.insert(CachedData {
-                data: Data::None,
+                data: Data::default(),
                 hash: *hash,
             });
         }
@@ -884,13 +1194,8 @@ mod tests {
         let found = cache
             .get(hash(&model, &state))
             .expect("the rendering was not kept");
-        match (rendered, found) {
-            (Data::Table(a), Data::Table(b)) => {
-                assert_eq!(a.headers, b.headers);
-                assert_eq!(a.rows, b.rows);
-            }
-            other => panic!("not two tables: {other:?}"),
-        }
+        assert_eq!(rendered.headers, found.headers);
+        assert_eq!(rendered.table().rows, found.table().rows);
     }
 
     #[test]
@@ -918,7 +1223,7 @@ mod tests {
         // makes 1 the one nothing has wanted for longest.
         assert!(cache.get(0).is_some());
         cache.insert(CachedData {
-            data: Data::None,
+            data: Data::default(),
             hash: 99,
         });
 
@@ -934,26 +1239,25 @@ mod tests {
         let model = Model::new();
         let mut cache = Cache::new();
         assert!(matches!(
-            cache.render(&model, &State::default()),
-            Data::None
+            cache.render(&model, &State::default()).kind,
+            DataKind::None
         ));
         assert!(cache.entries.is_empty());
     }
 
     /// The table a search renders to, showing `columns` in message order.
-    fn searched(model: &Model, columns: &[Column], term: &str) -> Arc<Table> {
+    fn searched(model: &Model, columns: &[Column], term: &str) -> Data {
         let state = State {
             columns: columns.to_vec(),
             sort: vec![(Column::Message, Order::Ascending)],
             filter: None,
             sort_filters: Vec::new(),
             highlight: None,
+            group: Vec::new(),
+            view: ViewMode::Events,
             search: Some(term.to_owned()),
         };
-        match Cache::new().render(model, &state) {
-            Data::Table(table) => table,
-            other => panic!("not a table: {other:?}"),
-        }
+        Cache::new().render(model, &state)
     }
 
     #[test]
@@ -963,10 +1267,13 @@ mod tests {
         const LATER: &str = r#"{"level":"INFO","fields":{"message":"z ab ab"}}"#;
         const EARLIER: &str = r#"{"level":"INFO","fields":{"message":"ab"}}"#;
         let model = Model::from_lines([LATER, EARLIER]);
-        let table = searched(&model, &[Column::Level, Column::Message], "ab");
+        let data = searched(&model, &[Column::Level, Column::Message], "ab");
 
-        assert_eq!(table.rows[0][1], "ab");
-        assert_eq!(table.found, [vec![(1, 0..2)], vec![(1, 2..4), (1, 5..7)]]);
+        assert_eq!(data.table().rows[0][1], "ab");
+        assert_eq!(
+            data.table().found,
+            [vec![(1, 0..2)], vec![(1, 2..4), (1, 5..7)]]
+        );
     }
 
     #[test]
@@ -975,9 +1282,9 @@ mod tests {
         // the mark after an accent somewhere to the right of the term.
         const ACCENTED: &str = r#"{"level":"INFO","fields":{"message":"déjà vu"}}"#;
         let model = Model::from_lines([ACCENTED]);
-        let table = searched(&model, &[Column::Message], "vu");
+        let data = searched(&model, &[Column::Message], "vu");
 
-        assert_eq!(table.found, [vec![(0, 5..7)]]);
+        assert_eq!(data.table().found, [vec![(0, 5..7)]]);
     }
 
     #[test]
@@ -995,24 +1302,462 @@ mod tests {
                 search: search.map(str::to_owned),
                 ..State::default()
             };
-            match Cache::new().render(&model, &state) {
-                Data::Table(table) => table,
-                other => panic!("not a table: {other:?}"),
-            }
+            Cache::new().render(&model, &state)
         };
 
-        let table = highlighted(None);
-        assert_eq!(column(&table), ["ab", "ab cde"]);
-        assert_eq!(table.found, [vec![], vec![(0, 3..6)]]);
+        let data = highlighted(None);
+        assert_eq!(column(&data), ["ab", "ab cde"]);
+        assert_eq!(data.table().found, [vec![], vec![(0, 3..6)]]);
 
-        let table = highlighted(Some("ab"));
-        assert_eq!(column(&table), ["ab", "ab cde"]);
-        assert_eq!(table.found, [vec![(0, 0..2)], vec![(0, 0..2), (0, 3..6)]]);
+        let data = highlighted(Some("ab"));
+        assert_eq!(column(&data), ["ab", "ab cde"]);
+        assert_eq!(
+            data.table().found,
+            [vec![(0, 0..2)], vec![(0, 0..2), (0, 3..6)]]
+        );
 
         // The search still narrows the table, and the highlight does not
         // widen it again.
-        let table = highlighted(Some("cde"));
-        assert_eq!(column(&table), ["ab cde"]);
+        let data = highlighted(Some("cde"));
+        assert_eq!(column(&data), ["ab cde"]);
+    }
+
+    /// An event with a message at a time, in the spans named root first, each
+    /// carrying the one field `id`.
+    fn spanned(micros: u32, message: &str, spans: &[(&str, u32)]) -> String {
+        let spans: Vec<String> = spans
+            .iter()
+            .map(|(name, id)| format!(r#"{{"name":"{name}","id":{id}}}"#))
+            .collect();
+        format!(
+            r#"{{"timestamp":"2026-08-24T07:04:38.{micros:06}Z","level":"INFO","fields":{{"message":"{message}"}},"spans":[{}]}}"#,
+            spans.join(",")
+        )
+    }
+
+    /// The spans view of a model, sorted by message where the test says to.
+    fn spans_view(model: &Model, state: State) -> Arc<Tree> {
+        let state = State {
+            columns: vec![Column::Message],
+            view: ViewMode::Spans,
+            ..state
+        };
+        let data = Cache::new().render(model, &state);
+        // The one row of headings over every span's table, as over the
+        // events view's table.
+        assert!(data.headers[0].starts_with("message"), "{:?}", data.headers);
+        match data.kind {
+            DataKind::Tree(tree) => tree,
+            other => panic!("not a tree: {other:?}"),
+        }
+    }
+
+    /// A node written out as its name, its own events' messages and its
+    /// children, for comparing a whole tree at once.
+    fn outline(node: &SpanNode) -> String {
+        let events: Vec<&str> = node.events.rows.iter().map(|r| r[0].as_str()).collect();
+        let children: Vec<String> = node.children.iter().map(outline).collect();
+        format!("{}{:?}[{}]", node.name, events, children.join(", "))
+    }
+
+    fn outlines(tree: &Tree) -> Vec<String> {
+        tree.root.children.iter().map(outline).collect()
+    }
+
+    #[test]
+    fn the_spans_view_is_a_tree_of_spans_in_the_order_they_started() {
+        // `later` is read first but starts second, and its child `inner`
+        // holds an event which starts `later` earlier than its own does --
+        // the tree follows the start times, not the order of reading.
+        let model = Model::from_lines([
+            spanned(5, "l1", &[("later", 1)]),
+            spanned(3, "e1", &[("earlier", 1)]),
+            spanned(4, "i1", &[("later", 1), ("inner", 1)]),
+            spanned(1, "u1", &[]),
+        ]);
+        let tree = spans_view(&model, State::default());
+
+        assert_eq!(
+            outlines(&tree),
+            [r#"earlier["e1"][]"#, r#"later["l1"][inner["i1"][]]"#]
+        );
+        // The event outside every span is the root's, which has no fields.
+        assert_eq!(
+            outline(&tree.root),
+            format!("<root>[\"u1\"][{}]", outlines(&tree).join(", "))
+        );
+        assert_eq!(tree.root.row, [""]);
+    }
+
+    #[test]
+    fn a_span_fills_the_columns_it_has_a_value_for() {
+        // Its time runs from its first event, which is its child's here: a
+        // span with no event of its own still started somewhere. The message is
+        // an event's alone, so it is left empty rather than borrowed. The
+        // `span` column is the tree's, so is not a column here at all.
+        let model = Model::from_lines([
+            spanned(9, "late", &[("outer", 7)]),
+            spanned(3, "early", &[("outer", 7), ("inner", 1)]),
+        ]);
+        let state = State {
+            columns: vec![
+                Column::Time,
+                Column::Message,
+                Column::Span,
+                Column::Field("id".to_owned()),
+                Column::Field("missing".to_owned()),
+            ],
+            view: ViewMode::Spans,
+            ..State::default()
+        };
+        let DataKind::Tree(tree) = Cache::new().render(&model, &state).kind else {
+            panic!("not a tree");
+        };
+
+        assert_eq!(tree.root.children[0].name, "outer");
+        assert_eq!(
+            tree.root.children[0].row,
+            ["07:04:38.000003-000009", "", "7", ""]
+        );
+        // A span with the one event has the one time, not a range of it.
+        assert_eq!(tree.root.children[0].children[0].row[0], "07:04:38.000003");
+    }
+
+    #[test]
+    fn a_span_s_last_time_leaves_off_the_parts_it_shares_with_its_first() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        let range = |a, b| time_range(at(a), at(b));
+
+        assert_eq!(
+            range("2026-08-24T09:00:00.0012Z", "2026-08-24T09:00:00.00135Z"),
+            "09:00:00.001200-001350"
+        );
+        // Whole parts are left off, not every digit in common: `01` is not
+        // cut down to `1` because the tens of the seconds did not change.
+        assert_eq!(
+            range("2026-08-24T09:00:00.5Z", "2026-08-24T09:00:01.5Z"),
+            "09:00:00.500000-01.500000"
+        );
+        assert_eq!(
+            range("2026-08-24T09:59:00Z", "2026-08-24T10:00:00Z"),
+            "09:59:00.000000-10:00:00.000000"
+        );
+        // A day later at the same time of day would otherwise have nothing
+        // left to show, and an hour into the next day would read as earlier.
+        assert_eq!(
+            range("2026-08-24T09:00:00Z", "2026-08-25T09:00:00Z"),
+            "09:00:00.000000-09:00:00.000000"
+        );
+        assert_eq!(
+            range("2026-08-24T23:30:00Z", "2026-08-25T00:30:00Z"),
+            "23:30:00.000000-00:30:00.000000"
+        );
+    }
+
+    #[test]
+    fn the_span_column_heads_the_tree_and_is_left_out_of_the_table() {
+        // Left out of the events' rows too: every event under a span would
+        // have the same name in it.
+        let model = Model::from_lines([spanned(1, "m", &[("outer", 1)])]);
+        let state = State {
+            columns: vec![Column::Span, Column::Message],
+            sort: vec![(Column::Span, Order::Descending)],
+            view: ViewMode::Spans,
+            ..State::default()
+        };
+        let data = Cache::new().render(&model, &state);
+        let DataKind::Tree(tree) = &data.kind else {
+            panic!("not a tree");
+        };
+
+        assert_eq!(data.headers, ["message"]);
+        assert_eq!(tree.heading, "span ▼");
+        assert_eq!(tree.root.children[0].row, [""]);
+        assert_eq!(tree.root.children[0].events.rows, [["m"]]);
+    }
+
+    #[test]
+    fn the_events_view_keeps_the_span_column() {
+        let model = Model::from_lines([spanned(1, "m", &[("outer", 1)])]);
+        let data = rendered(&model, &[Column::Span, Column::Message], &[]);
+        assert_eq!(data.headers, ["span", "message"]);
+        assert_eq!(data.table().rows, [["outer", "m"]]);
+    }
+
+    #[test]
+    fn sibling_spans_are_sorted_by_the_sort_columns() {
+        // By a field descending, at the top and inside a span both, and
+        // whether or not the column is on show.
+        let model = Model::from_lines([
+            spanned(1, "a", &[("p", 1)]),
+            spanned(2, "b", &[("q", 3)]),
+            spanned(3, "c", &[("r", 2)]),
+            spanned(4, "d", &[("q", 3), ("x", 1)]),
+            spanned(5, "e", &[("q", 3), ("y", 2)]),
+        ]);
+        let state = State {
+            sort: vec![(Column::Field("id".to_owned()), Order::Descending)],
+            ..State::default()
+        };
+        let tree = spans_view(&model, state);
+
+        assert_eq!(
+            outlines(&tree),
+            [
+                r#"q["b"][y["e"][], x["d"][]]"#,
+                r#"r["c"][]"#,
+                r#"p["a"][]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sort_on_span_orders_spans_by_name() {
+        // Started in the opposite order to their names, so that it is the
+        // name and not the start which puts them in order.
+        let model = Model::from_lines([
+            spanned(1, "1", &[("c", 1)]),
+            spanned(2, "2", &[("b", 1)]),
+            spanned(3, "3", &[("a", 1)]),
+        ]);
+        let state = State {
+            sort: vec![(Column::Span, Order::Ascending)],
+            ..State::default()
+        };
+        let tree = spans_view(&model, state);
+        assert_eq!(
+            outlines(&tree),
+            [r#"a["3"][]"#, r#"b["2"][]"#, r#"c["1"][]"#]
+        );
+    }
+
+    #[test]
+    fn a_sort_column_no_span_has_is_passed_over() {
+        // No span has a level, so the level says nothing about their order
+        // and the time after it decides -- rather than every span being
+        // equal and the time never asked.
+        let model = Model::from_lines([
+            spanned(2, "late", &[("late", 1)]),
+            spanned(1, "early", &[("early", 1)]),
+        ]);
+        let state = State {
+            sort: vec![
+                (Column::Level, Order::Ascending),
+                (Column::Time, Order::Descending),
+            ],
+            ..State::default()
+        };
+        let tree = spans_view(&model, state);
+        assert_eq!(
+            outlines(&tree),
+            [r#"late["late"][]"#, r#"early["early"][]"#]
+        );
+    }
+
+    #[test]
+    fn spans_with_the_same_name_and_different_fields_are_two_nodes() {
+        // Two calls of one instrumented function: tracing's JSON has no span
+        // ids, so the fields are all that tells them apart.
+        let model = Model::from_lines([
+            spanned(1, "a", &[("call", 1)]),
+            spanned(2, "b", &[("call", 2)]),
+        ]);
+        let tree = spans_view(&model, State::default());
+        assert_eq!(outlines(&tree), [r#"call["a"][]"#, r#"call["b"][]"#]);
+    }
+
+    #[test]
+    fn a_span_with_nothing_on_show_stays_in_the_tree() {
+        // `outer` has no event of its own and the search empties `inner`, but
+        // both stay: the tree is the shape of the trace, and the filter
+        // narrows its events rather than its spans.
+        let model = Model::from_lines([
+            spanned(1, "drop", &[("outer", 1), ("inner", 1)]),
+            spanned(2, "keep", &[("kept", 1)]),
+            MINIMAL.to_owned(),
+        ]);
+        let state = State {
+            search: Some("keep".to_owned()),
+            ..State::default()
+        };
+        let tree = spans_view(&model, state);
+
+        assert_eq!(
+            outlines(&tree),
+            [r#"outer[][inner[][]]"#, r#"kept["keep"][]"#]
+        );
+        // The event outside every span was searched out too.
+        assert!(tree.root.events.rows.is_empty());
+    }
+
+    /// An event with a message at a time, carrying `fields` besides, in
+    /// `spans`, written as tracing writes a list of them.
+    fn traced(micros: u32, message: &str, fields: &str, spans: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-08-24T07:04:38.{micros:06}Z","level":"INFO","fields":{{"message":"{message}"{fields}}},"spans":[{spans}]}}"#
+        )
+    }
+
+    /// A model of spans whose fields differ: two `request`s, one `GET` and
+    /// one `PUT`, a `handler` in each and a `db` in the second, and a
+    /// `startup` with a `worker` in it and neither carrying a field -- but
+    /// an event in `startup` carrying `method` itself. One event is outside
+    /// every span.
+    fn fielded() -> Model {
+        const GET: &str = r#"{"name":"request","method":"GET"}"#;
+        const PUT: &str = r#"{"name":"request","method":"PUT"}"#;
+        const HANDLER: &str = r#"{"name":"handler","route":"/"}"#;
+        Model::from_lines([
+            traced(1, "a", "", &format!("{GET},{HANDLER}")),
+            traced(2, "b", "", GET),
+            traced(
+                3,
+                "c",
+                "",
+                &format!(r#"{PUT},{HANDLER},{{"name":"db","sql":1}}"#),
+            ),
+            traced(4, "g", "", PUT),
+            traced(5, "d", r#","method":"x""#, r#"{"name":"startup"}"#),
+            traced(6, "f", "", r#"{"name":"startup"},{"name":"worker"}"#),
+            traced(7, "e", "", ""),
+        ])
+    }
+
+    /// The spans view of [`fielded`] under `filter`.
+    fn filtered_spans(filter: &str) -> Arc<Tree> {
+        let args = crate::cmd::args::parse_args(filter).unwrap();
+        let state = State {
+            filter: Some(Predicate::parse(&args, &Model::new()).unwrap()),
+            ..State::default()
+        };
+        spans_view(&fielded(), state)
+    }
+
+    #[test]
+    fn a_field_a_span_carries_keeps_the_span_and_everything_inside_it() {
+        // What is inside a span reads its fields as its own, so every event
+        // and span inside a `request` has a `method`. `startup` carries none,
+        // but an event inside it does, so it is kept for the event to be
+        // in; `worker` has nothing which does, and is left out.
+        let tree = filtered_spans("field(method)");
+        assert_eq!(
+            outlines(&tree),
+            [
+                r#"request["b"][handler["a"][]]"#,
+                r#"request["g"][handler[][db["c"][]]]"#,
+                r#"startup["d"][]"#,
+            ]
+        );
+        // Outside every span, an event has only its own fields.
+        assert!(tree.root.events.rows.is_empty());
+    }
+
+    #[test]
+    fn a_comparison_with_a_spans_field_reads_the_nearest_span_which_carries_it() {
+        // The `PUT` request and everything in it; the event in `startup`
+        // carries a `method` which is not `PUT`.
+        assert_eq!(
+            outlines(&filtered_spans("field(method) == PUT")),
+            [r#"request["g"][handler[][db["c"][]]]"#]
+        );
+    }
+
+    #[test]
+    fn the_spans_around_a_span_a_field_is_found_in_are_kept_without_their_events() {
+        // `db` carries `sql`, and the spans it is inside are kept for it to
+        // be in -- but `g`, in one of them, has no `sql` to be kept for.
+        assert_eq!(
+            outlines(&filtered_spans("field(sql)")),
+            [r#"request[][handler[][db["c"][]]]"#]
+        );
+        // And a filter which finds nothing leaves no span at all.
+        assert!(filtered_spans("field(nonesuch)").is_empty());
+    }
+
+    #[test]
+    fn a_filter_which_asks_about_no_field_keeps_every_span() {
+        // The tree is still the shape of the trace when it is narrowed by
+        // anything an event alone has.
+        let tree = filtered_spans("message == d");
+        assert_eq!(
+            outlines(&tree),
+            [
+                r#"request[][handler[][]]"#,
+                r#"request[][handler[][db[][]]]"#,
+                r#"startup["d"][worker[][]]"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_events_view_reads_only_an_events_own_fields() {
+        // Its table has no spans for an event to be drawn inside.
+        let args = crate::cmd::args::parse_args("field(method)").unwrap();
+        let state = State {
+            columns: vec![Column::Message],
+            filter: Some(Predicate::parse(&args, &Model::new()).unwrap()),
+            ..State::default()
+        };
+        let data = Cache::new().render(&fielded(), &state);
+        assert_eq!(column(&data), ["d"]);
+    }
+
+    #[test]
+    fn a_spans_view_is_empty_only_with_no_spans_and_nothing_outside_them() {
+        // Spans are kept whatever the filter leaves in them, so a search
+        // which finds nothing still leaves a tree to draw; only a model of
+        // no spans, whose events outside them are all left out, has nothing.
+        let empty = |lines: Vec<String>| {
+            let state = State {
+                columns: vec![Column::Message],
+                view: ViewMode::Spans,
+                search: Some("nothing".to_owned()),
+                ..State::default()
+            };
+            Cache::new()
+                .render(&Model::from_lines(lines), &state)
+                .is_empty_table()
+        };
+        assert!(!empty(vec![spanned(1, "a", &[("outer", 1)])]));
+        assert!(empty(vec![MINIMAL.to_owned()]));
+    }
+
+    #[test]
+    fn the_events_of_each_span_are_sorted_on_their_own() {
+        // Sorted by message descending, which is not the order of their
+        // times: each table follows the sort, while the spans, which have no
+        // message, stay in the order they started.
+        let model = Model::from_lines([
+            spanned(1, "a", &[("first", 1)]),
+            spanned(2, "c", &[("first", 1)]),
+            spanned(3, "b", &[("first", 1)]),
+            spanned(4, "z", &[("second", 1)]),
+        ]);
+        let state = State {
+            sort: vec![(Column::Message, Order::Descending)],
+            ..State::default()
+        };
+        let tree = spans_view(&model, state);
+
+        assert_eq!(
+            outlines(&tree),
+            [r#"first["c", "b", "a"][]"#, r#"second["z"][]"#]
+        );
+    }
+
+    #[test]
+    fn the_rows_of_a_tree_are_every_span_and_every_table_in_it() {
+        let model = Model::from_lines([
+            spanned(1, "o", &[("outer", 1)]),
+            spanned(2, "i", &[("outer", 1), ("inner", 1)]),
+            spanned(3, "u", &[]),
+        ]);
+        let tree = spans_view(&model, State::default());
+        let rows: Vec<&str> = tree.rows().map(|r| r[0].as_str()).collect();
+        // Each span's own row, which has no message, before its table's.
+        // `u` is outside every span, so it is in the root's table, ahead of
+        // every span.
+        assert_eq!(rows, ["", "u", "", "o", "", "i"]);
     }
 
     #[test]
@@ -1023,11 +1768,11 @@ mod tests {
         const EVENT: &str = r#"{"level":"INFO","fields":{"message":"plain"},"target":"demo::db"}"#;
         let model = Model::from_lines([EVENT]);
 
-        let table = searched(&model, &[Column::Message], "db");
-        assert_eq!(column(&table), ["plain"]);
-        assert_eq!(table.found, [Vec::new()]);
+        let data = searched(&model, &[Column::Message], "db");
+        assert_eq!(column(&data), ["plain"]);
+        assert_eq!(data.table().found, [Vec::new()]);
 
-        let table = searched(&model, &[Column::Message], "plain");
-        assert_eq!(table.found, [vec![(0, 0..5)]]);
+        let data = searched(&model, &[Column::Message], "plain");
+        assert_eq!(data.table().found, [vec![(0, 0..5)]]);
     }
 }

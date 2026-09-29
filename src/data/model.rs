@@ -25,6 +25,12 @@ pub struct Model {
     /// so this is what `field(name)` can be asked for and what the `fields`
     /// command lists; see [`Model::field_names`].
     field_names: Vec<String>,
+    /// Every field name the spans carry, in alphabetical order, which plain
+    /// `fields` lists beside the events' and `fields by span` alone. Kept
+    /// apart from `field_names` since `field(name)` reads an event's fields
+    /// and not its spans'. Kept as the spans arrive for the same reason as
+    /// `field_names`.
+    span_field_names: Vec<String>,
     /// Every kind of event there is, ordered by message and then by field
     /// names, for `fields by event` to list. Kept as the events arrive for
     /// the same reason as `field_names`.
@@ -44,6 +50,9 @@ pub struct Model {
 
     /// Interning tables, keyed as described on the `*_key` functions below.
     span_ids: HashMap<SpanKey, SpanId>,
+    /// The spans whose names start with each [`id_prefix`], in the order
+    /// they were interned: which number each one's id is given.
+    span_prefixes: HashMap<String, Vec<SpanId>>,
     file_ids: HashMap<String, FileId>,
     thread_ids: HashMap<String, usize>,
 
@@ -96,11 +105,13 @@ impl Model {
             // same has the same field names -- the interning tables are left
             // out for the same reason.
             field_names: _,
+            span_field_names: _,
             event_kinds: _,
             targets: _,
             unspanned: _,
             threadless: _,
             span_ids: _,
+            span_prefixes: _,
             file_ids: _,
             thread_ids: _,
             // The stored hash itself is not part of what is hashed.
@@ -199,21 +210,89 @@ pub struct Directory {
     files: Vec<FileId>,
 }
 
-/// What goes between two span names in a span's path: `outer |> inner`.
+/// What goes between two span ids in a span's path: `outer |> inner.2`.
 pub const SPAN_SEPARATOR: &str = " |> ";
+
+/// How many characters of a span's name its id is made of.
+pub const SPAN_ID_WIDTH: usize = 8;
+
+/// The start of a span's name its id is made of: its first
+/// [`SPAN_ID_WIDTH`] characters, or all of a shorter one.
+pub fn id_prefix(name: &str) -> &str {
+    match name.char_indices().nth(SPAN_ID_WIDTH) {
+        Some((at, _)) => &name[..at],
+        None => name,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Hash)]
 pub struct Span {
     pub name: String,
     pub fields: Result<Vec<(String, Value)>, String>,
-    /// The names of the spans from the root down to this one, joined by
+    /// What tells the span from every other: the [`id_prefix`] of its name
+    /// and a number, `request.2`, counted from nought among the spans whose
+    /// names start the same, in the order they were first seen.
+    ///
+    /// Two spans of one name -- the same function called twice, with
+    /// different fields -- have one path of names, and a filter could not
+    /// ask for one without the other. The first is numbered too, though it
+    /// may never share its prefix, so that a span seen later leaves its id
+    /// alone; a typed path may leave the `.0` off, see
+    /// [`crate::data::filter::span_path`].
+    pub id: String,
+    /// The ids of the spans from the root down to this one, joined by
     /// [`SPAN_SEPARATOR`]: what a filter compares the `span` column with.
     pub(super) path: String,
 
     first_time: Option<Timestamp>,
+    last_time: Option<Timestamp>,
     parent: Option<SpanId>,
     children: Vec<SpanId>,
     events: Vec<EventId>,
+}
+
+impl Span {
+    /// The spans opened inside this one, in the order they started -- which
+    /// is the order of their first events, since tracing's JSON records no
+    /// span's opening, only the events inside it. Those with no timed event
+    /// come first.
+    pub(super) fn children(&self) -> &[SpanId] {
+        &self.children
+    }
+
+    /// The events recorded directly in this span, and not in any span inside
+    /// it, in time order.
+    pub(super) fn events(&self) -> &[EventId] {
+        &self.events
+    }
+
+    /// The span this one is inside, if it is inside one.
+    pub(super) fn parent(&self) -> Option<SpanId> {
+        self.parent
+    }
+
+    /// One of the span's own fields, by name; none at all where the
+    /// subscriber failed to render them.
+    pub(super) fn field(&self, name: &str) -> Option<&Value> {
+        self.fields
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|(f, _)| f == name)
+            .map(|(_, v)| v)
+    }
+
+    /// The time of the earliest event in this span or in any span inside it,
+    /// which is as near to when it opened as tracing's JSON records.
+    pub(super) fn first_time(&self) -> Option<Timestamp> {
+        self.first_time
+    }
+
+    /// The time of the latest event in this span or in any span inside it,
+    /// which is as near to when it closed as tracing's JSON records.
+    pub(super) fn last_time(&self) -> Option<Timestamp> {
+        self.last_time
+    }
 }
 
 /// Threads sort by id, or by name when the formatter emitted no id -- which
@@ -360,11 +439,13 @@ impl Model {
             by_thread: Vec::new(),
             root_spans: Vec::new(),
             field_names: Vec::new(),
+            span_field_names: Vec::new(),
             event_kinds: Vec::new(),
             targets: Vec::new(),
             unspanned: false,
             threadless: false,
             span_ids: HashMap::new(),
+            span_prefixes: HashMap::new(),
             file_ids: HashMap::new(),
             thread_ids: HashMap::new(),
             hash: 0,
@@ -373,6 +454,16 @@ impl Model {
 
     pub(super) fn span(&self, id: SpanId) -> &Span {
         &self.spans[id.0.get() - 1]
+    }
+
+    pub(super) fn event(&self, id: EventId) -> &Event {
+        &self.events[id.index()]
+    }
+
+    /// The spans no other span encloses, in the order they started; see
+    /// [`Span::children`].
+    pub(super) fn root_spans(&self) -> &[SpanId] {
+        &self.root_spans
     }
 
     pub(super) fn file(&self, id: FileId) -> &File {
@@ -391,6 +482,12 @@ impl Model {
     /// [`Model::field_names`](Self::field_names) on the struct.
     pub fn field_names(&self) -> &[String] {
         &self.field_names
+    }
+
+    /// Every field name the spans carry, in alphabetical order; see
+    /// [`Model::span_field_names`](Self::span_field_names) on the struct.
+    pub fn span_field_names(&self) -> &[String] {
+        &self.span_field_names
     }
 
     /// Every kind of event there is, ordered by message and then by field
@@ -413,16 +510,44 @@ impl Model {
         names
     }
 
-    /// The path of every span, in alphabetical order, for the `spans`
-    /// command to list.
-    ///
-    /// Spans with the same path are listed once, though their fields make
-    /// them two in the model: a filter can only tell them apart by path.
+    /// The path of every span, in alphabetical order, for `navigate spans`
+    /// to list. A span's path is its own, since it is made of ids.
     pub fn span_paths(&self) -> Vec<String> {
         let mut paths: Vec<String> = self.spans.iter().map(|s| s.path.clone()).collect();
         paths.sort();
-        paths.dedup();
         paths
+    }
+
+    /// The path of every span beside its name and the id it is drawn with
+    /// where its id is drawn: without its `.0` where no other span's name
+    /// starts the same, since then there is nothing to tell it from.
+    pub fn span_names(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.spans.iter().map(|s| {
+            let shared = self.span_prefixes[id_prefix(&s.name)].len() > 1;
+            let id = match shared {
+                true => s.id.as_str(),
+                false => id_prefix(&s.name),
+            };
+            (s.path.as_str(), s.name.as_str(), id)
+        })
+    }
+
+    /// Every span, in the order they were first seen, as the place of its
+    /// parent in the same list, its name, and the names of its fields in
+    /// alphabetical order: for `fields by span` to gather into a tree. A
+    /// span whose fields the subscriber failed to render has none.
+    ///
+    /// A parent is always seen before the spans inside it, so it is always
+    /// earlier in the list.
+    pub fn span_fields(&self) -> impl Iterator<Item = (Option<usize>, &str, Vec<&str>)> {
+        self.spans.iter().map(|s| {
+            let mut names: Vec<&str> = match &s.fields {
+                Ok(fields) => fields.iter().map(|(name, _)| name.as_str()).collect(),
+                Err(_) => Vec::new(),
+            };
+            names.sort_unstable();
+            (s.parent.map(SpanId::index), s.name.as_str(), names)
+        })
     }
 
     /// Whether any event is outside every span.
@@ -570,10 +695,17 @@ impl Model {
         for span in path {
             let id = self.intern_span(parent, span);
 
-            // Every span on the path was already open when the event was
-            // recorded, so each one started no later than this.
+            // Every span on the path was still open when the event was
+            // recorded, so each one started no later than this and ended no
+            // earlier.
             if let Some(time) = time {
                 self.lower_first_time(id, time);
+                // Nothing is ordered by the last time, so unlike the first it
+                // moves no span.
+                let last = &mut self.spans[id.index()].last_time;
+                if last.is_none_or(|last| last < time) {
+                    *last = Some(time);
+                }
             }
 
             parent = Some(id);
@@ -594,18 +726,27 @@ impl Model {
         }
 
         let id = SpanId::from_index(self.spans.len());
-        let path = match parent {
-            Some(parent) => format!("{}{SPAN_SEPARATOR}{}", self.span(parent).path, span.name),
-            None => span.name.clone(),
-        };
+        if span.field_error.is_none() {
+            for name in span.fields.keys() {
+                if let Err(at) = self.span_field_names.binary_search(name) {
+                    self.span_field_names.insert(at, name.clone());
+                }
+            }
+        }
+        let prefix = id_prefix(&span.name).to_owned();
+        let sharing = self.span_prefixes.entry(prefix.clone()).or_default();
+        let span_id = format!("{prefix}.{}", sharing.len());
+        sharing.push(id);
         self.spans.push(Span {
             name: span.name.clone(),
-            path,
+            path: self.child_path(parent, &span_id),
+            id: span_id,
             fields: match &span.field_error {
                 Some(error) => Err(error.clone()),
                 None => Ok(fields(&span.fields)),
             },
             first_time: None,
+            last_time: None,
             parent,
             children: Vec::new(),
             events: Vec::new(),
@@ -627,6 +768,14 @@ impl Model {
         self.span_ids.insert(key, id);
 
         id
+    }
+
+    /// The path of a span with this id inside `parent`.
+    fn child_path(&self, parent: Option<SpanId>, id: &str) -> String {
+        match parent {
+            Some(parent) => format!("{}{SPAN_SEPARATOR}{id}", self.span(parent).path),
+            None => id.to_owned(),
+        }
     }
 
     fn intern_file(&mut self, name: &str) -> FileId {
@@ -980,6 +1129,40 @@ mod tests {
     }
 
     #[test]
+    fn the_span_field_names_are_gathered_apart_from_the_events() {
+        // Once each, however many spans carry one, and in alphabetical order
+        // however the spans arrived. A name both carry is in both lists.
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"m","id":1},"spans":[{"name":"a","url":"/","id":2}]}"#,
+            r#"{"level":"INFO","fields":{"message":"m"},"spans":[{"name":"a","url":"/x","id":3},{"name":"b","attempt":1}]}"#,
+        ]);
+        assert_eq!(model.field_names(), ["id", "message"].map(str::to_owned));
+        assert_eq!(
+            model.span_field_names(),
+            ["attempt", "id", "url"].map(str::to_owned)
+        );
+        // Each span's own, beside its parent's place; the name is not a
+        // field.
+        assert_eq!(
+            model.span_fields().collect::<Vec<_>>(),
+            [
+                (None, "a", vec!["id", "url"]),
+                (None, "a", vec!["id", "url"]),
+                (Some(1), "b", vec!["attempt"]),
+            ]
+        );
+        // A span whose fields failed to render has none to list.
+        let failed = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"a","field_error":"oops"}]}"#,
+        ]);
+        assert!(failed.span_field_names().is_empty());
+        assert_eq!(
+            failed.span_fields().collect::<Vec<_>>(),
+            [(None, "a", vec![])]
+        );
+    }
+
+    #[test]
     fn the_kinds_of_event_are_gathered_as_the_events_are_read() {
         let model = Model::from_lines([
             r#"{"level":"INFO","fields":{"message":"a","count":3,"route":"/api"}}"#,
@@ -1188,6 +1371,39 @@ mod tests {
 
         let expected = Some(Timestamp::from_second(1787555078).unwrap());
         assert_eq!(model.spans[0].first_time, expected);
+        assert_eq!(model.spans[1].first_time, expected);
+    }
+
+    #[test]
+    fn last_time_is_the_latest_on_the_path() {
+        let at = |t: &str| {
+            format!(
+                r#"{{"timestamp":"{t}","level":"INFO","fields":{{}},"spans":[{{"name":"outer"}},{{"name":"inner"}}]}}"#
+            )
+        };
+        // Out of order, so the earlier event must not overwrite the later one.
+        let model = Model::from_lines([
+            &at("2026-08-24T07:04:39Z"),
+            &at("2026-08-24T07:04:40Z"),
+            &at("2026-08-24T07:04:38Z"),
+        ]);
+
+        let expected = Some(Timestamp::from_second(1787555080).unwrap());
+        assert_eq!(model.spans[0].last_time, expected);
+        assert_eq!(model.spans[1].last_time, expected);
+    }
+
+    #[test]
+    fn an_outer_span_lasts_until_the_last_event_in_any_span_inside_it() {
+        // The outer span's own event is the earliest, so its last time can only
+        // come from the event recorded in the span inside it.
+        let model = Model::from_lines([
+            r#"{"timestamp":"2026-08-24T07:04:38Z","level":"INFO","fields":{},"spans":[{"name":"outer"}]}"#,
+            r#"{"timestamp":"2026-08-24T07:04:40Z","level":"INFO","fields":{},"spans":[{"name":"outer"},{"name":"inner"}]}"#,
+        ]);
+
+        let expected = Some(Timestamp::from_second(1787555080).unwrap());
+        assert_eq!(model.spans[0].last_time, expected);
         assert_eq!(model.spans[1].first_time, expected);
     }
 
@@ -1984,6 +2200,7 @@ mod tests {
 
         // An unparseable timestamp is no timestamp, so nothing to order by.
         assert_eq!(model.spans[0].first_time, None);
+        assert_eq!(model.spans[0].last_time, None);
         assert_eq!(model.spans[0].events.len(), 2);
     }
 
@@ -2029,5 +2246,88 @@ mod tests {
 
         model.finish();
         assert_ne!(hashed(&model), empty);
+    }
+
+    /// The ids of the model's spans, and their paths, in the order they were
+    /// interned.
+    fn ids_and_paths(model: &Model) -> Vec<(&str, &str)> {
+        model
+            .spans
+            .iter()
+            .map(|s| (s.id.as_str(), s.path.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_span_s_id_is_the_start_of_its_name_and_a_number_counted_among_those_sharing_it() {
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"db"},{"name":"handle_request","n":1}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"handle_request","n":2}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"handle_response"}]}"#,
+        ]);
+        // `handle_request` and `handle_response` share their first eight
+        // characters, so the third span numbers with the two of one name.
+        assert_eq!(
+            ids_and_paths(&model),
+            [
+                ("db.0", "db.0"),
+                ("handle_r.0", "db.0 |> handle_r.0"),
+                ("handle_r.1", "handle_r.1"),
+                ("handle_r.2", "handle_r.2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_span_keeps_its_id_when_a_later_one_shares_its_prefix() {
+        // A filter or a window naming `outer.0`, or anything inside it,
+        // would name nothing once a second `outer` came along if the first
+        // were only numbered then.
+        let mut model = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"outer"},{"name":"mid"}]}"#,
+        ]);
+        let before = ids_and_paths(&model)
+            .into_iter()
+            .map(|(id, path)| (id.to_owned(), path.to_owned()))
+            .collect::<Vec<_>>();
+        model.push(&event(
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"outer","n":2}]}"#,
+        ));
+        assert_eq!(
+            ids_and_paths(&model),
+            [
+                (before[0].0.as_str(), before[0].1.as_str()),
+                (before[1].0.as_str(), before[1].1.as_str()),
+                ("outer.1", "outer.1"),
+            ]
+        );
+        assert_eq!(before[1].1, "outer.0 |> mid.0");
+    }
+
+    #[test]
+    fn a_span_is_drawn_with_its_bare_prefix_until_another_shares_it() {
+        // The `.0` tells a span from nothing while it is alone, and from the
+        // others once there are some.
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"alone"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"twin","n":1}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"twin","n":2}]}"#,
+        ]);
+        assert_eq!(
+            model.span_names().collect::<Vec<_>>(),
+            [
+                ("alone.0", "alone", "alone"),
+                ("twin.0", "twin", "twin.0"),
+                ("twin.1", "twin", "twin.1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_id_is_cut_by_characters_rather_than_bytes() {
+        // `é` is two bytes, so eight bytes in would be an id of four.
+        let model =
+            Model::from_lines([r#"{"level":"INFO","fields":{},"spans":[{"name":"éééééééééé"}]}"#]);
+        assert_eq!(model.spans[0].id, "éééééééé.0");
     }
 }

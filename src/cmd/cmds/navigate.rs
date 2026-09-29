@@ -1,4 +1,4 @@
-use super::column_tree::{self, Axis, NoneLine, read_string, string_literal};
+use super::column_tree::{self, Axis, Names, NoneLine, read_string, string_literal};
 use crate::{
     UserError,
     cmd::{
@@ -6,7 +6,10 @@ use crate::{
         args::{ParsedArg, ParsedArgKind},
         predicate::Atom,
     },
-    data::model::{Model, SPAN_SEPARATOR},
+    data::{
+        filter::span_path,
+        model::{Model, SPAN_SEPARATOR},
+    },
     input::InputSource,
     session::{Completion, Session},
 };
@@ -18,7 +21,7 @@ impl Command {
             aliases: &[],
             help: "Open a sidebar listing the spans, the source files, the targets or the threads of the events.
 
-spans: the spans the events are in. PREFIX lists only the spans whose path starts with it. A span's path is the names of the spans it is inside and its own, joined by ` |> `, so it has to be quoted: `navigate spans 'serve |> request'`. Each span is drawn inside the span it was opened in, in alphabetical order; spans with the same path are one line. The events outside every span are listed first, as `<no span>`, which is added to the filter as `!span`.
+spans: the spans the events are in. Each span has an id: the first 8 characters of its name and a number, counted from 0 among the spans whose names start with the same 8, in the order they were first seen -- `request.0`, `request.1`. Where no other span's name starts the same, the id is drawn without its `.0`, as the start of the name in bold; otherwise it is drawn in bold in brackets after the name. A span's path is the ids of the spans it is inside and its own, joined by ` |> `, so it has to be quoted: `navigate spans 'serve.0 |> request.1'`. An id typed without a number is the one numbered 0: `'serve |> request'` is `serve.0 |> request.0`. PREFIX lists only the spans whose path starts with it. Each span is drawn inside the span it was opened in, in alphabetical order of id. The events outside every span are listed first, as `<no span>`, which is added to the filter as `!span`.
 
 dirs, or fs: the source files of the events, drawn as a tree of directories. PREFIX lists only the files which start with it. A path with a `/` in it has to be quoted: `navigate dirs 'src/data'`.
 
@@ -49,12 +52,26 @@ pub(super) static SPANS: Axis = Axis {
         any: Model::has_unspanned,
     }),
     values: Model::span_paths,
+    names: Some(span_names),
     literal: string_literal,
-    read: read_string,
+    read: read_span,
     paths: false,
     title: "Spans",
     noun: "spans",
 };
+
+/// A span's path in a filter, as the path it names: `'a |> b'` is the
+/// `a.0 |> b.0` listed, so it is in bold and picking that line takes it out.
+fn read_span(atom: &Atom) -> Option<String> {
+    read_string(atom).map(|path| span_path(&path))
+}
+
+fn span_names(model: &Model) -> Names {
+    model
+        .span_names()
+        .map(|(path, name, id)| (path.to_owned(), (name.to_owned(), id.to_owned())))
+        .collect()
+}
 
 /// The source files, as paths of directories.
 pub(super) static FILES: Axis = Axis {
@@ -62,6 +79,7 @@ pub(super) static FILES: Axis = Axis {
     separator: Some("/"),
     none: None,
     values: Model::filenames,
+    names: None,
     literal: string_literal,
     read: read_string,
     paths: false,
@@ -75,6 +93,7 @@ pub(super) static TARGETS: Axis = Axis {
     separator: Some("::"),
     none: None,
     values: targets_of,
+    names: None,
     literal: string_literal,
     read: read_string,
     paths: true,
@@ -99,6 +118,7 @@ pub(super) static THREADS: Axis = Axis {
         any: Model::has_threadless,
     }),
     values: Model::thread_labels,
+    names: None,
     literal: thread_literal,
     read: read_thread,
     paths: false,
@@ -933,12 +953,15 @@ src-gen.rs"
 
     mod spans {
         use super::*;
-        use crate::data::display::{Cache, Data};
+        use crate::data::display::{Cache, DataKind};
 
         /// A model whose spans start in an order other than their names':
         /// `startup` before `serve`. Two `serve |> request` spans differ by
         /// their fields, each with a span inside it; `request` is inside
         /// `startup` too, as a different span; and one event is in no span.
+        ///
+        /// The three `request`s are numbered in the order they were seen:
+        /// `request.0` and `request.1` in `serve`, `request.2` in `startup`.
         fn model() -> Model {
             Model::from_lines(
                 [
@@ -965,21 +988,79 @@ src-gen.rs"
 
         #[test]
         fn the_spans_are_drawn_as_a_tree_in_alphabetical_order() {
-            // By name rather than by when they started, which puts `startup`
-            // first. The two `serve |> request` spans are one line, with what
-            // is inside either inside it.
+            // By id rather than by when they started, which puts `startup`
+            // first. The two `serve |> request` spans are a line each, told
+            // apart by their numbered ids, with what is inside each under it.
             let (session, _) = opened("navigate spans");
             assert_eq!(
                 session.sidebar_text(),
                 "\
 <no span>
 serve
-└─ request
-   ├─ cache
+├─ request [request.0]
+│  └─ cache
+└─ request [request.1]
    └─ query
 startup
-└─ request"
+└─ request [request.2]"
             );
+        }
+
+        #[test]
+        fn a_span_s_id_is_in_bold() {
+            // At the start of the name where no other span shares it, and in
+            // the brackets where it has to be drawn with its number -- the
+            // number too, since it is part of what is typed.
+            let (session, _) = opened("navigate spans");
+            let text = session.sidebar_text();
+            let lines: Vec<&str> = text.lines().collect();
+            let bold: Vec<String> = session
+                .view_state()
+                .side_bar
+                .as_ref()
+                .unwrap()
+                .bold()
+                .into_iter()
+                .map(|(line, columns)| {
+                    lines[line]
+                        .chars()
+                        .skip(columns.start)
+                        .take(columns.len())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                bold,
+                [
+                    "serve",
+                    "request.0",
+                    "cache",
+                    "request.1",
+                    "query",
+                    "startup",
+                    "request.2"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_name_sharing_only_part_of_its_first_eight_characters_is_not_numbered() {
+            // `transaction` and `transmit` share five characters, so each id
+            // is drawn without its `.0`, bold over the name's first eight.
+            // Only names whose eight are the same -- `connecti` -- are drawn
+            // with their numbers.
+            let model = Model::from_lines(
+                ["transaction", "transmit", "connection_a", "connection_b"].map(|name| {
+                    format!(r#"{{"level":"INFO","fields":{{}},"spans":[{{"name":"{name}"}}]}}"#)
+                }),
+            );
+            let (session, _) = opened_over(model, "navigate spans");
+            assert_eq!(
+                session.sidebar_text(),
+                "connection_a [connecti.0]\nconnection_b [connecti.1]\ntransaction\ntransmit"
+            );
+            let bold = session.view_state().side_bar.as_ref().unwrap().bold();
+            assert_eq!(bold, [(0, 14..24), (1, 14..24), (2, 0..8), (3, 0..8)]);
         }
 
         #[test]
@@ -992,14 +1073,21 @@ startup
 
         #[test]
         fn an_argument_keeps_the_spans_whose_path_it_begins() {
+            // Each `request` is left at the top, drawn with the name of the
+            // level above it rather than its id. `serve` is typed without its
+            // `.0`, as it is drawn.
             let (session, _) = opened("navigate spans 'serve |> r'");
             assert_eq!(
                 session.sidebar_text(),
-                "serve |> request\n├─ cache\n└─ query"
+                "\
+serve |> request [request.0]
+└─ cache
+serve |> request [request.1]
+└─ query"
             );
             assert_eq!(
                 session.view_state().side_bar.as_ref().unwrap().title(),
-                "Spans `serve |> r`..."
+                "Spans `serve.0 |> r`..."
             );
             // The line for no span goes with the rest.
             let (session, _) = opened("navigate spans x");
@@ -1024,64 +1112,79 @@ startup
         #[test]
         fn enter_toggles_a_span_or_no_span_in_the_filter() {
             let (mut session, view) = opened("navigate spans");
-            // `serve |> request |> query`.
-            down(&mut session, &view, 4);
+            // `serve |> request.1 |> query`, by ids.
+            down(&mut session, &view, 5);
             session.press_key(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
-                r#"span == "serve |> request |> query""#
+                r#"span == "serve.0 |> request.1 |> query.0""#
+            );
+            assert_eq!(marked_lines(&session), [5]);
+
+            // `serve |> request.1` takes it out, since it takes in everything
+            // inside it.
+            session.press_key(Key::Up, &view);
+            session.press_key(Key::Enter, &view);
+            assert_eq!(
+                session.state.filter_text(),
+                r#"span >>> "serve.0 |> request.1""#
             );
             assert_eq!(marked_lines(&session), [4]);
 
-            // `serve |> request` takes it out, since it takes in everything
-            // inside it.
-            session.press_key(Key::Up, &view);
-            session.press_key(Key::Up, &view);
-            session.press_key(Key::Enter, &view);
-            assert_eq!(
-                session.state.filter_text(),
-                r#"span >>> "serve |> request""#
-            );
-            assert_eq!(marked_lines(&session), [2]);
-
             // No span is ORed on like any other, as the test for no span.
-            session.press_key(Key::Up, &view);
-            session.press_key(Key::Up, &view);
+            for _ in 0..4 {
+                session.press_key(Key::Up, &view);
+            }
             session.press_key(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
-                r#"(span >>> "serve |> request") | (!span)"#
+                r#"(span >>> "serve.0 |> request.1") | (!span)"#
             );
-            assert_eq!(marked_lines(&session), [0, 2]);
+            assert_eq!(marked_lines(&session), [0, 4]);
             session.press_key(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
-                r#"span >>> "serve |> request""#
+                r#"span >>> "serve.0 |> request.1""#
             );
 
-            // `startup |> request` is not inside `serve`, and stays apart from
-            // it.
+            // `startup |> request.2` is not inside `serve`, and stays apart
+            // from it.
             session.press_key(Key::Enter, &view);
-            down(&mut session, &view, 6);
+            down(&mut session, &view, 7);
             session.press_key(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
-                r#"((span >>> "serve |> request") | (!span)) | (span == "startup |> request")"#
+                r#"((span >>> "serve.0 |> request.1") | (!span)) | (span == "startup.0 |> request.2")"#
             );
-            assert_eq!(marked_lines(&session), [0, 2, 6]);
+            assert_eq!(marked_lines(&session), [0, 4, 7]);
+        }
+
+        #[test]
+        fn a_span_typed_without_its_nought_is_the_one_listed() {
+            // The side bar draws `serve` with no `.0`, so that is how it is
+            // typed; left as typed, it would be in bold nowhere, and picking
+            // its line would add it a second time.
+            let (mut session, view) = opened("filter span >>> 'serve'");
+            session.handle_input("navigate spans", &view);
+            assert_eq!(marked_lines(&session), [1]);
+            down(&mut session, &view, 1);
+            session.press_key(Key::Enter, &view);
+            assert_eq!(session.state.filter, None);
         }
 
         #[test]
         fn a_filter_picked_from_the_list_keeps_the_events_it_names() {
-            // `serve |> request`, whose three events are one in each of the
-            // two spans at that path and one in a span inside them.
+            // `serve |> request.0`: its own event and the one in `cache`
+            // inside it, and not the one in `request.1` beside it, which has
+            // the same name.
             let (mut session, view) = opened("navigate spans");
             down(&mut session, &view, 2);
             session.press_key(Key::Enter, &view);
-            let Data::Table(table) = Cache::new().render(&session.model, &session.state) else {
+            let DataKind::Table(table) = Cache::new().render(&session.model, &session.state).kind
+            else {
                 panic!("not a table");
             };
-            assert_eq!(table.rows.len(), 3);
+            assert_eq!(table.rows.len(), 2);
         }
 
         #[test]
@@ -1090,17 +1193,18 @@ startup
             assert_eq!(
                 offered(&model, "spans", Some("s")),
                 expected(&[
-                    "serve ",
-                    "'serve |> request' ",
-                    "'serve |> request |> cache' ",
-                    "'serve |> request |> query' ",
-                    "startup ",
-                    "'startup |> request' ",
+                    "serve.0 ",
+                    "'serve.0 |> request.0' ",
+                    "'serve.0 |> request.0 |> cache.0' ",
+                    "'serve.0 |> request.1' ",
+                    "'serve.0 |> request.1 |> query.0' ",
+                    "startup.0 ",
+                    "'startup.0 |> request.2' ",
                 ])
             );
             assert_eq!(
-                offered(&model, "spans", Some("'serve |> request |> q'")),
-                expected(&["'serve |> request |> query' "])
+                offered(&model, "spans", Some("'serve |> request.1 |> q'")),
+                expected(&["'serve.0 |> request.1 |> query.0' "])
             );
             // The line for no span is not a span to name.
             assert_eq!(offered(&model, "spans", Some("'<'")), Completion::None);
@@ -1131,11 +1235,12 @@ startup
 
         /// The messages of the events the filter keeps.
         fn shown(session: &Session) -> Vec<String> {
-            use crate::data::display::{Cache, Data};
-            let Data::Table(table) = Cache::new().render(&session.model, &session.state) else {
+            use crate::data::display::{Cache, DataKind};
+            let data = Cache::new().render(&session.model, &session.state);
+            let DataKind::Table(table) = data.kind else {
                 panic!("not a table");
             };
-            let message = table.headers.iter().position(|h| h == "message").unwrap();
+            let message = data.headers.iter().position(|h| h == "message").unwrap();
             table.rows.iter().map(|r| r[message].clone()).collect()
         }
 

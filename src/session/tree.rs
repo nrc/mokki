@@ -1,4 +1,7 @@
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    ops::Range,
+};
 
 use crate::{
     cmd::args::shown,
@@ -42,6 +45,33 @@ pub trait TreeSource: Send {
     /// Enter or space on `path`. `parent` says whether any other path listed
     /// is inside it, whether or not that is shown.
     fn pick(&mut self, path: &str, parent: bool, session: &mut Session, view: &dyn View);
+
+    /// Whether the paths are spans', which the spans view keeps its own tree
+    /// in step with; see [`SidebarController::span_fold`].
+    fn lists_spans(&self) -> bool {
+        false
+    }
+
+    /// What is drawn for `path`, whose last level is `last`, and the
+    /// characters of it in bold. The last level as it is, by default.
+    fn label(&self, _path: &str, last: &str) -> (String, Vec<Range<usize>>) {
+        (shown(last), Vec::new())
+    }
+}
+
+/// Which paths of a tree are collapsed and which one is selected: what a side
+/// bar of spans and the spans view hand each other to stay in step while both
+/// are shown. A span's path is made of ids, so is its own.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fold {
+    pub collapsed: HashSet<String>,
+    pub selected: Option<String>,
+}
+
+/// `path` and then each level above it, nearest first: where a selection
+/// goes in a tree which does not show `path` itself.
+pub fn and_above<'a>(path: &'a str, separator: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::successors(Some(path), move |p| Some(p.rsplit_once(separator)?.0))
 }
 
 /// A side bar which draws paths as a tree, one to a line, and moves a
@@ -68,6 +98,8 @@ pub struct TreeSidebar<S> {
     /// The line drawn for each of `paths`: the tree in front of it, the name it
     /// is shown by, and the mark after it of a path collapsed.
     lines: Vec<(String, String, &'static str)>,
+    /// The characters of each of `lines`' names drawn in bold.
+    bold: Vec<Vec<Range<usize>>>,
     /// The index into `paths` the keys are on.
     ///
     /// Kept beside the path it is on, so that a path arriving in front of it
@@ -86,6 +118,7 @@ impl<S: TreeSource> TreeSidebar<S> {
             paths: Vec::new(),
             parent: Vec::new(),
             lines: Vec::new(),
+            bold: Vec::new(),
             selected: 0,
             selected_path: None,
         }
@@ -129,11 +162,17 @@ impl<S: TreeSource> TreeSidebar<S> {
                     false => "",
                 },
             );
-        self.lines = lines(&self.paths, &parents(&self.paths, separator), separator)
+        let (lines, bold) = lines(&self.paths, &parents(&self.paths, separator), separator)
             .into_iter()
+            .zip(&self.paths)
             .zip(marks)
-            .map(|((tree, name), mark)| (tree, name, mark))
-            .collect();
+            .map(|(((tree, last), path), mark)| {
+                let (name, bold) = self.source.label(path, last);
+                ((tree, name, mark), bold)
+            })
+            .unzip();
+        self.lines = lines;
+        self.bold = bold;
 
         let index = self
             .selected_path
@@ -146,12 +185,19 @@ impl<S: TreeSource> TreeSidebar<S> {
     /// Show what is directly inside the selected path, and no deeper: what is
     /// inside those stays collapsed, to be opened a level at a time. A path
     /// shown already is left as it is.
+    ///
+    /// Spans are the exception: the spans view opens a span and nothing else,
+    /// leaving those inside it as they were, and the side bar of them has to
+    /// open the same to stay in step with it.
     fn expand(&mut self, view: &dyn View) {
         let Some(path) = self.paths.get(self.selected) else {
             return;
         };
         if !self.collapsed.remove(path) {
             return;
+        }
+        if self.source.lists_spans() {
+            return self.layout(view);
         }
         let Some(index) = self.all.iter().position(|p| p == path) else {
             return;
@@ -205,6 +251,21 @@ impl<S: TreeSource> SidebarController for TreeSidebar<S> {
         true
     }
 
+    /// The parts of the names the source asked for, after the tree in front
+    /// of them.
+    fn bold(&self) -> Vec<(usize, Range<usize>)> {
+        self.lines
+            .iter()
+            .zip(&self.bold)
+            .enumerate()
+            .flat_map(|(i, ((tree, _, _), bold))| {
+                let start = tree.chars().count();
+                bold.iter()
+                    .map(move |r| (i, start + r.start..start + r.end))
+            })
+            .collect()
+    }
+
     fn marked(&self) -> Vec<usize> {
         self.paths
             .iter()
@@ -249,6 +310,30 @@ impl<S: TreeSource> SidebarController for TreeSidebar<S> {
             _ => {}
         }
     }
+
+    fn span_fold(&self) -> Option<Fold> {
+        self.source.lists_spans().then(|| Fold {
+            collapsed: self.collapsed.clone(),
+            selected: self.selected_path.clone(),
+        })
+    }
+
+    /// The selection goes to the nearest level above the path where the path
+    /// itself is not listed -- one a prefix leaves out.
+    fn set_span_fold(&mut self, fold: &Fold, view: &dyn View) {
+        if !self.source.lists_spans() {
+            return;
+        }
+        self.collapsed = fold.collapsed.clone();
+        self.layout(view);
+        let separator = self.source.separator().unwrap_or_default();
+        let index = fold.selected.as_deref().and_then(|selected| {
+            and_above(selected, separator).find_map(|p| self.paths.iter().position(|q| q == p))
+        });
+        if let Some(index) = index {
+            self.select(index, view);
+        }
+    }
 }
 
 /// Every path, and every path above one: `a::b::c` lists `a` and `a::b` too,
@@ -287,14 +372,14 @@ fn parents(paths: &[String], separator: Option<&str>) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// The line drawn for each of `paths`: the tree in front of it, and the name
-/// it is shown by -- its last level, since the levels above it are the lines
+/// The line drawn for each of `paths`: the tree in front of it, and the
+/// level it is shown by -- its last, since the levels above it are the lines
 /// it hangs from, or the whole of it for a root.
-fn lines(
-    paths: &[String],
+fn lines<'a>(
+    paths: &'a [String],
     parents: &[Option<usize>],
     separator: Option<&str>,
-) -> Vec<(String, String)> {
+) -> Vec<(String, &'a str)> {
     // The last of its parent's children, which the lines down its side stop
     // at.
     let last: Vec<bool> = (0..paths.len())
@@ -304,7 +389,7 @@ fn lines(
     (0..paths.len())
         .map(|i| {
             let Some(parent) = parents[i] else {
-                return (String::new(), shown(&paths[i]));
+                return (String::new(), paths[i].as_str());
             };
             let mut tree = match last[i] {
                 true => "└─ ".to_owned(),
@@ -324,7 +409,7 @@ fn lines(
             // A path has a parent only by a separator, so there is one.
             let separator = separator.map_or(0, str::len);
             let name = &paths[i][paths[parent].len() + separator..];
-            (tree, shown(name))
+            (tree, name)
         })
         .collect()
 }
@@ -344,6 +429,8 @@ mod tests {
         paths: Vec<String>,
         separator: Option<&'static str>,
         picked: Picked,
+        /// Whether it says it lists spans.
+        spans: bool,
     }
 
     impl TreeSource for Fixed {
@@ -374,6 +461,10 @@ mod tests {
         fn pick(&mut self, path: &str, parent: bool, _: &mut Session, _: &dyn View) {
             self.picked.lock().unwrap().push((path.to_owned(), parent));
         }
+
+        fn lists_spans(&self) -> bool {
+            self.spans
+        }
     }
 
     /// A session showing a tree of `paths`, and what is picked from it.
@@ -390,6 +481,7 @@ mod tests {
             paths: strings(paths),
             separator,
             picked: Arc::clone(&picked),
+            spans: false,
         };
         session.show_sidebar(Box::new(TreeSidebar::new(source)), &view);
         (session, view, picked)
@@ -546,6 +638,7 @@ mod tests {
             paths: strings(TREE),
             separator: Some("::"),
             picked: Arc::default(),
+            spans: false,
         };
         session.show_sidebar(Box::new(TreeSidebar::new(source)), &view);
         assert_eq!(session.sidebar_text(), expanded);
@@ -564,5 +657,73 @@ mod tests {
         assert_eq!(session.sidebar_text(), "a\na::b");
         session.press_key(Key::Enter, &view);
         assert_eq!(*picked.lock().unwrap(), [("a".to_owned(), false)]);
+    }
+
+    /// A side bar of `TREE` which says it lists spans, as `navigate spans`'s
+    /// does.
+    fn spans_opened() -> (Session, Blind) {
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        let view = Blind::default();
+        let source = Fixed {
+            paths: strings(TREE),
+            separator: Some("::"),
+            picked: Arc::default(),
+            spans: true,
+        };
+        session.show_sidebar(Box::new(TreeSidebar::new(source)), &view);
+        (session, view)
+    }
+
+    fn fold(collapsed: &[&str], selected: Option<&str>) -> Fold {
+        Fold {
+            collapsed: collapsed.iter().map(|p| p.to_string()).collect(),
+            selected: selected.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_side_bar_of_spans_hands_over_and_takes_what_is_collapsed_and_selected() {
+        let (mut session, view) = spans_opened();
+        session.press_key(Key::Down, &view);
+        session.press_key(Key::Left, &view);
+        assert_eq!(
+            session.sidebar_span_fold(),
+            Some(fold(&["a::b"], Some("a::b")))
+        );
+
+        session.set_sidebar_span_fold(&fold(&["a"], Some("f")), &view);
+        assert_eq!(session.sidebar_text(), "a ▸\nf");
+        assert_eq!(selected(&session, &view), (1, "f".to_owned()));
+    }
+
+    #[test]
+    fn a_side_bar_of_spans_opens_a_span_as_it_was() {
+        // Leaving what is inside it open, as the spans view does: the two
+        // have to open a span the same to stay in step.
+        let (mut session, view) = spans_opened();
+        let expanded = session.sidebar_text();
+        session.press_key(Key::Left, &view);
+        session.press_key(Key::Right, &view);
+        assert_eq!(session.sidebar_text(), expanded);
+    }
+
+    #[test]
+    fn a_path_a_side_bar_of_spans_does_not_list_selects_the_nearest_level_above_it() {
+        // A prefix leaves spans out of the side bar which the spans view can
+        // still select.
+        let (mut session, view) = spans_opened();
+        session.set_sidebar_span_fold(&fold(&["a::b"], Some("a::b::c::z")), &view);
+        assert_eq!(selected(&session, &view), (1, "b".to_owned()));
+    }
+
+    #[test]
+    fn any_other_tree_keeps_to_itself() {
+        // Files and targets have nothing to do with the spans view.
+        let (mut session, view, _) = opened(TREE);
+        assert_eq!(session.sidebar_span_fold(), None);
+        let before = session.sidebar_text();
+        session.set_sidebar_span_fold(&fold(&["a"], Some("f")), &view);
+        assert_eq!(session.sidebar_text(), before);
+        assert_eq!(selected(&session, &view), (0, "a".to_owned()));
     }
 }

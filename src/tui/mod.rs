@@ -38,24 +38,26 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Constraint, Margin, Rect};
-use ratatui::style::Stylize;
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
 };
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::data::display::{self, Data};
+use crate::data::display::{self, Data, DataKind};
 use crate::session::{
     Key, KeyPress, Scroll, Selection, Session, SidebarOverflow, Status, View, ViewState, ViewWaker,
 };
 
 mod prompt;
 mod screen;
+mod span_tree;
 mod wrap;
 
 use prompt::{Action, Prompt};
 use screen::{Screen, panel_block, panel_title};
+use span_tree::SpanNav;
 use wrap::{Fitted, kept, truncate, wrap_lines};
 
 /// The columns left blank between one table column and the next.
@@ -81,6 +83,8 @@ fn scroll_label(offset: usize, visible: u16, total: usize) -> Option<String> {
 }
 
 /// How wide to draw each of a table's columns, in the width the panel has.
+/// The rows are any number of tables' under the one row of headings, which is
+/// how the spans view lines up the tables of all its spans.
 ///
 /// Every column asks for the widest thing in it, header included. When they do
 /// not all fit, no column is cut to less than the widest one which does: the
@@ -89,13 +93,13 @@ fn scroll_label(offset: usize, visible: u16, total: usize) -> Option<String> {
 ///
 /// A table too wide even then -- more columns than the panel has columns -- is
 /// left to the renderer, which cuts it off at the right edge.
-fn column_widths(table: &display::Table, width: u16) -> impl Iterator<Item = u16> {
-    let mut natural: Vec<u16> = table
-        .headers
-        .iter()
-        .map(|header| text_width(header))
-        .collect();
-    for row in &table.rows {
+fn column_widths<'a>(
+    headers: &[String],
+    rows: impl IntoIterator<Item = &'a Vec<String>>,
+    width: u16,
+) -> impl Iterator<Item = u16> {
+    let mut natural: Vec<u16> = headers.iter().map(|header| text_width(header)).collect();
+    for row in rows {
         // A row longer than the header row has no column to be drawn in, so
         // the cells past the end are not measured either.
         for (width, cell) in natural.iter_mut().zip(row) {
@@ -169,6 +173,17 @@ pub struct Tui {
     /// The first row of the main panel's table which is drawn: what the up and
     /// down keys move.
     scroll: usize,
+    /// What of the spans view's tree is open, and which span is selected: what
+    /// the arrows move in that view rather than [`Tui::scroll`]. Kept while the
+    /// events view is shown, so going back to the spans finds them as they
+    /// were left.
+    span_nav: SpanNav,
+    /// Which of the spans view's tree and a side bar of spans the last key
+    /// went to, for the other to follow; see [`Tui::sync_spans`].
+    spans_moved: Option<SpansMoved>,
+    /// Whether the spans view's tree and a side bar of spans were both shown,
+    /// and so in step, after the last event.
+    spans_synced: bool,
     /// How many rows of the table the last frame had room for, the header's
     /// row not counted.
     ///
@@ -249,9 +264,9 @@ impl Shown {
     /// How many rows the main panel has to show, which is none unless it is
     /// showing a table.
     fn rows(&self) -> usize {
-        match &self.content {
-            Data::Table(table) => table.rows.len(),
-            Data::None => 0,
+        match &self.content.kind {
+            DataKind::Table(table) => table.rows.len(),
+            _ => 0,
         }
     }
 
@@ -379,6 +394,9 @@ impl Tui {
             // the one a user who has not asked for anything else wants.
             focus: Focus::Input,
             scroll: 0,
+            span_nav: SpanNav::default(),
+            spans_moved: None,
+            spans_synced: false,
             scroll_side: Cell::new(None),
             sidebar_selection: RefCell::new(None),
             side_extent: Cell::new((0, 0)),
@@ -620,8 +638,13 @@ impl Tui {
 
     /// Draw whatever the session has rendered into the main panel.
     fn draw_main(&self, frame: &mut Frame, area: Rect, content: &Data) {
-        match content {
-            Data::Table(table) if !table.rows.is_empty() => self.draw_table(frame, area, table),
+        match &content.kind {
+            DataKind::Table(table) if !table.rows.is_empty() => {
+                self.draw_table(frame, area, &content.headers, table)
+            }
+            DataKind::Tree(tree) if !tree.is_empty() => {
+                self.draw_tree(frame, area, &content.headers, tree)
+            }
             // A table with no rows is drawn as an empty panel rather than as
             // its headings over nothing: the headings say which columns are
             // on show, which over no rows reads as a table still loading.
@@ -642,7 +665,13 @@ impl Tui {
 
     /// Draw a table, with its header held still above the rows the scroll has
     /// reached, and both marks of where in it those rows are.
-    fn draw_table(&self, frame: &mut Frame, area: Rect, table: &display::Table) {
+    fn draw_table(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        headers: &[String],
+        table: &display::Table,
+    ) {
         let block = self.main_block();
         let inner = block.inner(area);
         // One row of the panel goes to the header, which is drawn in place of
@@ -665,21 +694,14 @@ impl Tui {
         let page = usize::from(visible).max(1);
         let offset = self.scroll.min(total.saturating_sub(page));
 
-        // Which rows are on show, in the bottom border: the bar beside them
-        // says how far down the table they are, and this says which they are
-        // and how many there are in all.
-        let block = match scroll_label(offset, visible, total) {
-            Some(label) => block.title_bottom(Line::from(label).right_aligned()),
-            None => block,
-        };
-        frame.render_widget(block, area);
+        frame.render_widget(labelled(block, offset, visible, total), area);
 
         if inner.is_empty() {
             return;
         }
 
-        let widths = column_widths(table, inner.width).map(Constraint::Length);
-        let header = Row::new(table.headers.iter().map(String::as_str)).bold();
+        let widths = column_widths(headers, &table.rows, inner.width).map(Constraint::Length);
+        let header = Row::new(headers.iter().map(String::as_str)).bold();
         let rows = table.rows.iter().enumerate().map(|(i, row)| {
             let found = table.found.get(i).map_or(&[][..], Vec::as_slice);
             Row::new(
@@ -697,23 +719,115 @@ impl Tui {
             inner,
             &mut state,
         );
+        draw_scrollbar(frame, area, offset, visible, total);
+    }
 
-        // Only when there is something to scroll: a bar which fills its whole
-        // track says nothing, and would draw a track down a panel which is
-        // showing everything it has.
-        if total > usize::from(visible) {
-            // Drawn into the right border, inset a row at each end so that the
-            // corners and the label along the bottom are left alone.
-            let mut state = ScrollbarState::new(total)
-                .position(offset)
-                .viewport_content_length(usize::from(visible));
-            frame.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .begin_symbol(None)
-                    .end_symbol(None),
-                area.inner(Margin::new(0, 1)),
-                &mut state,
-            );
+    /// Draw the spans view: the spans on show as a tree down a column of
+    /// their own on the left, headed as the `span` column, each in a row of what it has for the
+    /// other columns, under headings held at the top as a table's are.
+    ///
+    /// The columns are sized to every row in the tree, the events' included,
+    /// rather than to the rows on show, so that they hold still as the tree is
+    /// walked.
+    fn draw_tree(&self, frame: &mut Frame, area: Rect, headers: &[String], tree: &display::Tree) {
+        let block = self.main_block();
+        let inner = block.inner(area);
+        let visible = inner.height.saturating_sub(1);
+        self.body_height.set(visible);
+
+        let lines = self.span_nav.lines(tree);
+        let total = lines.len();
+        let selected = self.span_nav.selected(&lines);
+        // The selection is kept in the middle of the panel and the panel kept
+        // full, as the side panel keeps its own.
+        let offset = selected
+            .saturating_sub(usize::from(visible) / 2)
+            .min(total.saturating_sub(usize::from(visible)));
+        frame.render_widget(labelled(block, offset, visible, total), area);
+
+        if inner.is_empty() {
+            return;
+        }
+
+        let tree_width = lines
+            .iter()
+            .map(|l| text_width(&l.cell))
+            .chain([text_width(&tree.heading)])
+            .max()
+            .unwrap_or(0);
+        let rest = inner
+            .width
+            .saturating_sub(tree_width.saturating_add(COLUMN_GAP));
+        let widths = std::iter::once(tree_width)
+            .chain(column_widths(headers, tree.rows(), rest))
+            .map(Constraint::Length);
+        let header = Row::new(
+            std::iter::once(tree.heading.as_str()).chain(headers.iter().map(String::as_str)),
+        )
+        .bold();
+        // An event's cells are counted from the first column after the tree's,
+        // as its table's search marks are.
+        let rows = lines.iter().map(|line| {
+            let found = line.found();
+            Row::new(
+                std::iter::once(Text::from(line.cell.as_str())).chain(
+                    line.row()
+                        .iter()
+                        .enumerate()
+                        .map(|(column, cell)| found_cell(cell, column, found)),
+                ),
+            )
+        });
+
+        let mut state = TableState::new()
+            .with_offset(offset)
+            .with_selected(Some(selected));
+        frame.render_stateful_widget(
+            Table::new(rows, widths)
+                .header(header)
+                .column_spacing(COLUMN_GAP)
+                .row_highlight_style(Style::new().reversed()),
+            inner,
+            &mut state,
+        );
+        draw_scrollbar(frame, area, offset, visible, total);
+    }
+
+    /// Hand a key to the spans view's tree: up and down move through it;
+    /// right, space and enter step the span on through collapsed, its spans
+    /// and its events, and left steps it back, with shift the spans inside
+    /// it as well -- and they move the window, past the deepest level or back
+    /// up from the top.
+    fn tree_key(&mut self, key: KeyEvent, tree: &display::Tree) {
+        let all = key.modifiers.contains(KeyModifiers::SHIFT);
+        self.spans_moved = Some(SpansMoved::Tree);
+        let page = self.body_height.get();
+        let mut shift = None;
+        match key.code {
+            KeyCode::Up => self.span_nav.step(tree, Scroll::Up, page),
+            KeyCode::Down => self.span_nav.step(tree, Scroll::Down, page),
+            KeyCode::PageUp => self.span_nav.step(tree, Scroll::PageUp, page),
+            KeyCode::PageDown => self.span_nav.step(tree, Scroll::PageDown, page),
+            KeyCode::Left => shift = self.span_nav.collapse(tree, all),
+            KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => {
+                shift = self.span_nav.expand(tree, all)
+            }
+            _ => {}
+        }
+        // Run as a line, as a side bar's pick is: the window is the filter's,
+        // and moving it is a frame in the history like any other filter.
+        if let Some(shift) = shift {
+            let mut session = self.session();
+            let line = shift.line(tree, session.state.filter.clone());
+            session.handle_input(&line, self);
+        }
+    }
+
+    /// The spans view's tree, when that is what the main panel shows.
+    fn shown_tree(&self) -> Option<Arc<display::Tree>> {
+        match &self.shown.borrow().content.kind {
+            DataKind::Tree(tree) => Some(Arc::clone(tree)),
+            _ => None,
         }
     }
 
@@ -762,6 +876,14 @@ impl Tui {
         match event {
             // Terminals which report key repeats and releases would otherwise
             // type each key more than once.
+            // Asked for every key, a terminal sends shift and the locks on
+            // their own too: those are held for another key, not pressed, so
+            // must not end a cycle or move a tree the way a key does.
+            Event::Key(KeyEvent {
+                code:
+                    KeyCode::Modifier(_) | KeyCode::CapsLock | KeyCode::NumLock | KeyCode::ScrollLock,
+                ..
+            }) => {}
             Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
             Event::Paste(text) => self.prompt.take_paste(&text),
             _ => {}
@@ -781,6 +903,7 @@ impl Tui {
         // focus back from every key after it.
         let opened_sidebar = session.take_sidebar_opened();
         let new_sidebar = session.take_sidebar_new();
+        let main_focused = session.take_main_focused();
         drop(session);
         self.history = history;
 
@@ -805,6 +928,46 @@ impl Tui {
             // under it, and esc hands them back to the command input.
             self.focus = Focus::Side;
         }
+        if main_focused {
+            self.focus = Focus::Main;
+        }
+
+        self.sync_spans(new_sidebar);
+    }
+
+    /// Keep the spans view's tree and a side bar of spans in step while both
+    /// are shown: what one collapses, the other does, and the selection moves
+    /// in both.
+    ///
+    /// The one a key went to leads. With no key to either -- a line was run
+    /// -- a side bar which has just opened takes the tree's, and otherwise
+    /// the tree follows the side bar, which is the one of the two listing
+    /// every span.
+    fn sync_spans(&mut self, new_sidebar: bool) {
+        let moved = self.spans_moved.take();
+        let Some(tree) = self.shown_tree() else {
+            self.spans_synced = false;
+            return;
+        };
+        let session = self.session.lock().expect("session lock poisoned");
+        let Some(fold) = session.sidebar_span_fold() else {
+            self.spans_synced = false;
+            return;
+        };
+        drop(session);
+        let joined = !self.spans_synced;
+        self.spans_synced = true;
+        match moved {
+            Some(SpansMoved::Tree) => {}
+            Some(SpansMoved::Side) => return self.span_nav.follow(&tree, &fold),
+            None if joined && new_sidebar => {}
+            None => return self.span_nav.follow(&tree, &fold),
+        }
+        let fold = self.span_nav.fold(&tree);
+        let mut session = self.session.lock().expect("session lock poisoned");
+        session.set_sidebar_span_fold(&fold, self);
+        // The side bar's text has changed under what was taken to draw.
+        self.invalidate(session.view_state());
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -862,6 +1025,7 @@ impl Tui {
         // never sees it and cannot keep the user in there.
         if self.focus == Focus::Side && key.code != KeyCode::Esc {
             if let Some(press) = key_press(key) {
+                self.spans_moved = Some(SpansMoved::Side);
                 self.session().press(press, self);
             }
             return;
@@ -892,6 +1056,7 @@ impl Tui {
         match self.focus {
             Focus::Input => self.handle_prompt_key(key),
             Focus::Main => match key.code {
+                _ if let Some(tree) = self.shown_tree() => self.tree_key(key, &tree),
                 KeyCode::Up => self.scroll_main(Scroll::Up),
                 KeyCode::Down => self.scroll_main(Scroll::Down),
                 KeyCode::PageUp => self.scroll_main(Scroll::PageUp),
@@ -903,6 +1068,15 @@ impl Tui {
             Focus::Side => {}
         }
     }
+}
+
+/// The two trees of spans a key can move; see [`Tui::sync_spans`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SpansMoved {
+    /// The spans view's, in the main panel.
+    Tree,
+    /// A side bar of spans.
+    Side,
 }
 
 /// The status bar's last line: the message, cut short to fit and followed by
@@ -921,6 +1095,39 @@ fn message_line(status: &Status, width: u16) -> String {
     // alone at a width of nothing, and the pointer is kept whatever it costs.
     let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
     format!("{}{continued}", truncate(&line, room))
+}
+
+/// The main panel's block with which rows are on show along its bottom: the
+/// scrollbar beside them says how far down they are, and this says which
+/// they are and how many there are in all.
+fn labelled(block: Block<'static>, offset: usize, visible: u16, total: usize) -> Block<'static> {
+    match scroll_label(offset, visible, total) {
+        Some(label) => block.title_bottom(Line::from(label).right_aligned()),
+        None => block,
+    }
+}
+
+/// The main panel's scrollbar, drawn into its right border and inset a row at
+/// each end so that the corners and the label along the bottom are left
+/// alone.
+///
+/// Only when there is something to scroll: a bar which fills its whole track
+/// says nothing, and would draw a track down a panel which is showing
+/// everything it has.
+fn draw_scrollbar(frame: &mut Frame, area: Rect, offset: usize, visible: u16, total: usize) {
+    if total <= usize::from(visible) {
+        return;
+    }
+    let mut state = ScrollbarState::new(total)
+        .position(offset)
+        .viewport_content_length(usize::from(visible));
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None),
+        area.inner(Margin::new(0, 1)),
+        &mut state,
+    );
 }
 
 /// Where a panel's first row is after one step of `by`, from `offset`.
@@ -1131,11 +1338,21 @@ impl View for Tui {
         // speaks it says so when asked. One which does not is left as it is --
         // the focus keys are then the only thing missing, which is no reason
         // not to start.
+        //
+        // Every key is asked for as an escape code, since a key which types
+        // text is otherwise sent as its text and shift is lost from it -- and
+        // shift and space is what steps the spans inside a span along with it.
+        // The alternate keys come with them, so that shift and a letter still
+        // types the capital rather than the letter with shift held.
         let enhanced = supports_keyboard_enhancement().unwrap_or(false);
         if enhanced
             && let Err(e) = execute!(
                 io::stdout(),
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                )
             )
         {
             let _ = execute!(io::stdout(), DisableBracketedPaste);
@@ -1165,6 +1382,7 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::ModifierKeyCode;
     use ratatui::layout::Position;
     use ratatui::style::Modifier;
 
@@ -1399,25 +1617,29 @@ mod tests {
 
     /// A table to draw, from headers and rows written out as strings.
     fn table(headers: &[&str], rows: &[&[&str]]) -> Data {
-        Data::Table(Arc::new(display::Table {
+        Data {
             headers: headers.iter().map(|h| (*h).to_owned()).collect(),
-            rows: rows
-                .iter()
-                .map(|row| row.iter().map(|c| (*c).to_owned()).collect())
-                .collect(),
-            found: Vec::new(),
-        }))
+            kind: DataKind::Table(Arc::new(display::Table {
+                rows: rows
+                    .iter()
+                    .map(|row| row.iter().map(|c| (*c).to_owned()).collect())
+                    .collect(),
+                found: Vec::new(),
+            })),
+        }
     }
 
     /// A table of `count` rows, numbered so that a test can tell which of them
     /// the panel is showing.
     fn numbered(count: usize) -> Data {
         let rows: Vec<Vec<String>> = (0..count).map(|i| vec![format!("row{i}")]).collect();
-        Data::Table(Arc::new(display::Table {
+        Data {
             headers: vec!["head".to_owned()],
-            rows,
-            found: Vec::new(),
-        }))
+            kind: DataKind::Table(Arc::new(display::Table {
+                rows,
+                found: Vec::new(),
+            })),
+        }
     }
 
     /// Put a table in the main panel, and tell the view, as a command would.
@@ -1565,8 +1787,12 @@ mod tests {
     }
 
     /// Type each line and press enter, as a user filling the history does.
+    ///
+    /// At the prompt, which a user gets back to before typing: a line can
+    /// move the focus away from it -- `view` to the main panel.
     fn run_lines(tui: &mut Tui, lines: &[&str]) {
         for line in lines {
+            tui.focus = Focus::Input;
             type_str(tui, line);
             tui.handle_event(press(KeyCode::Enter));
         }
@@ -1841,6 +2067,22 @@ mod tests {
         tui.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Char('a'),
             KeyModifiers::ALT,
+        )));
+
+        assert_eq!(tui.prompt.input, "exit");
+        assert!(tui.prompt.cycle.is_some());
+    }
+
+    #[test]
+    fn a_modifier_pressed_on_its_own_does_not_end_a_cycle() {
+        // Every key is asked for as an escape code, so shift arrives alone
+        // as the user reaches for the key it is held for.
+        let mut tui = tui();
+        tui.prompt
+            .complete_with(suggestions(&["", "exit", "export"]));
+        tui.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+            KeyModifiers::SHIFT,
         )));
 
         assert_eq!(tui.prompt.input, "exit");
@@ -2330,15 +2572,17 @@ mod tests {
         // Every place in a row, each in the column it was found in, and a cell
         // cut short by its column keeps what is left of a mark.
         let (tui, session) = bound();
-        let content = Data::Table(Arc::new(display::Table {
+        let content = Data {
             headers: vec!["h".to_owned(), "message".to_owned()],
-            rows: vec![
-                vec!["x".to_owned(), "ab and ab".to_owned()],
-                vec!["ab".to_owned(), "none".to_owned()],
-                vec!["x".to_owned(), "plain".to_owned()],
-            ],
-            found: vec![vec![(1, 0..2), (1, 7..9)], vec![(0, 0..2)], Vec::new()],
-        }));
+            kind: DataKind::Table(Arc::new(display::Table {
+                rows: vec![
+                    vec!["x".to_owned(), "ab and ab".to_owned()],
+                    vec!["ab".to_owned(), "none".to_owned()],
+                    vec!["x".to_owned(), "plain".to_owned()],
+                ],
+                found: vec![vec![(1, 0..2), (1, 7..9)], vec![(0, 0..2)], Vec::new()],
+            })),
+        };
         show_content(&tui, &session, content);
 
         // The header is bold whatever was searched for, and the row with
@@ -2352,11 +2596,13 @@ mod tests {
         // A row is a line tall, so the text after the break would be run on
         // to the end of the first line if it were drawn at all.
         let (tui, session) = bound();
-        let content = Data::Table(Arc::new(display::Table {
+        let content = Data {
             headers: vec!["message".to_owned()],
-            rows: vec![vec!["ab\nafter".to_owned()]],
-            found: vec![vec![(0, 0..2)]],
-        }));
+            kind: DataKind::Table(Arc::new(display::Table {
+                rows: vec![vec!["ab\nafter".to_owned()]],
+                found: vec![vec![(0, 0..2)]],
+            })),
+        };
         show_content(&tui, &session, content);
 
         let screen = drawn(&tui, 60, 20);
@@ -2782,6 +3028,269 @@ mod tests {
         assert!(drawn.contains("two"), "{drawn}");
     }
 
+    /// Lines of tracing's JSON with an event in each of `paths` of span
+    /// names, root first, each span carrying the field `n`.
+    fn span_lines(paths: &[&[&str]]) -> Vec<String> {
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let spans: Vec<String> = path
+                    .iter()
+                    .enumerate()
+                    .map(|(n, name)| format!(r#"{{"name":"{name}","n":{n}}}"#))
+                    .collect();
+                format!(
+                    r#"{{"timestamp":"2026-08-24T07:04:38.{i:06}Z","level":"INFO","fields":{{"message":"m"}},"spans":[{}]}}"#,
+                    spans.join(",")
+                )
+            })
+            .collect()
+    }
+
+    /// The spans view of a model of [`span_lines`], with `columns` on show.
+    fn spans(columns: Vec<crate::cmd::Column>, paths: &[&[&str]]) -> Data {
+        let lines = span_lines(paths);
+        let state = State {
+            columns,
+            view: crate::session::ViewMode::Spans,
+            ..State::default()
+        };
+        display::Cache::new().render(&Model::from_lines(lines), &state)
+    }
+
+    #[test]
+    fn the_spans_view_draws_its_tree_in_a_column_headed_span_on_the_left() {
+        // The span's own cells fill the columns it has a value for; the
+        // message is an event's, so its column is left empty.
+        let (tui, session) = bound();
+        let columns = vec![
+            crate::cmd::Column::Message,
+            crate::cmd::Column::Field("n".to_owned()),
+        ];
+        show_content(&tui, &session, spans(columns, &[&["outer", "inner"]]));
+
+        let panel = main_panel(&tui, 60, 20);
+        let gap = " ".repeat(usize::from(COLUMN_GAP));
+        // As wide as its widest line, and as the message column's heading,
+        // there being no message in any span's row. The heading is the
+        // `span` column's, with its arrow: the default sort is by it.
+        let tree = "└─ inner ▸".chars().count();
+        let blank = |text: &str| " ".repeat(tree - text.chars().count());
+        let message = " ".repeat("message".len());
+        assert_eq!(
+            panel[0],
+            format!("span ▲{}{gap}message{gap}field(n)", blank("span ▲"))
+        );
+        assert_eq!(
+            panel[1],
+            format!("outer ▾{}{gap}{message}{gap}0", blank("outer ▾"))
+        );
+        assert_eq!(panel[2], format!("└─ inner ▸{gap}{message}{gap}1"));
+    }
+
+    #[test]
+    fn the_tree_column_is_at_least_as_wide_as_its_heading() {
+        // Spans with names shorter than `span ▼` would otherwise cut the
+        // heading short.
+        let (tui, session) = bound();
+        let mut data = spans(vec![crate::cmd::Column::Message], &[&["a"]]);
+        let DataKind::Tree(tree) = &mut data.kind else {
+            panic!("not a tree");
+        };
+        Arc::make_mut(tree).heading = "span ▼".to_owned();
+        show_content(&tui, &session, data);
+
+        let panel = main_panel(&tui, 60, 20);
+        let gap = " ".repeat(usize::from(COLUMN_GAP));
+        assert_eq!(panel[0], format!("span ▼{gap}message"));
+    }
+
+    #[test]
+    fn the_arrows_walk_the_spans_view_while_the_main_panel_has_the_focus() {
+        let model = Model::from_lines(span_lines(&[&["a", "b", "c", "d"], &["x"]]));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans"]);
+        // The tree's cell of the selected row: the row is selected whole.
+        let selected = |tui: &Tui| {
+            let row = selected(tui, 60, 20);
+            row.trim().split("  ").next().unwrap().to_owned()
+        };
+        let window = || {
+            let session = session.lock().unwrap();
+            session.state.filter.as_ref().and_then(|f| f.span_window())
+        };
+
+        drawn(&tui, 60, 20);
+        assert_eq!(selected(&tui), "a ▾");
+        tui.focus = Focus::Input;
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(selected(&tui), "a ▾", "the prompt has the focus");
+
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(selected(&tui), "└─ c ▸");
+        // Opening the deepest level moves the window down a level, in the
+        // filter: straight away, since `c` has no events of its own to show
+        // where it is.
+        tui.handle_event(press(KeyCode::Right));
+        assert_eq!(window().as_deref(), Some("a.0"));
+        let panel = main_panel(&tui, 60, 20);
+        assert!(panel[1].starts_with("b "), "{panel:?}");
+        assert_eq!(selected(&tui), "└─ c");
+
+        // And back up: `b` is open, so it closes first.
+        tui.handle_event(press(KeyCode::Up));
+        tui.handle_event(press(KeyCode::Left));
+        tui.handle_event(press(KeyCode::Left));
+        assert_eq!(window(), None);
+        assert!(main_panel(&tui, 60, 20)[1].starts_with("a "));
+    }
+
+    #[test]
+    fn space_and_enter_open_a_span_to_its_events_under_its_row() {
+        let model = Model::from_lines(span_lines(&[&["a"], &["a", "b"]]));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans"]);
+        tui.focus = Focus::Main;
+
+        // The event's row is drawn as in the events view, under no heading
+        // of its own, with the tree carried on down beside it to `b`.
+        tui.handle_event(press(KeyCode::Char(' ')));
+        assert_eq!(
+            main_panel(&tui, 60, 20)[1..4],
+            [
+                "a       07:04:38.000000-000001",
+                "│       07:04:38.000000         m        info",
+                "└─ b ▸  07:04:38.000001",
+            ]
+        );
+
+        tui.handle_event(press(KeyCode::Enter));
+        assert_eq!(
+            main_panel(&tui, 60, 20)[1..3],
+            ["a ▸     07:04:38.000000-000001", ""]
+        );
+
+        // With shift, `b` goes the same way as `a`: round to its events.
+        let shifted = |code| Event::Key(KeyEvent::new(code, KeyModifiers::SHIFT));
+        tui.handle_event(shifted(KeyCode::Char(' ')));
+        tui.handle_event(shifted(KeyCode::Enter));
+        let panel = main_panel(&tui, 60, 20);
+        assert_eq!(panel[3], "└─ b    07:04:38.000001");
+        assert_eq!(panel[4], "        07:04:38.000001         m        info");
+
+        // Right is space again, and left the same steps backwards.
+        tui.handle_event(shifted(KeyCode::Left));
+        assert_eq!(
+            main_panel(&tui, 60, 20)[1..4],
+            [
+                "a ▾     07:04:38.000000-000001",
+                "└─ b ▸  07:04:38.000001",
+                "",
+            ]
+        );
+        tui.handle_event(shifted(KeyCode::Right));
+        assert_eq!(main_panel(&tui, 60, 20), panel);
+        tui.handle_event(press(KeyCode::Left));
+        tui.handle_event(press(KeyCode::Right));
+        assert_eq!(main_panel(&tui, 60, 20), panel);
+    }
+
+    #[test]
+    fn view_hands_the_focus_to_the_main_panel() {
+        // From the side bar too: what the main panel is has just changed,
+        // and its keys are the ones which move through it.
+        let model = Model::from_lines(span_lines(&[&["a", "b"]]));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans"]);
+        assert_eq!(tui.focus, Focus::Main);
+        run_lines(&mut tui, &["navigate spans"]);
+        assert_eq!(tui.focus, Focus::Side);
+        run_lines(&mut tui, &["view events"]);
+        assert_eq!(tui.focus, Focus::Main);
+        // A line which fails leaves it at the prompt.
+        run_lines(&mut tui, &["view nonesuch"]);
+        assert_eq!(tui.focus, Focus::Input);
+    }
+
+    #[test]
+    fn the_spans_view_and_a_side_bar_of_spans_move_together() {
+        let model = Model::from_lines(span_lines(&[&["a", "b", "c"], &["x", "y"]]));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans"]);
+        let tree_fold = |tui: &Tui| tui.span_nav.fold(&tui.shown_tree().unwrap());
+        let side_fold = || session.lock().unwrap().sidebar_span_fold().unwrap();
+
+        // Something collapsed in the tree before the side bar opens: the
+        // side bar opens on the tree's, rather than the tree losing it.
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Left));
+        tui.focus = Focus::Input;
+        run_lines(&mut tui, &["navigate spans"]);
+        assert_eq!(tui.focus, Focus::Side);
+        assert_eq!(side_fold(), tree_fold(&tui));
+        assert_eq!(side_fold().selected.as_deref(), Some("a.0 |> b.0"));
+        assert!(
+            side_panel(&tui, 60, 20)
+                .iter()
+                .any(|l| l.trim() == "└─ b ▸")
+        );
+
+        // The side bar's keys move the tree.
+        tui.handle_event(press(KeyCode::Right));
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(
+            tree_fold(&tui).selected.as_deref(),
+            Some("a.0 |> b.0 |> c.0")
+        );
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Left));
+        assert_eq!(tree_fold(&tui), side_fold());
+        assert_eq!(tree_fold(&tui).selected.as_deref(), Some("x.0"));
+
+        // And the tree's move the side bar.
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Up));
+        tui.handle_event(press(KeyCode::Left));
+        assert_eq!(side_fold(), tree_fold(&tui));
+        assert_eq!(side_fold().selected.as_deref(), Some("a.0 |> b.0 |> c.0"));
+        assert!(side_fold().collapsed.contains("x.0"));
+    }
+
+    #[test]
+    fn a_side_bar_of_anything_but_spans_is_left_alone_by_the_spans_view() {
+        let model = Model::from_lines(span_lines(&[&["a", "b"]]));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans", "navigate targets"]);
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Left));
+        assert!(!tui.spans_synced);
+        assert_eq!(session.lock().unwrap().sidebar_span_fold(), None);
+    }
+
+    #[test]
+    fn a_spans_view_with_nothing_on_show_draws_no_headings() {
+        // As a table with no rows does not: the headings over nothing read as
+        // a view still loading, and the status bar says why it is empty.
+        let (tui, session) = bound();
+        let mut empty = spans(vec![crate::cmd::Column::Message], &[&["a"]]);
+        let DataKind::Tree(tree) = &mut empty.kind else {
+            unreachable!("`spans` builds a tree")
+        };
+        Arc::get_mut(tree).unwrap().root.children.clear();
+        show_content(&tui, &session, empty);
+
+        assert!(!drawn(&tui, 60, 20).contains("message"));
+    }
+
     #[test]
     fn a_new_tui_shows_the_session_as_it_stands() {
         // The first frame is drawn before any event, so waiting for an
@@ -2800,10 +3309,11 @@ mod tests {
     /// The widths `column_widths` gives a table written out as strings, in the
     /// width the panel has inside its border.
     fn widths(headers: &[&str], rows: &[&[&str]], width: u16) -> Vec<u16> {
-        let Data::Table(table) = table(headers, rows) else {
+        let data = table(headers, rows);
+        let DataKind::Table(table) = &data.kind else {
             unreachable!("`table` builds a table")
         };
-        column_widths(&table, width).collect()
+        column_widths(&data.headers, &table.rows, width).collect()
     }
 
     #[test]
@@ -3050,7 +3560,7 @@ mod tests {
         // Nothing to scroll and nothing to count, for a table with no rows in
         // it and for the panels which are not tables at all.
         let (tui, session) = bound();
-        for content in [table(&["head"], &[]), Data::None] {
+        for content in [table(&["head"], &[]), Data::default()] {
             show_content(&tui, &session, content);
             let drawn = drawn(&tui, 40, 20);
             assert!(!drawn.contains(THUMB), "{drawn}");

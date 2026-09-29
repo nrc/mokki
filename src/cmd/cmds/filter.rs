@@ -91,6 +91,8 @@ Starting the predicate with `&=` or `|=` adds it to the filter already set rathe
 
 `span` is compared as the span's path: the names of the spans it is inside and its own, joined by ` |> ` -- `span == 'serve |> request'`. A name on its own is a span inside no other; `span >>< request` finds a span by its name wherever it is, and `span >>> serve` a span and everything inside it.
 
+In the spans view, a field an event does not carry is read from the nearest span it is inside which does, so `field(method)` keeps every event inside a span with a `method`. A filter which uses a field also leaves out the spans it finds nothing in: a span is kept where it passes the filter itself -- read by its path, its time, and its fields and those of the spans it is inside -- or where something inside it does.
+
 ",
                 available_columns!()
             ),

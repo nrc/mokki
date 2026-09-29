@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeSet, HashMap, hash_map::Entry},
     ops::Range,
 };
 
@@ -24,19 +24,23 @@ impl Command {
         Command {
             name: "fields",
             aliases: &[],
-            help: "List available custom fields.
+            help: "List available custom fields: those the events carry and those the spans carry, once each.
 
-by event: list the fields in groups, one for each set of fields some kind of event carries, under the messages of the events which carry it. Events with the same message and the same fields are one kind. `event` may be shortened to any prefix of it, but `by` may not, and neither may be quoted: `'by'` is a filter. It may come before or after the filter.
+by event: list the fields the events carry in groups, one for each set of fields some kind of event carries, under the messages of the events which carry it. Events with the same message and the same fields are one kind.
 
-Each message gives its group an id, drawn in bold: its first four letters and digits, or fewer if something else comes first. An id more than one group has, and the id of a group of events with no message, is told apart by a number after it -- `foo.1`, `foo.2`, or `.1` for no message -- and shown whole, in brackets after the message. A group's messages with the same id are shown as the first of them, and `...` under it.
+by span: list the fields the spans carry in groups drawn as a tree, as `by event` does the events': one group for each set of fields some spans in the same group of the level above carry, under the names of those spans, with the groups of the spans inside them under it.
 
-FILTER: list only the fields whose names contain this text. By event, a group whose messages contain it is listed with all its fields, and an id with a number -- `foo.2`, unquoted -- lists only the group it is the id of. `foo.0` lists every group with the id `foo`, numbered or not. Any other filter with a dot in it has to be quoted.
+`event` and `span` may be shortened to any prefix of them, or written in the plural, but `by` may not, and none of them may be quoted: `'by'` is a filter. `by event` or `by span` may come before or after the filter.
+
+Each message or span name gives its group an id, drawn in bold: its first four letters and digits, or fewer if something else comes first. An id more than one group has, and the id of a group of events with no message, is told apart by a number after it -- `foo.1`, `foo.2`, or `.1` for no message -- and shown whole, in brackets after the message or name. A group's messages or names with the same id are shown as the first of them, and `...` under it.
+
+FILTER: list only the fields whose names contain this text. By event or by span, a group whose messages or names contain it is listed with all its fields, and an id with a number -- `foo.2`, unquoted -- lists only the group it is the id of. `foo.0` lists every group with the id `foo`, numbered or not. By span, the groups a listed group is inside are listed too, with none of their fields. Any other filter with a dot in it has to be quoted.
 
 The displayed list of names are the legal inputs to the `field` helper, and by event, the ids are the legal inputs to the `group` helper: `foo` or `foo.2`, but not `foo.0`.
 
-Up and down move through the list, and enter or space adds the selected field to the filter as `field(NAME)`, or takes it out again. By event, up and down move from group to group, right moves into the fields of the selected group and left out again, and up and down go round the fields of the group they are in. A group is added to the filter as all of its fields, or taken out once all of them are in it. The fields in the filter are ORed together, and ANDed with the rest of the filter. The ones already in it are shown in bold, and so is a group all of whose fields are.
+Up and down move through the list, and enter or space adds the selected field to the filter as `field(NAME)`, or takes it out again. By event or by span, up and down move from group to group, right moves into the fields of the selected one and left out again, and up and down go round the fields of the one they are in. A group is added to the filter as all of its fields, or taken out once all of them are in it. The fields in the filter are ORed together, and ANDed with the rest of the filter. The ones already in it are shown in bold, and so is a group all of whose fields are.
 ",
-            signature: "fields [by event]? [FILTER]?",
+            signature: "fields [by event|span]? [FILTER]?",
             historic: false,
             state: None,
             shorthand: crate::cmd::Shorthand::default(),
@@ -46,15 +50,42 @@ Up and down move through the list, and enter or space adds the selected field to
     }
 }
 
-/// The word which starts `by event`, which has to be typed whole, and can
-/// only be followed by [`EVENT`]: quoted, it is a filter.
-const BY: &str = "by";
-/// The word after [`BY`], which any prefix of will do for.
-const EVENT: &str = "event";
+/// What `fields` lists the fields by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum By {
+    /// Nothing: every field, an event's or a span's, once each.
+    All,
+    Event,
+    Span,
+}
 
-/// The name of an argument, or nothing but the shape of one: `event` after
-/// `by`, if that is how the argument starts, and the placeholder for the
-/// filter in an empty first place.
+/// The word which starts `by event` or `by span`, which has to be typed
+/// whole, and can only be followed by [`EVENT`] or [`SPAN`]: quoted, it is a
+/// filter.
+const BY: &str = "by";
+/// The words after [`BY`], which any prefix of will do for.
+const EVENT: &str = "event";
+const SPAN: &str = "span";
+
+/// Whether `word` is `whole` shortened, or in the plural: `by spans` reads
+/// as naturally as `by span`.
+fn spells(whole: &str, word: &str) -> bool {
+    format!("{whole}s").starts_with(word)
+}
+
+/// What `word` after [`BY`] lists the fields by, if it is one of the words
+/// which can go there.
+fn by_word(word: &str) -> Option<By> {
+    match word {
+        _ if spells(EVENT, word) => Some(By::Event),
+        _ if spells(SPAN, word) => Some(By::Span),
+        _ => None,
+    }
+}
+
+/// The name of an argument, or nothing but the shape of one: `event` or
+/// `span` after `by`, if that is how the argument starts, and the placeholder
+/// for the filter in an empty first place.
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
@@ -62,16 +93,22 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    match arg.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a))
-            if before.last().and_then(unquoted) == Some(BY)
-                && !a.quoted
-                && EVENT.starts_with(a.text.as_str()) =>
-        {
-            Completion::Suggestions(vec![format!("{EVENT} ")])
+    if let Some(ParsedArgKind::Atom(a)) = arg.map(|a| &a.kind)
+        && before.last().and_then(unquoted) == Some(BY)
+        && !a.quoted
+    {
+        // Only a word the typed one is the start of: `events` finished as
+        // `event` would take a letter away.
+        let words: Vec<String> = [EVENT, SPAN]
+            .into_iter()
+            .filter(|w| w.starts_with(a.text.as_str()))
+            .map(|w| format!("{w} "))
+            .collect();
+        if !words.is_empty() {
+            return Completion::Suggestions(words);
         }
-        _ => placeholder_arg(index, arg, "<FILTER?>"),
     }
+    placeholder_arg(index, arg, "<FILTER?>")
 }
 
 /// The text of an unquoted atom.
@@ -82,10 +119,10 @@ fn unquoted(arg: &ParsedArg) -> Option<&str> {
     }
 }
 
-/// Whether the arguments hold `by event`, and the filter, which may come on
-/// either side of it.
-fn parse_args(args: &[ParsedArg]) -> Result<(bool, Option<&ParsedArg>), UserError> {
-    let mut by_event = false;
+/// What the arguments list the fields by -- `by event` or `by span`, or
+/// neither -- and the filter, which may come on either side of it.
+fn parse_args(args: &[ParsedArg]) -> Result<(By, Option<&ParsedArg>), UserError> {
+    let mut by = By::All;
     let mut filter = None;
     let mut rest = args;
 
@@ -94,24 +131,24 @@ fn parse_args(args: &[ParsedArg]) -> Result<(bool, Option<&ParsedArg>), UserErro
         if unquoted(arg) == Some(BY) {
             // One argument too many, like a second filter -- rather than the
             // filter, which unquoted it never is.
-            if by_event {
+            if by != By::All {
                 return Err(arg.error(format!("Unexpected argument: {arg}")));
             }
             match tail {
-                [event, tail @ ..] if unquoted(event).is_some_and(|w| EVENT.starts_with(w)) => {
-                    by_event = true;
+                [word, tail @ ..] if let Some(word) = unquoted(word).and_then(by_word) => {
+                    by = word;
                     rest = tail;
                 }
                 [other, ..] => {
-                    return Err(
-                        other.error(format!("Expected `{EVENT}` after `{BY}`: found {other}"))
-                    );
+                    return Err(other.error(format!(
+                        "Expected `{EVENT}` or `{SPAN}` after `{BY}`: found {other}"
+                    )));
                 }
                 // Pointed at the `by`, since the word it wants was never
                 // typed.
                 [] => {
                     return Err(arg.error(format!(
-                        "Expected `{EVENT}` after `{BY}`: found the end of the arguments"
+                        "Expected `{EVENT}` or `{SPAN}` after `{BY}`: found the end of the arguments"
                     )));
                 }
             }
@@ -124,16 +161,16 @@ fn parse_args(args: &[ParsedArg]) -> Result<(bool, Option<&ParsedArg>), UserErro
         }
     }
 
-    Ok((by_event, filter))
+    Ok((by, filter))
 }
 
 fn fields(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let (by_event, filter) = parse_args(&args)?;
+    let (by, filter) = parse_args(&args)?;
     let filter = match filter {
         None => Filter::None,
-        Some(arg) => Filter::read(arg, by_event)?,
+        Some(arg) => Filter::read(arg, by)?,
     };
-    let sidebar = FieldsSidebar::new(&session.model, by_event, filter);
+    let sidebar = FieldsSidebar::new(&session.model, by, filter);
     session.view_state.show_sidebar(Box::new(sidebar));
     Ok(())
 }
@@ -142,8 +179,8 @@ fn fields(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> 
 #[derive(Debug, Clone, PartialEq)]
 enum Filter {
     None,
-    /// The fields whose names hold this, and by event, the groups whose
-    /// messages do too.
+    /// The fields whose names hold this, and by event or by span, the groups
+    /// whose messages or names do too.
     Text(String),
     /// The group with this id and number, or with `0`, every group with this
     /// id.
@@ -153,17 +190,17 @@ enum Filter {
 impl Filter {
     /// The filter `arg`, which is an atom: quoted, text to look for, and
     /// unquoted, the same unless it has a dot in it -- which only an id with
-    /// a number after it can have, and only by event.
-    fn read(arg: &ParsedArg, by_event: bool) -> Result<Filter, UserError> {
+    /// a number after it can have, and only by event or by span.
+    fn read(arg: &ParsedArg, by: By) -> Result<Filter, UserError> {
         let ParsedArgKind::Atom(atom) = &arg.kind else {
             return Err(arg.error(format!("Unexpected argument: {arg}")));
         };
         if atom.quoted || !atom.text.contains('.') {
             return Ok(Filter::Text(atom.text.clone()));
         }
-        if !by_event {
+        if by == By::All {
             return Err(arg.error(format!(
-                "A filter with a dot in it has to be quoted, unless it is the id of a group `{BY} {EVENT}` lists: found {arg}"
+                "A filter with a dot in it has to be quoted, unless it is the id of a group `{BY} {EVENT}` or `{BY} {SPAN}` lists: found {arg}"
             )));
         }
         if let Some((id, n)) = atom.text.split_once('.')
@@ -200,13 +237,13 @@ impl std::fmt::Display for Filter {
     }
 }
 
-/// The side bar `fields` opens: a list of the fields, or by event of the
-/// groups and the fields under each, to pick from into the filter.
+/// The side bar `fields` opens: a list of the fields, or by event or by span
+/// of the groups and the fields under each, to pick from into the filter.
 ///
 /// The list is taken from the model on every refresh rather than once as the
 /// side bar opens, since the input can grow a new field under it.
 struct FieldsSidebar {
-    by_event: bool,
+    by: By,
     filter: Filter,
     listing: Listing,
     /// The fields in the filter on the screen, as of the last refresh; see
@@ -220,8 +257,8 @@ struct FieldsSidebar {
     placed: Option<(Vec<String>, Option<Vec<String>>)>,
 }
 
-/// An entry of a [`Listing`], and by event, one of the fields inside it --
-/// or the group itself, for `None`.
+/// An entry of a [`Listing`], and by event or by span, one of the fields
+/// inside it -- or the group itself, for `None`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Place {
     entry: usize,
@@ -229,10 +266,10 @@ struct Place {
 }
 
 impl FieldsSidebar {
-    fn new(model: &Model, by_event: bool, filter: Filter) -> FieldsSidebar {
+    fn new(model: &Model, by: By, filter: Filter) -> FieldsSidebar {
         FieldsSidebar {
-            listing: listing(model, by_event, &filter),
-            by_event,
+            listing: listing(model, by, &filter),
+            by,
             filter,
             filtered: Vec::new(),
             place: Place::default(),
@@ -289,8 +326,8 @@ impl FieldsSidebar {
         let Some(entry) = self.entry(self.place) else {
             return;
         };
-        // A group whose events carry nothing but a message: nothing to
-        // toggle.
+        // A group whose events carry nothing but a message, or whose spans
+        // carry no fields: nothing to toggle.
         if entry.fields.is_empty() {
             return;
         }
@@ -312,12 +349,14 @@ impl SidebarController for FieldsSidebar {
     }
 
     fn title(&self) -> String {
-        match (self.by_event, &self.filter) {
-            (false, Filter::None) => "Fields".to_owned(),
-            (true, Filter::None) => "Fields by event".to_owned(),
-            (false, filter) => format!("Fields >> `{filter}`"),
-            (true, filter @ Filter::Text(_)) => format!("Fields by event >> `{filter}`"),
-            (true, filter @ Filter::Id(..)) => format!("Fields of `{filter}`"),
+        match (self.by, &self.filter) {
+            (By::All, Filter::None) => "Fields".to_owned(),
+            (By::Event, Filter::None) => "Fields by event".to_owned(),
+            (By::Span, Filter::None) => "Fields by span".to_owned(),
+            (By::All, filter) => format!("Fields >> `{filter}`"),
+            (By::Event, filter @ Filter::Text(_)) => format!("Fields by event >> `{filter}`"),
+            (By::Span, filter @ Filter::Text(_)) => format!("Fields by span >> `{filter}`"),
+            (_, filter @ Filter::Id(..)) => format!("Fields of `{filter}`"),
         }
     }
 
@@ -325,14 +364,20 @@ impl SidebarController for FieldsSidebar {
         if !self.listing.lines.is_empty() {
             return self.listing.lines.join("\n");
         }
-        match (self.by_event, &self.filter) {
+        match (self.by, &self.filter) {
             (_, Filter::None) => "No fields.".to_owned(),
-            (false, filter) => format!("No fields containing `{filter}`."),
-            (true, filter @ Filter::Text(_)) => {
+            (By::All, filter) => format!("No fields containing `{filter}`."),
+            (By::Event, filter @ Filter::Text(_)) => {
                 format!("No fields or messages containing `{filter}`.")
             }
-            (true, filter @ Filter::Id(..)) => {
+            (By::Event, filter @ Filter::Id(..)) => {
                 format!("No group of events with the id `{filter}`.")
+            }
+            (By::Span, filter @ Filter::Text(_)) => {
+                format!("No fields or spans containing `{filter}`.")
+            }
+            (By::Span, filter @ Filter::Id(..)) => {
+                format!("No group of spans with the id `{filter}`.")
             }
         }
     }
@@ -348,7 +393,7 @@ impl SidebarController for FieldsSidebar {
         shown: &State,
         view: &dyn View,
     ) {
-        self.listing = listing(model, self.by_event, &self.filter);
+        self.listing = listing(model, self.by, &self.filter);
         self.filtered = shown.filter.as_ref().map(filtered).unwrap_or_default();
         self.settle(view);
     }
@@ -413,8 +458,8 @@ impl SidebarController for FieldsSidebar {
                 entry: entry + 1,
                 inside: None,
             },
-            // Only a group has fields inside it, so without `by event` these
-            // do nothing.
+            // Only a group has fields inside it, so without `by`
+            // these do nothing.
             (Key::Right, None) if fields > 0 => Place {
                 entry,
                 inside: Some(0),
@@ -571,9 +616,16 @@ const MESSAGE_FIELD: &str = "message";
 /// in -- which is alphabetical, so the list reads the same however the events
 /// arrived -- except [`MESSAGE_FIELD`].
 fn matching<'a>(names: &'a [String], filter: &'a str) -> impl Iterator<Item = &'a str> {
+    holding(names.iter().map(String::as_str), filter)
+}
+
+/// [`matching`], over names borrowed from elsewhere.
+fn holding<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    filter: &str,
+) -> impl Iterator<Item = &'a str> {
     names
-        .iter()
-        .map(String::as_str)
+        .into_iter()
         .filter(move |name| *name != MESSAGE_FIELD && name.contains(filter))
 }
 
@@ -827,12 +879,15 @@ struct Listing {
     entries: Vec<Pickable>,
 }
 
-/// Something in the side bar the keys can be on: a field, or by event a group.
+/// Something in the side bar the keys can be on: a field, or by event or by
+/// span a group.
 #[derive(Debug)]
 struct Pickable {
     /// What it is known by from one refresh to the next: a field's name, or
     /// every field of a group's events, message and all -- which is what
-    /// makes it a group, where its id is only its place among the others.
+    /// makes it a group, where its id is only its place among the others --
+    /// or by span, the fields of a group and of each group it is inside, a
+    /// level to a string.
     key: Vec<String>,
     /// The line the selection is drawn on, and the columns of it.
     line: usize,
@@ -842,7 +897,8 @@ struct Pickable {
     lines: Range<usize>,
     /// What picking it toggles in the filter: a field, or all of a group's.
     fields: Vec<String>,
-    /// By event, the fields listed under a group, which right moves into.
+    /// By event or by span, the fields listed under a group, which right moves
+    /// into.
     inside: Vec<Pickable>,
 }
 
@@ -860,17 +916,25 @@ impl Pickable {
     }
 }
 
-fn listing(model: &Model, by_event: bool, filter: &Filter) -> Listing {
-    match by_event {
-        false => flat(model, filter),
-        true => grouped(model, filter),
+fn listing(model: &Model, by: By, filter: &Filter) -> Listing {
+    match by {
+        By::All => flat(model, filter),
+        By::Event => grouped(model, filter),
+        By::Span => spanned(model, filter),
     }
 }
 
-/// The fields whose names hold the filter, one to a line.
+/// The fields whose names hold the filter, one to a line: the events' and the
+/// spans', and a name both carry once.
 fn flat(model: &Model, filter: &Filter) -> Listing {
     let mut listing = Listing::default();
-    for name in matching(model.field_names(), filter.text()) {
+    let names: BTreeSet<&str> = model
+        .field_names()
+        .iter()
+        .chain(model.span_field_names())
+        .map(String::as_str)
+        .collect();
+    for name in holding(names, filter.text()) {
         listing
             .entries
             .push(Pickable::field(listing.lines.len(), 0, name));
@@ -954,6 +1018,266 @@ fn grouped(model: &Model, filter: &Filter) -> Listing {
         });
     }
     listing
+}
+
+/// A group of `fields by span`: the spans in one group of the level above
+/// -- or at the top of the tree -- which carry one set of field names, and
+/// their names, gathered by the id each gives the group as a message does an
+/// event's group.
+///
+/// Grouped by the fields rather than by the name, for the reason
+/// [`groups`] gives, and the spans inside a group's spans are grouped as one
+/// level under it, whichever of them they are inside.
+struct SpanGroup<'a> {
+    fields: Vec<&'a str>,
+    aliases: Vec<Alias<'a>>,
+    children: Vec<SpanGroup<'a>>,
+}
+
+/// The groups of `fields by span`, as a tree: each level ordered by the first
+/// name in each group, which is alphabetical, and groups with the same first
+/// name in the order their first spans were seen.
+///
+/// Numbered as [`groups`] numbers the groups of events: across the whole
+/// tree, in the order it is listed in, so that an id a span's name gives is
+/// told apart from the same one anywhere else in it.
+fn span_groups(model: &Model) -> Vec<SpanGroup<'_>> {
+    let spans: Vec<(Option<usize>, &str, Vec<&str>)> = model.span_fields().collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); spans.len()];
+    let mut roots = Vec::new();
+    for (i, (parent, ..)) in spans.iter().enumerate() {
+        match parent {
+            Some(parent) => children[*parent].push(i),
+            None => roots.push(i),
+        }
+    }
+
+    let mut groups = gather(&spans, &children, roots);
+    let mut shared: HashMap<&str, usize> = HashMap::new();
+    each_alias(&mut groups, &mut |alias| {
+        *shared.entry(alias.id).or_default() += 1
+    });
+    let mut numbers: HashMap<&str, usize> = HashMap::new();
+    each_alias(&mut groups, &mut |alias| {
+        if shared[alias.id] > 1 || alias.id.is_empty() {
+            let number = numbers.entry(alias.id).or_default();
+            *number += 1;
+            alias.number = Some(*number);
+        }
+    });
+    groups
+}
+
+/// The groups of the spans at `members`, a level of the tree, and of the
+/// spans inside them under each.
+fn gather<'a>(
+    spans: &[(Option<usize>, &'a str, Vec<&'a str>)],
+    children: &[Vec<usize>],
+    members: Vec<usize>,
+) -> Vec<SpanGroup<'a>> {
+    // The fields of each group, its names, and its spans.
+    let mut groups: Vec<(&[&str], BTreeSet<&str>, Vec<usize>)> = Vec::new();
+    let mut seen: HashMap<&[&str], usize> = HashMap::new();
+    for i in members {
+        let (_, name, fields) = &spans[i];
+        let at = *seen.entry(fields).or_insert_with(|| {
+            groups.push((fields, BTreeSet::new(), Vec::new()));
+            groups.len() - 1
+        });
+        groups[at].1.insert(name);
+        groups[at].2.push(i);
+    }
+    // Stable, so groups with the same first name stay in the order their
+    // first spans were seen in.
+    groups.sort_by_key(|(_, names, _)| names.first().copied());
+
+    groups
+        .into_iter()
+        .map(|(fields, names, members)| {
+            let mut aliases: Vec<Alias> = Vec::new();
+            for name in names {
+                let id = id_of(Some(name));
+                match aliases.iter_mut().find(|alias| alias.id == id) {
+                    Some(alias) => alias.messages.push(Some(name)),
+                    None => aliases.push(Alias {
+                        id,
+                        number: None,
+                        messages: vec![Some(name)],
+                    }),
+                }
+            }
+            let inside = members.iter().flat_map(|&i| children[i].iter().copied());
+            SpanGroup {
+                fields: fields.to_vec(),
+                aliases,
+                children: gather(spans, children, inside.collect()),
+            }
+        })
+        .collect()
+}
+
+/// Call `f` on every alias of every group in the tree, in the order the tree
+/// is listed in.
+fn each_alias<'a>(groups: &mut [SpanGroup<'a>], f: &mut impl FnMut(&mut Alias<'a>)) {
+    for group in groups {
+        group.aliases.iter_mut().for_each(&mut *f);
+        each_alias(&mut group.children, f);
+    }
+}
+
+/// The listing of `fields by span`: each group the filter leaves, drawn in a
+/// tree with a label of its spans' names, one to a line, and its fields under
+/// it.
+///
+/// A group is left out as [`grouped`] leaves one out, except that the groups
+/// it is inside are listed too, for it to hang from, with none of their fields
+/// -- none of which hold the filter, or they would be listed for themselves.
+/// Picking a group picks all its fields, whether or not the filter lists
+/// them.
+fn spanned(model: &Model, filter: &Filter) -> Listing {
+    let mut listing = Listing::default();
+    let groups = span_groups(model);
+    for (i, group) in groups.iter().enumerate() {
+        let last = i + 1 == groups.len();
+        draw(&mut listing, group, filter, "", "", last, &[]);
+    }
+    listing
+}
+
+/// The fields of `group` the filter lists, if it lists the group for its own
+/// sake rather than only for the groups inside it to hang from: all of them
+/// where the filter is an id the group has or text its label holds.
+fn kept<'a>(group: &SpanGroup<'a>, filter: &Filter) -> Option<Vec<&'a str>> {
+    let all = || holding(group.fields.iter().copied(), "").collect();
+    match filter {
+        Filter::None => Some(all()),
+        Filter::Id(id, n) => group
+            .aliases
+            .iter()
+            .any(|a| a.id == id && (*n == 0 || a.number == Some(*n)))
+            .then(all),
+        Filter::Text(text) => {
+            let labelled = group
+                .aliases
+                .iter()
+                .filter_map(|alias| alias.messages[0])
+                .any(|name| cut(name).0.contains(text.as_str()));
+            if labelled {
+                return Some(all());
+            }
+            let fields: Vec<&str> = holding(group.fields.iter().copied(), text).collect();
+            (!fields.is_empty()).then_some(fields)
+        }
+    }
+}
+
+/// Whether the filter lists `group` or any group inside it, which is whether
+/// it is drawn.
+fn drawn(group: &SpanGroup, filter: &Filter) -> bool {
+    kept(group, filter).is_some() || group.children.iter().any(|g| drawn(g, filter))
+}
+
+/// Draw `group` into the listing, and the groups inside it, if the filter
+/// leaves anything of them: `branch` in front of its first line, and `above`
+/// in front of the rest, which is the tree from the levels above carried on
+/// down past it. `last` says whether it is the last drawn at its level.
+/// `key` is the fields of the groups it is inside, which are part of what
+/// makes it the group it is.
+fn draw(
+    listing: &mut Listing,
+    group: &SpanGroup,
+    filter: &Filter,
+    above: &str,
+    branch: &str,
+    last: bool,
+    key: &[String],
+) {
+    if !drawn(group, filter) {
+        return;
+    }
+    let listed = kept(group, filter).unwrap_or_default();
+    let inside: Vec<&SpanGroup> = group.children.iter().filter(|g| drawn(g, filter)).collect();
+    // The tree carried on down past the group, so that its fields and the
+    // rest of its label read as its own rather than as the start of the next
+    // one: a line down the side of each level with more below it.
+    let below = match (branch, last) {
+        ("", _) => above.to_owned(),
+        (_, false) => format!("{above}│  "),
+        (_, true) => format!("{above}   "),
+    };
+    // And down from the group itself to the groups inside it, past its
+    // fields.
+    let rail = match inside.is_empty() {
+        true => "   ",
+        false => "│  ",
+    };
+
+    let label = listing.lines.len();
+    let mut columns = 0..0;
+    for (i, alias) in group.aliases.iter().enumerate() {
+        let (line, parts) = alias.line();
+        let front = match i {
+            0 => format!("{above}{branch}"),
+            _ => below.clone(),
+        };
+        let at = front.chars().count();
+        if i == 0 {
+            columns = at..at + line.chars().count();
+        }
+        let n = listing.lines.len();
+        listing.bold.extend(
+            parts
+                .into_iter()
+                .map(|part| (n, at + part.start..at + part.end)),
+        );
+        listing.lines.push(format!("{front}{line}"));
+        if alias.messages.len() > 1 {
+            listing.lines.push(format!("{below}{rail}..."));
+        }
+    }
+    let labels = label..listing.lines.len();
+
+    let indent = format!("{below}{rail}");
+    let mut fields = Vec::new();
+    for field in listed {
+        fields.push(Pickable::field(
+            listing.lines.len(),
+            indent.chars().count(),
+            field,
+        ));
+        listing.lines.push(format!("{indent}{}", shown(field)));
+    }
+
+    let mut key = key.to_vec();
+    // Fields hold no newline once written back, so one tells the levels
+    // apart.
+    key.push(
+        group
+            .fields
+            .iter()
+            .map(|f| shown(f))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    listing.entries.push(Pickable {
+        key: key.clone(),
+        line: label,
+        columns,
+        lines: labels,
+        fields: holding(group.fields.iter().copied(), "")
+            .map(str::to_owned)
+            .collect(),
+        inside: fields,
+    });
+
+    for (i, child) in inside.iter().enumerate() {
+        let last = i + 1 == inside.len();
+        let branch = match last {
+            true => "└─ ",
+            false => "├─ ",
+        };
+        draw(listing, child, filter, &below, branch, last, &key);
+    }
 }
 
 #[cfg(test)]
@@ -1349,18 +1673,18 @@ mod tests {
         };
         assert_eq!(
             error.message(),
-            "Expected `event` after `by`: found atomic argument: `event`"
+            "Expected `event` or `span` after `by`: found atomic argument: `event`"
         );
     }
 
     #[test]
-    fn by_followed_by_anything_but_event_is_an_error() {
+    fn by_followed_by_anything_but_event_or_span_is_an_error() {
         let Err(error) = run(kinds(), "by message") else {
             panic!("`by message` is no grouping");
         };
         assert_eq!(
             error.message(),
-            "Expected `event` after `by`: found atomic argument: `message`"
+            "Expected `event` or `span` after `by`: found atomic argument: `message`"
         );
         // Alone, too, before or after a filter: unquoted, it is only ever the
         // start of `by event`.
@@ -1370,7 +1694,7 @@ mod tests {
             };
             assert_eq!(
                 error.message(),
-                "Expected `event` after `by`: found the end of the arguments",
+                "Expected `event` or `span` after `by`: found the end of the arguments",
                 "{args}"
             );
         }
@@ -1782,5 +2106,302 @@ mod tests {
                 assert_eq!(read, toggled, "{filter}");
             }
         }
+    }
+
+    /// A model of spans in a tree: two `request` spans with the same fields
+    /// and a third with others, a `handler` inside each and a `db` inside
+    /// one of those, and `boot` and `startup` at the top with no fields,
+    /// another `db` inside `boot`. `route` is a field of a span and of an
+    /// event both; `count` is only ever an event's, and `id`, `method`,
+    /// `path` and `sql` only ever a span's.
+    fn spans() -> Model {
+        Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"m","count":1},"spans":[{"name":"request","method":"GET","path":"/"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"m"},"spans":[{"name":"request","method":"GET","path":"/"},{"name":"handler","route":"/"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"m"},"spans":[{"name":"request","method":"GET","path":"/"},{"name":"handler","route":"/"},{"name":"db","sql":"x"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"m"},"spans":[{"name":"request","method":"PUT","path":"/a"},{"name":"handler","route":"/a"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"n","route":"r"},"spans":[{"name":"startup"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"m"},"spans":[{"name":"request","id":7},{"name":"handler","route":"/b"}]}"#,
+            r#"{"level":"INFO","fields":{"message":"m"},"spans":[{"name":"boot"},{"name":"db","sql":"y"}]}"#,
+        ])
+    }
+
+    /// What `fields by span` draws for [`spans`].
+    const SPANS: &[&str] = &[
+        "boot",
+        "startup",
+        "└─ db [db.1]",
+        "      sql",
+        "request [requ.1]",
+        "│  method",
+        "│  path",
+        "└─ handler [hand.1]",
+        "   │  route",
+        "   └─ db [db.2]",
+        "         sql",
+        "request [requ.2]",
+        "│  id",
+        "└─ handler [hand.2]",
+        "      route",
+    ];
+
+    #[test]
+    fn without_by_the_fields_of_events_and_of_spans_are_listed_once_each() {
+        // `route` is carried by both, and is still one field to pick.
+        assert_eq!(listed(spans(), "").1, "count\nid\nmethod\npath\nroute\nsql");
+        assert_eq!(listed(spans(), "t").1, "count\nmethod\npath\nroute");
+    }
+
+    #[test]
+    fn by_event_lists_none_of_the_fields_only_spans_carry() {
+        assert_eq!(
+            listed(spans(), "by event").1,
+            "m [m.1]\n  count\nm [m.2]\nn\n  route"
+        );
+    }
+
+    #[test]
+    fn by_span_lists_the_groups_of_spans_fields_under_them_in_a_tree() {
+        // The two `request` spans with the same fields are one group, and so
+        // are the `handler`s inside them; `boot` and `startup` carry the same
+        // fields -- none -- and share a label, as two messages do. The tree
+        // carries on down past a group's fields to the groups inside it, so
+        // the fields read as the group's and not as the next one's. `count`
+        // is only ever an event's, so it is not listed at all.
+        assert_eq!(
+            listed(spans(), "by span"),
+            ("Fields by span".to_owned(), SPANS.join("\n"))
+        );
+        // Ids as `by event` makes them, numbered across the whole tree: the
+        // `db` inside `boot` shares its id with the one inside `handler`.
+        assert_eq!(
+            bold(spans(), "by span"),
+            [
+                "boot", "star", "db.1", "requ.1", "hand.1", "db.2", "requ.2", "hand.2"
+            ]
+        );
+    }
+
+    #[test]
+    fn by_span_the_names_of_a_group_with_the_same_id_are_shown_as_the_first() {
+        // With the line down to the groups inside it carried on past them.
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"fetch_a","url":"/"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"fetch_b","url":"/"},{"name":"parse"}]}"#,
+        ]);
+        assert_eq!(
+            listed(model, "by span").1,
+            "fetch_a\n│  ...\n│  url\n└─ parse"
+        );
+    }
+
+    #[test]
+    fn by_span_takes_any_prefix_of_span_or_the_plural_of_either() {
+        for args in ["by s", "by span", "by spans", "by spans ro"] {
+            assert_eq!(
+                listed(spans(), args).0.split(" >> ").next(),
+                Some("Fields by span"),
+                "{args}"
+            );
+        }
+        assert_eq!(listed(spans(), "by events").0, "Fields by event");
+        // Two of them are one too many, as two of `by event` are.
+        let Err(error) = run(spans(), "by span by event") else {
+            panic!("`by span by event` is one argument too many");
+        };
+        assert_eq!(
+            error.message(),
+            "Unexpected argument: atomic argument: `by`"
+        );
+        let Err(error) = run(spans(), "by spanss") else {
+            panic!("`spanss` is no word for `by`");
+        };
+        assert_eq!(
+            error.message(),
+            "Expected `event` or `span` after `by`: found atomic argument: `spanss`"
+        );
+    }
+
+    #[test]
+    fn by_span_a_filter_lists_the_groups_it_finds_and_the_groups_they_are_in() {
+        // By a field: `sql` is both `db`s', and the groups they are inside are
+        // listed for them to hang from, without the fields the filter does
+        // not hold.
+        assert_eq!(
+            listed(spans(), "by span sq"),
+            (
+                "Fields by span >> `sq`".to_owned(),
+                [
+                    "boot",
+                    "startup",
+                    "└─ db [db.1]",
+                    "      sql",
+                    "request [requ.1]",
+                    "└─ handler [hand.1]",
+                    "   └─ db [db.2]",
+                    "         sql",
+                ]
+                .join("\n")
+            )
+        );
+        // By a name, with all of its fields. The groups inside it are not
+        // listed, so there is no line down to them.
+        assert_eq!(
+            listed(spans(), "by span hand").1,
+            "request [requ.1]\n└─ handler [hand.1]\n      route\nrequest [requ.2]\n└─ handler [hand.2]\n      route"
+        );
+        // A group with no fields is still found by its name.
+        assert_eq!(listed(spans(), "by span star").1, "boot\nstartup");
+        assert_eq!(
+            listed(spans(), "by span nonesuch").1,
+            "No fields or spans containing `nonesuch`."
+        );
+    }
+
+    #[test]
+    fn by_span_an_id_with_a_number_lists_the_group_it_is_the_id_of() {
+        assert_eq!(
+            listed(spans(), "by span requ.2"),
+            (
+                "Fields of `requ.2`".to_owned(),
+                "request [requ.2]\n   id".to_owned()
+            )
+        );
+        // With the groups it is inside, as a filter of text lists them.
+        assert_eq!(
+            listed(spans(), "db.2 by span").1,
+            "request [requ.1]\n└─ handler [hand.1]\n   └─ db [db.2]\n         sql"
+        );
+        // Naught is every group with the id.
+        assert_eq!(
+            listed(spans(), "by span db.0").1,
+            listed(spans(), "by span sq").1
+        );
+        assert_eq!(
+            listed(spans(), "by span db.3").1,
+            "No group of spans with the id `db.3`."
+        );
+        // Quoted, it is text to look for, which neither a field nor a name
+        // holds.
+        assert_eq!(
+            listed(spans(), "by span 'request.1'").1,
+            "No fields or spans containing `request.1`."
+        );
+        // And what is not an id has to be quoted, as it does by event.
+        let Err(error) = run(spans(), "by span reques.1") else {
+            panic!("`reques.1` is no id");
+        };
+        assert!(error.to_string().contains("Expected the id"), "{error}");
+    }
+
+    #[test]
+    fn by_span_with_no_spans_says_so() {
+        assert_eq!(listed(model(), "by span").1, "No fields.");
+    }
+
+    #[test]
+    fn by_span_the_keys_move_from_group_to_group_and_into_their_fields() {
+        let (mut session, view) = opened(spans(), "fields by span");
+        // A group is selected by the first line of its label, and not the
+        // tree in front of it.
+        assert_eq!(selected(&session, &view), "boot");
+        press(&mut session, &view, &[Key::Up]);
+        assert_eq!(selected(&session, &view), "boot");
+        // Nothing to go into or pick in a group with no fields.
+        press(&mut session, &view, &[Key::Right, Key::Enter]);
+        assert_eq!(selected(&session, &view), "boot");
+        assert_eq!(session.state.filter, None);
+        press(&mut session, &view, &[Key::Down]);
+        assert_eq!(selected(&session, &view), "db [db.1]");
+        press(&mut session, &view, &[Key::Right]);
+        assert_eq!(selected(&session, &view), "sql");
+        press(&mut session, &view, &[Key::Down]);
+        assert_eq!(selected(&session, &view), "sql");
+        press(
+            &mut session,
+            &view,
+            &[Key::Left, Key::Down, Key::Right, Key::Down],
+        );
+        assert_eq!(selected(&session, &view), "path");
+        press(&mut session, &view, &[Key::Left, Key::Down, Key::Down]);
+        assert_eq!(selected(&session, &view), "db [db.2]");
+        // Down stops at the last group.
+        press(&mut session, &view, &[Key::Down, Key::Down, Key::Down]);
+        assert_eq!(selected(&session, &view), "handler [hand.2]");
+    }
+
+    #[test]
+    fn by_span_picking_a_group_toggles_all_its_fields() {
+        let (mut session, view) = opened(spans(), "fields by span");
+        press(&mut session, &view, &[Key::Down, Key::Down, Key::Enter]);
+        assert_eq!(filter(&session), "field(method) | field(path)");
+        assert_eq!(
+            marked(&session),
+            ["request [requ.1]", "│  method", "│  path"]
+        );
+        // The keys stay on the group, though the list was taken again.
+        assert_eq!(selected(&session, &view), "request [requ.1]");
+        press(&mut session, &view, &[Key::Down, Key::Right, Key::Enter]);
+        assert_eq!(
+            filter(&session),
+            "(field(method) | field(path)) | field(route)"
+        );
+        // The other `handler` group carries the same fields, and has none
+        // which are not in the filter.
+        assert_eq!(
+            marked(&session),
+            [
+                "request [requ.1]",
+                "│  method",
+                "│  path",
+                "└─ handler [hand.1]",
+                "   │  route",
+                "└─ handler [hand.2]",
+                "      route"
+            ]
+        );
+        press(&mut session, &view, &[Key::Left, Key::Up, Key::Enter]);
+        assert_eq!(filter(&session), "field(route)");
+    }
+
+    #[test]
+    fn by_span_a_group_is_known_by_the_groups_it_is_inside() {
+        // The two `handler` groups carry the same fields, so the keys on the
+        // second have to stay there as the list is taken again, and not go
+        // to the first.
+        let (mut session, view) = opened(spans(), "fields by span");
+        press(&mut session, &view, &[Key::Down; 6]);
+        assert_eq!(selected(&session, &view), "handler [hand.2]");
+        press(&mut session, &view, &[Key::Enter]);
+        assert_eq!(selected(&session, &view), "handler [hand.2]");
+    }
+
+    #[test]
+    fn span_is_offered_after_by_as_well_as_event() {
+        let offered = |line| {
+            let args = crate::cmd::args::parse_args(line).unwrap();
+            let (last, before) = args.split_last().unwrap();
+            complete_arg(
+                &model(),
+                &InputSource::None,
+                before,
+                before.len(),
+                Some(last),
+            )
+        };
+        assert_eq!(
+            offered("by s"),
+            Completion::Suggestions(vec!["span ".to_owned()])
+        );
+        assert_eq!(
+            offered("ro by sp"),
+            Completion::Suggestions(vec!["span ".to_owned()])
+        );
+        // A plural is whole already, and finished as the singular would lose
+        // a letter.
+        assert_ne!(
+            offered("by spans"),
+            Completion::Suggestions(vec!["span ".to_owned()])
+        );
     }
 }

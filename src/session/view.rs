@@ -38,6 +38,11 @@ pub struct ViewState {
     /// text, or the end, rather than where the last one was scrolled to; see
     /// [`Session::take_sidebar_new`](crate::session::Session::take_sidebar_new).
     pub(crate) sidebar_new: bool,
+    /// Whether a line has asked for the focus to go to the main panel since
+    /// the view last asked: `view` changes what the main panel is, and its
+    /// keys are what move through it; see
+    /// [`Session::take_main_focused`](crate::session::Session::take_main_focused).
+    pub(crate) main_focused: bool,
     /// The command whose side bar is not to be put back, if it is the one
     /// taken out while a line runs; see [`ViewState::close_sidebar_of`].
     close_sidebar_of: Option<&'static str>,
