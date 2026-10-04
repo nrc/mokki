@@ -2,10 +2,10 @@ use crate::{
     UserError,
     cmd::{
         CmdState, Column, Command,
-        args::{Atom, ParsedArg, ParsedArgKind, Symbol},
+        args::{Atom, ParsedArg, ParsedArgKind},
         cmds::{Named, column_candidates, parse_signed_columns},
         column_text,
-        predicate::{Atom as PredicateAtom, Predicate},
+        predicate::Predicate,
     },
     data::model::Model,
     input::InputSource,
@@ -226,27 +226,18 @@ fn is_bang(atom: &Atom) -> bool {
 /// again. Nothing is added for a column the filter already requires -- the
 /// table would be no different, and the summary would say it twice.
 fn require_column(state: &mut State, column: Column) {
-    let required = Predicate::Atom(PredicateAtom::Column(column.clone()));
+    // Only as one of the things the filter joins with `&`: a branch of an `|`
+    // may or may not be tested, so it says nothing about what every event
+    // which passes has.
+    let required = Predicate::column(column.clone());
     if let Some(filter) = &state.filter
-        && is_conjunct(filter, &required)
+        && filter.conjuncts().contains(&&required)
     {
         return;
     }
     // No check for a column already here: a column named twice in one line
     // is an error before this is reached.
     state.sort_filters.push(column);
-}
-
-/// Whether `predicate` already says `needle`, as one of the things it joins
-/// with `&`. Only `&`: a branch of an `|` may or may not be tested, so it
-/// says nothing about what every event which passes has.
-fn is_conjunct(predicate: &Predicate, needle: &Predicate) -> bool {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            is_conjunct(lhs, needle) || is_conjunct(rhs, needle)
-        }
-        p => p == needle,
-    }
 }
 
 /// The sort order, for `show`, with a `!` after each column the order leaves

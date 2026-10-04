@@ -601,14 +601,7 @@ impl Tui {
             // where it was, which would otherwise leave the panel empty.
             let selection = self.sidebar_selection.borrow();
             let offset = match selection.as_ref() {
-                // The selected row is kept in the middle of the panel, and the
-                // panel kept full: at either end of the text it stops rather
-                // than scrolling on into empty rows, which is why the middle
-                // is only where it sits while there is text both sides of it.
-                Some(selection) => selection
-                    .line
-                    .saturating_sub(usize::from(inner.height) / 2)
-                    .min(lines.saturating_sub(usize::from(inner.height))),
+                Some(selection) => centred(selection.line, inner.height, lines),
                 None => self.side_offset(side_bar.tails, lines, inner.height),
             };
             let offset = u16::try_from(offset).unwrap_or(u16::MAX);
@@ -738,11 +731,7 @@ impl Tui {
         let lines = self.span_nav.lines(tree);
         let total = lines.len();
         let selected = self.span_nav.selected(&lines);
-        // The selection is kept in the middle of the panel and the panel kept
-        // full, as the side panel keeps its own.
-        let offset = selected
-            .saturating_sub(usize::from(visible) / 2)
-            .min(total.saturating_sub(usize::from(visible)));
+        let offset = centred(selected, visible, total);
         frame.render_widget(labelled(block, offset, visible, total), area);
 
         if inner.is_empty() {
@@ -1147,6 +1136,19 @@ fn scrolled(offset: usize, by: Scroll, height: u16, total: usize) -> usize {
     }
 }
 
+/// The first of `total` rows to draw in a panel `height` rows tall, to keep
+/// row `selected` in the middle of it.
+///
+/// The panel is kept full: at either end it stops rather than scrolling on
+/// into empty rows, which is why the middle is only where the selection sits
+/// while there are rows on both sides of it.
+fn centred(selected: usize, height: u16, total: usize) -> usize {
+    let height = usize::from(height);
+    selected
+        .saturating_sub(height / 2)
+        .min(total.saturating_sub(height))
+}
+
 /// The side panel's text as lines, with the selected row's columns picked out,
 /// the marked rows in bold, and the parts of rows in `bold` too.
 ///
@@ -1170,9 +1172,8 @@ fn highlighted(
                 .map(|(_, range)| range.clone())
                 .collect();
             let line = match (selected, bold.is_empty()) {
-                (Some(selection), true) => selected_line(line, selection),
                 (None, true) => Line::raw(line.to_owned()),
-                (selected, false) => styled_line(line, selected.map(|s| &s.columns), &bold),
+                (selected, _) => styled_line(line, selected.map(|s| &s.columns), &bold),
             };
             match marked.contains(&i) {
                 true => line.bold(),
@@ -1263,20 +1264,6 @@ fn truncated_bold(
             (range.start < end).then_some((*line, range.start..end))
         })
         .collect()
-}
-
-/// One line of the side panel with the selection's columns reversed.
-fn selected_line(line: &str, selection: &Selection) -> Line<'static> {
-    // Split by characters rather than bytes, as every other width here is
-    // counted; a row shorter than the selection is marked as far as it goes.
-    let chars: Vec<char> = line.chars().collect();
-    let start = selection.columns.start.min(chars.len());
-    let end = selection.columns.end.min(chars.len());
-    Line::from(vec![
-        Span::raw(chars[..start].iter().collect::<String>()),
-        Span::raw(chars[start..end].iter().collect::<String>()).reversed(),
-        Span::raw(chars[end..].iter().collect::<String>()),
-    ])
 }
 
 impl View for Tui {
@@ -2772,12 +2759,9 @@ mod tests {
         assert!(!lines[0].style.add_modifier.contains(Modifier::BOLD));
         assert!(lines[1].style.add_modifier.contains(Modifier::BOLD));
         assert!(lines[2].style.add_modifier.contains(Modifier::BOLD));
-        assert!(
-            lines[1].spans[1]
-                .style
-                .add_modifier
-                .contains(Modifier::REVERSED)
-        );
+        assert!(lines[1].spans.iter().any(
+            |span| span.content == "b" && span.style.add_modifier.contains(Modifier::REVERSED)
+        ));
     }
 
     #[test]

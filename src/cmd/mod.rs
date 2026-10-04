@@ -6,6 +6,7 @@ use crate::{
         args::{ParsedArg, ParsedArgKind, push_escaped, shown},
         cmds::COMMANDS,
         parse::ParsedCmd,
+        predicate::Predicate,
     },
     data::model::Model,
     input::InputSource,
@@ -60,24 +61,35 @@ impl Column {
     ];
 }
 
+impl Column {
+    /// The name a column is typed and printed as, or `None` for a field
+    /// column, which is named by a call; see [`Column::Field`].
+    fn keyword(&self) -> Option<&'static str> {
+        Some(match self {
+            Column::Date => "date",
+            Column::Time => "time",
+            Column::Message => "message",
+            Column::Span => "span",
+            Column::Level => "level",
+            Column::Target => "target",
+            Column::Filename => "filename",
+            Column::Line => "line",
+            Column::Location => "location",
+            Column::Thread => "thread",
+            Column::ThreadName => "thread_name",
+            Column::ThreadId => "thread_id",
+            Column::Field(_) => return None,
+        })
+    }
+}
+
 impl fmt::Display for Column {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Column::Date => write!(f, "date"),
-            Column::Time => write!(f, "time"),
-            Column::Message => write!(f, "message"),
-            Column::Span => write!(f, "span"),
-            Column::Level => write!(f, "level"),
-            Column::Target => write!(f, "target"),
-            Column::Filename => write!(f, "filename"),
-            Column::Line => write!(f, "line"),
-            Column::Location => write!(f, "location"),
-            Column::Thread => write!(f, "thread"),
-            Column::ThreadName => write!(f, "thread_name"),
-            Column::ThreadId => write!(f, "thread_id"),
             // As it is typed, which is also how `FromStr` reads it back and
             // how the heading over it is drawn.
-            Column::Field(name) => write!(f, "field({name})"),
+            Column::Field(name) => write!(f, "{FIELD_CALL}({name})"),
+            column => f.write_str(column.keyword().expect("only a field has no keyword")),
         }
     }
 }
@@ -86,30 +98,19 @@ impl FromStr for Column {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Column, String> {
-        match s {
-            "date" => Ok(Column::Date),
-            "time" => Ok(Column::Time),
-            "message" => Ok(Column::Message),
-            "span" => Ok(Column::Span),
-            "level" => Ok(Column::Level),
-            "target" => Ok(Column::Target),
-            "filename" => Ok(Column::Filename),
-            "line" => Ok(Column::Line),
-            "location" => Ok(Column::Location),
-            "thread" => Ok(Column::Thread),
-            "thread_name" => Ok(Column::ThreadName),
-            "thread_id" => Ok(Column::ThreadId),
-            // `field(name)`, or any prefix of the word: `f(name)` is the
-            // same column, the way a command word is found by a prefix. The
-            // name is whatever is between the parens, so a field whose name
-            // has a space in it is reachable by quoting it in the line that
-            // names it; one with a paren in it is not reachable at all.
-            _ => match parse_field(s) {
-                Some(name) => Ok(Column::Field(name)),
-                // Shown rather than pasted in: the name came from a line the
-                // user typed, so it can hold anything a quoted argument can.
-                None => Err(format!("no column named `{}`", shown(s))),
-            },
+        if let Some(column) = Column::ALL.iter().find(|c| c.keyword() == Some(s)) {
+            return Ok(column.clone());
+        }
+        // `field(name)`, or any prefix of the word: `f(name)` is the same
+        // column, the way a command word is found by a prefix. The name is
+        // whatever is between the parens, so a field whose name has a space
+        // in it is reachable by quoting it in the line that names it; one
+        // with a paren in it is not reachable at all.
+        match parse_field(s) {
+            Some(name) => Ok(Column::Field(name)),
+            // Shown rather than pasted in: the name came from a line the user
+            // typed, so it can hold anything a quoted argument can.
+            None => Err(format!("no column named `{}`", shown(s))),
         }
     }
 }
@@ -318,6 +319,17 @@ pub(crate) fn quote(text: &str, preferred: char) -> String {
     result.push(quote);
 
     result
+}
+
+/// The line which sets the filter to `filter`, or clears it for `None`: what a
+/// side bar or a key which changes the filter runs, rather than setting it
+/// directly, so that it is a frame in the history like any other filter, and
+/// saved.
+pub(crate) fn filter_line(filter: Option<Predicate>) -> String {
+    match filter {
+        Some(filter) => format!("filter {filter}"),
+        None => "filter".to_owned(),
+    }
 }
 
 /// Squeeze every run of whitespace down to one space, and take the whitespace
@@ -686,27 +698,9 @@ mod tests {
     use crate::cmd::parse::{parse, parse_for_completion};
     use crate::input::InputSource;
 
-    /// Every column there is. `Column` cannot be iterated, so a variant added
-    /// without being added here is only caught by `stringify` and `value`
-    /// failing to compile, not by these tests.
-    const ALL_COLUMNS: [Column; 12] = [
-        Column::Date,
-        Column::Time,
-        Column::Message,
-        Column::Span,
-        Column::Level,
-        Column::Target,
-        Column::Filename,
-        Column::Line,
-        Column::Location,
-        Column::Thread,
-        Column::ThreadName,
-        Column::ThreadId,
-    ];
-
     #[test]
     fn every_column_reads_back_from_the_name_it_prints() {
-        for column in ALL_COLUMNS {
+        for column in Column::ALL {
             let name = column.to_string();
             assert_eq!(name.parse::<Column>(), Ok(column), "`{name}`");
         }
@@ -715,7 +709,7 @@ mod tests {
     #[test]
     fn a_field_column_reads_back_from_the_name_it_prints() {
         // The one column named by what is in it, so it is not in
-        // `ALL_COLUMNS` and has a round trip of its own.
+        // `Column::ALL` and has a round trip of its own.
         let column = Column::Field("count".to_owned());
         assert_eq!(column.to_string(), "field(count)");
         assert_eq!("field(count)".parse::<Column>(), Ok(column.clone()));

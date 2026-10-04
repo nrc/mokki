@@ -3,7 +3,7 @@ use crate::{
     cmd::{
         Command,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::scroll_page,
+        cmds::{complete_word, scroll_page, typed_word},
     },
     data::model::Model,
     input::{InputSource, Output, Pipe},
@@ -96,17 +96,7 @@ fn complete_arg(
     if index > 0 {
         return Completion::None;
     }
-    let arg = match arg.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a)) if !a.quoted => a.text.as_str(),
-        None => "",
-        _ => return Completion::None,
-    };
-    [OUT, ERR]
-        .into_iter()
-        .filter(|w| w.starts_with(arg))
-        .map(|w| format!("{w} "))
-        .collect::<Vec<_>>()
-        .into()
+    complete_word(typed_word(arg), [OUT, ERR])
 }
 
 /// The side bar `stdout` opens: the output of the command being run, read

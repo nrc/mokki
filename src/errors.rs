@@ -76,13 +76,16 @@ impl UserError {
 
     /// Say what could have been typed instead, as [`InputError::suggesting`]
     /// does.
+    ///
+    /// An error with no span in the line has nowhere to draw the suggestions
+    /// under, so it is left as it is.
     pub(crate) fn suggesting(self, label: &str, suggestions: Vec<String>) -> UserError {
         match self {
             UserError::InputError(e) => UserError::InputError(e.suggesting(label, suggestions)),
             UserError::UnclosedParen(e, arg) => {
                 UserError::UnclosedParen(e.suggesting(label, suggestions), arg)
             }
-            UserError::Other(_) => unreachable!(),
+            e @ UserError::Other(_) => e,
         }
     }
 }

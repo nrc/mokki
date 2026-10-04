@@ -1,11 +1,11 @@
-use super::column_tree::{self, Axis, Names, NoneLine, read_string, string_literal};
+use super::{
+    by_prefix,
+    column_tree::{self, Axis, Names, NoneLine, read_string, string_literal},
+    complete_word, typed_word,
+};
 use crate::{
     UserError,
-    cmd::{
-        Column, Command,
-        args::{ParsedArg, ParsedArgKind},
-        predicate::Atom,
-    },
+    cmd::{Column, Command, args::ParsedArg, predicate::Atom},
     data::{
         filter::span_path,
         model::{Model, SPAN_SEPARATOR},
@@ -149,7 +149,7 @@ fn read_thread(atom: &Atom) -> Option<String> {
 
 /// The words the first argument can be, and the tree each one opens, in the
 /// order they are offered. `targets` and `threads` share a first letter, so a
-/// prefix of either may be the start of both; see [`axes_of`].
+/// prefix of either may be the start of both.
 const TREES: [(&str, &Axis); 5] = [
     ("spans", &SPANS),
     ("dirs", &FILES),
@@ -158,33 +158,20 @@ const TREES: [(&str, &Axis); 5] = [
     ("threads", &THREADS),
 ];
 
-/// The words in [`TREES`], for an error to list.
-fn tree_words() -> Vec<String> {
-    TREES.iter().map(|(w, _)| (*w).to_owned()).collect()
-}
+/// What the first argument has to be, for an error to say.
+const EXPECTED: &str = "`spans`, `dirs`, `targets` or `threads`";
 
-/// The words of [`TREES`] the first argument is an unquoted prefix of, with
-/// the tree each names. Quoted, it is text rather than a word, and starts
-/// none of them.
-fn axes_of(arg: &ParsedArg) -> Vec<(&'static str, &'static Axis)> {
-    let ParsedArgKind::Atom(a) = &arg.kind else {
-        return Vec::new();
-    };
-    if a.quoted || a.text.is_empty() {
-        return Vec::new();
-    }
-    TREES
-        .iter()
-        .filter(|(word, _)| word.starts_with(a.text.as_str()))
-        .copied()
-        .collect()
-}
-
-/// The tree the first argument names, if it names one alone.
-fn axis_of(arg: &ParsedArg) -> Option<&'static Axis> {
-    match axes_of(arg).as_slice() {
-        [(_, axis)] => Some(axis),
-        _ => None,
+/// The tree the first argument names, by a prefix of one of the words in
+/// [`TREES`]. Quoted, it is text rather than a word, and starts none of them.
+fn axis_of(arg: &ParsedArg) -> Result<&'static Axis, UserError> {
+    match arg.unquoted() {
+        Some(typed) => by_prefix(arg, typed, &TREES, EXPECTED),
+        None => Err(arg
+            .error(format!("Expected {EXPECTED}: found {arg}"))
+            .suggesting(
+                "expected one of",
+                TREES.iter().map(|(w, _)| (*w).to_owned()).collect(),
+            )),
     }
 }
 
@@ -198,59 +185,21 @@ fn complete_arg(
     arg: Option<&ParsedArg>,
 ) -> Completion {
     let Some(first) = before.first() else {
-        let typed = match arg.map(|a| &a.kind) {
-            None => "",
-            Some(ParsedArgKind::Atom(a)) if !a.quoted => a.text.as_str(),
-            Some(_) => return Completion::None,
-        };
-        return TREES
-            .iter()
-            .filter(|(word, _)| word.starts_with(typed))
-            .map(|(word, _)| format!("{word} "))
-            .collect::<Vec<_>>()
-            .into();
+        return complete_word(typed_word(arg), TREES.map(|(word, _)| word));
     };
     match axis_of(first) {
-        Some(axis) => column_tree::complete(model, axis, index - 1, arg),
-        None => Completion::None,
-    }
-}
-
-/// The error for a first argument which is the start of more than one word,
-/// pointing at it.
-fn ambiguous(arg: &ParsedArg, words: &[(&str, &Axis)]) -> UserError {
-    let typed = match &arg.kind {
-        ParsedArgKind::Atom(a) => a.text.as_str(),
-        _ => "",
-    };
-    let words = words.iter().map(|(w, _)| (*w).to_owned()).collect();
-    match arg.error(format!("`{typed}` is ambiguous")) {
-        error @ UserError::Other(_) => error,
-        error => error.suggesting("could be any of", words),
+        Ok(axis) => column_tree::complete(model, axis, index - 1, arg),
+        Err(_) => Completion::None,
     }
 }
 
 fn navigate(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let Some((first, rest)) = args.split_first() else {
-        return Err(UserError::Other(
-            "Expected what to navigate: `spans`, `dirs`, `targets` or `threads`".to_owned(),
-        ));
+        return Err(UserError::Other(format!(
+            "Expected what to navigate: {EXPECTED}"
+        )));
     };
-    let axes = axes_of(first);
-    if axes.len() > 1 {
-        return Err(ambiguous(first, &axes));
-    }
-    let axis = axis_of(first).ok_or_else(|| {
-        match first.error(format!(
-            "Expected `spans`, `dirs`, `targets` or `threads`: found {first}"
-        )) {
-            // An argument with no span in the line has nowhere to draw the
-            // suggestions under.
-            error @ UserError::Other(_) => error,
-            error => error.suggesting("expected one of", tree_words()),
-        }
-    })?;
-    column_tree::open(session, rest, axis)
+    column_tree::open(session, rest, axis_of(first)?)
 }
 
 #[cfg(test)]

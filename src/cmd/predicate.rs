@@ -182,6 +182,69 @@ impl fmt::Display for Predicate {
     }
 }
 
+/// Building predicates out of others, for the commands which write a filter
+/// rather than read one.
+impl Predicate {
+    /// `lhs op rhs`, unchecked: whoever builds one makes sure `op` is one which
+    /// joins the two; see [`Predicate::Binary`].
+    pub fn binary(lhs: Predicate, op: Symbol, rhs: Predicate) -> Predicate {
+        Predicate::Binary(Box::new(lhs), op, Box::new(rhs))
+    }
+
+    pub fn and(lhs: Predicate, rhs: Predicate) -> Predicate {
+        Predicate::binary(lhs, Symbol::And, rhs)
+    }
+
+    pub fn or(lhs: Predicate, rhs: Predicate) -> Predicate {
+        Predicate::binary(lhs, Symbol::Or, rhs)
+    }
+
+    /// A column on its own, which asks whether an event has anything in it.
+    pub fn column(column: Column) -> Predicate {
+        Predicate::Atom(Atom::Column(column))
+    }
+
+    /// The two ANDed together, or whichever of them there is.
+    pub fn both(lhs: Option<Predicate>, rhs: Option<Predicate>) -> Option<Predicate> {
+        match (lhs, rhs) {
+            (Some(lhs), Some(rhs)) => Some(Predicate::and(lhs, rhs)),
+            (one, None) | (None, one) => one,
+        }
+    }
+
+    /// The parts of the top-level conjunction: `a & (b & c)` is `a`, `b` and
+    /// `c`.
+    pub fn conjuncts(&self) -> Vec<&Predicate> {
+        match self {
+            Predicate::Binary(lhs, Symbol::And, rhs) => {
+                let mut parts = lhs.conjuncts();
+                parts.extend(rhs.conjuncts());
+                parts
+            }
+            predicate => vec![predicate],
+        }
+    }
+
+    /// Each part of the top-level conjunction put through `f`, left to right,
+    /// and ANDed back together the way it was written; a part `f` gives
+    /// nothing back for is left out, and `None` is a conjunction with nothing
+    /// left in it.
+    fn map_conjuncts(
+        self,
+        f: &mut impl FnMut(Predicate) -> Option<Predicate>,
+    ) -> Option<Predicate> {
+        match self {
+            Predicate::Binary(lhs, Symbol::And, rhs) => {
+                // Left before right, which is what makes "the first" of
+                // something in a conjunction the leftmost.
+                let lhs = lhs.map_conjuncts(f);
+                Predicate::both(lhs, rhs.map_conjuncts(f))
+            }
+            predicate => f(predicate),
+        }
+    }
+}
+
 impl Predicate {
     /// Read a predicate from a command's arguments.
     ///
@@ -241,11 +304,7 @@ impl Predicate {
             let (lhs_p, rhs_p) = (lhs.into_predicate(), rhs.into_predicate());
             check_operand(&op, "left", &lhs_p)?;
             check_operand(&op, "right", &rhs_p)?;
-            lhs = Operand::Predicate(Predicate::Binary(
-                Box::new(lhs_p),
-                op.clone(),
-                Box::new(rhs_p),
-            ));
+            lhs = Operand::Predicate(Predicate::binary(lhs_p, op.clone(), rhs_p));
             chained = Some(op);
             rest = tail;
         }
@@ -273,11 +332,7 @@ impl Predicate {
             let mut compared = Vec::new();
             for l in lhs.operands() {
                 for r in &rhs {
-                    compared.push(Predicate::Binary(
-                        Box::new(l.clone()),
-                        op.clone(),
-                        Box::new(r.clone()),
-                    ));
+                    compared.push(Predicate::binary(l.clone(), op.clone(), r.clone()));
                 }
             }
             lhs = Operand::Predicate(any(compared));
@@ -298,11 +353,7 @@ impl Predicate {
         let (mut lhs, mut rest) = Predicate::unary(args, model)?;
 
         while let [op, tail @ ..] = rest
-            && let ParsedArgKind::Atom(args::Atom {
-                text,
-                quoted: false,
-                ..
-            }) = &op.kind
+            && let Some(text) = op.unquoted()
             && is_range(text)
         {
             let (rhs, tail) = Predicate::unary(tail, model)?;
@@ -344,18 +395,7 @@ impl Predicate {
         model: &Model,
     ) -> Result<(Operand, &'a [ParsedArg]), UserError> {
         match args {
-            [
-                ParsedArg {
-                    kind:
-                        ParsedArgKind::Atom(args::Atom {
-                            text: op,
-                            quoted: false,
-                            ..
-                        }),
-                    ..
-                },
-                rest @ ..,
-            ] if op.parse::<Symbol>() == Ok(Symbol::Not) => {
+            [op, rest @ ..] if op.unquoted().map(str::parse) == Some(Ok(Symbol::Not)) => {
                 let (operand, rest) = Predicate::unary(rest, model)?;
                 let not = Predicate::Not(Box::new(operand.into_predicate()));
                 Ok((Operand::Predicate(not), rest))
@@ -394,9 +434,7 @@ impl Predicate {
             ParsedArgKind::Call(..) => {
                 let (name, ..) = column_text(arg).expect("a call names a column");
                 match read_columns(&name, model) {
-                    Ok(Named::Column(column)) => {
-                        Ok(Operand::Predicate(Predicate::Atom(Atom::Column(column))))
-                    }
+                    Ok(Named::Column(column)) => Ok(Operand::Predicate(Predicate::column(column))),
                     Ok(Named::Group(id, columns)) => Ok(Operand::Group(id, columns)),
                     Err(message) => Err(arg.error(message)),
                 }
@@ -421,7 +459,7 @@ impl Predicate {
         debug_assert!(!compares(&op), "`{op}` is no connective");
         check_operand(&op, "left", &self)?;
         check_operand(&op, "right", &rhs)?;
-        Ok(Predicate::Binary(Box::new(self), op, Box::new(rhs)))
+        Ok(Predicate::binary(self, op, rhs))
     }
 
     /// The operator at the front of `args`, if there is one and it binds at
@@ -481,10 +519,7 @@ impl Operand {
     fn operands(self) -> Vec<Predicate> {
         match self {
             Operand::Predicate(predicate) => vec![predicate],
-            Operand::Group(_, columns) => columns
-                .into_iter()
-                .map(|column| Predicate::Atom(Atom::Column(column)))
-                .collect(),
+            Operand::Group(_, columns) => columns.into_iter().map(Predicate::column).collect(),
         }
     }
 
@@ -508,7 +543,7 @@ impl Operand {
 fn any(predicates: impl IntoIterator<Item = Predicate>) -> Predicate {
     predicates
         .into_iter()
-        .reduce(|lhs, rhs| Predicate::Binary(Box::new(lhs), Symbol::Or, Box::new(rhs)))
+        .reduce(Predicate::or)
         .expect("there is something to join")
 }
 
@@ -517,12 +552,7 @@ fn any(predicates: impl IntoIterator<Item = Predicate>) -> Predicate {
 fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
     // A quoted atom is a string, so `'&'` joins nothing -- it is a value to
     // compare against, in an operator's place.
-    let ParsedArgKind::Atom(args::Atom {
-        text: op,
-        quoted: false,
-        ..
-    }) = &arg.kind
-    else {
+    let Some(op) = arg.unquoted() else {
         return Err(arg.error(format!("expected an operator, found {arg}")));
     };
     let Ok(symbol) = op.parse::<Symbol>();
@@ -616,12 +646,10 @@ impl Predicate {
     /// else -- ORed with something, or under a `!` -- it does not hold every
     /// event to the span, so it is no window.
     pub fn span_window(&self) -> Option<String> {
-        match self {
-            Predicate::Binary(lhs, Symbol::And, rhs) => {
-                lhs.span_window().or_else(|| rhs.span_window())
-            }
-            predicate => window_path(predicate).map(span_path),
-        }
+        self.conjuncts()
+            .into_iter()
+            .find_map(window_path)
+            .map(span_path)
     }
 
     /// `filter` with its window moved to `path`, or taken out for `None`.
@@ -631,21 +659,19 @@ impl Predicate {
     /// none. The rest of the filter is left as it was written.
     pub fn with_span_window(filter: Option<Predicate>, path: Option<&str>) -> Option<Predicate> {
         let mut window = path.map(|path| {
-            Predicate::Binary(
-                Box::new(Predicate::Atom(Atom::Column(Column::Span))),
+            Predicate::binary(
+                Predicate::column(Column::Span),
                 Symbol::StartsWith,
-                Box::new(Predicate::Atom(Atom::String(path.to_owned()))),
+                Predicate::Atom(Atom::String(path.to_owned())),
             )
         });
-        let filter = filter.and_then(|filter| replace_window(filter, &mut window));
-        match (filter, window) {
-            (Some(filter), Some(window)) => Some(Predicate::Binary(
-                Box::new(filter),
-                Symbol::And,
-                Box::new(window),
-            )),
-            (filter, window) => filter.or(window),
-        }
+        let filter = filter.and_then(|filter| {
+            filter.map_conjuncts(&mut |p| match window_path(&p) {
+                Some(_) => window.take(),
+                None => Some(p),
+            })
+        });
+        Predicate::both(filter, window)
     }
 }
 
@@ -662,23 +688,111 @@ fn window_path(predicate: &Predicate) -> Option<&str> {
     }
 }
 
-/// The conjunction with its first window swapped for `window`, taking it,
-/// and the rest taken out; `None` where nothing is left.
-fn replace_window(predicate: Predicate, window: &mut Option<Predicate>) -> Option<Predicate> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            let lhs = replace_window(*lhs, window);
-            let rhs = replace_window(*rhs, window);
-            match (lhs, rhs) {
-                (Some(lhs), Some(rhs)) => {
-                    Some(Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs)))
-                }
-                (one, None) | (None, one) => one,
-            }
-        }
-        predicate if window_path(&predicate).is_some() => window.take(),
-        predicate => Some(predicate),
+/// Picking values into a filter and out of it again, for the side bars which
+/// list the values of something -- `navigate`'s columns, `fields`' fields --
+/// and toggle the one picked.
+///
+/// What a value is, and which predicate asks for it, is the side bar's to say:
+/// `read` is the value a predicate asks for, if it asks for one. The values
+/// the filter holds are those in a disjunction of them in its top-level
+/// conjunction, since that is the only place a value is sure to narrow the
+/// table to itself -- `level == warn | target == a` shows the events of every
+/// target, and `!(target == a)` the events of all but one.
+pub(crate) type ReadValue<'a> = &'a dyn Fn(&Predicate) -> Option<String>;
+
+impl Predicate {
+    /// The values the filter holds the events to; see [`ReadValue`].
+    pub(crate) fn values(&self, read: ReadValue) -> Vec<String> {
+        self.conjuncts()
+            .into_iter()
+            .filter_map(|p| disjunction_of(p, read))
+            .flatten()
+            .map(|(_, value)| value)
+            .collect()
     }
+
+    /// The filter with `values` -- each beside the predicate which asks for
+    /// it -- put into it, or taken out of it if every one of them is there
+    /// already.
+    ///
+    /// Taken out of every disjunction of values in the top-level conjunction,
+    /// and a disjunction left with nothing in it goes altogether. Those which
+    /// are not there already are ORed onto the first of them, one at a time,
+    /// or where there is none, ANDed onto the end of the filter as a
+    /// disjunction of their own -- after the values `displaced` picks out are
+    /// taken out, which the ones put in would make no sense beside.
+    ///
+    /// Everything else in the filter is left as it was written.
+    pub(crate) fn toggle(
+        filter: Option<Predicate>,
+        read: ReadValue,
+        values: &[(String, Predicate)],
+        displaced: &dyn Fn(&str) -> bool,
+    ) -> Option<Predicate> {
+        let held = filter.as_ref().map(|f| f.values(read)).unwrap_or_default();
+        let missing: Vec<&Predicate> = values
+            .iter()
+            .filter(|(value, _)| !held.contains(value))
+            .map(|(_, predicate)| predicate)
+            .collect();
+        if missing.is_empty() {
+            return remove(filter?, read, &|t| values.iter().any(|(v, _)| v == t));
+        }
+
+        let new = missing.iter().copied().cloned().reduce(Predicate::or);
+        let Some(filter) = filter.and_then(|f| remove(f, read, displaced)) else {
+            return new;
+        };
+        let mut added = false;
+        let filter = filter.map_conjuncts(&mut |p| {
+            if added || disjunction_of(&p, read).is_none() {
+                return Some(p);
+            }
+            added = true;
+            Some(missing.iter().copied().cloned().fold(p, Predicate::or))
+        });
+        match added {
+            true => filter,
+            false => Predicate::both(filter, new),
+        }
+    }
+}
+
+/// The values a predicate ORs together, if that is all it does --
+/// `target == a | target >>> b`, or a single `target == a` -- each beside the
+/// part of it which asks for it.
+fn disjunction_of<'a>(
+    predicate: &'a Predicate,
+    read: ReadValue,
+) -> Option<Vec<(&'a Predicate, String)>> {
+    match predicate {
+        Predicate::Binary(lhs, Symbol::Or, rhs) => {
+            let mut values = disjunction_of(lhs, read)?;
+            values.extend(disjunction_of(rhs, read)?);
+            Some(values)
+        }
+        _ => Some(vec![(predicate, read(predicate)?)]),
+    }
+}
+
+/// The values `taken` picks out of each disjunction of values in the
+/// conjunction; `None` where nothing is left.
+///
+/// What is kept is kept as it was written, and ORed left to right as the
+/// parser reads a chain of them.
+fn remove(
+    predicate: Predicate,
+    read: ReadValue,
+    taken: &dyn Fn(&str) -> bool,
+) -> Option<Predicate> {
+    predicate.map_conjuncts(&mut |p| match disjunction_of(&p, read) {
+        Some(values) if values.iter().any(|(_, v)| taken(v)) => values
+            .into_iter()
+            .filter(|(_, v)| !taken(v))
+            .map(|(p, _)| p.clone())
+            .reduce(Predicate::or),
+        _ => Some(p),
+    })
 }
 
 #[cfg(test)]

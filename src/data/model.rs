@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
@@ -156,17 +157,23 @@ impl Event {
     /// same thing; the fields are kept as tracing wrote them rather than with
     /// the ones which have columns of their own taken out.
     pub(super) fn field(&self, name: &str) -> Option<&Value> {
-        self.fields
-            .as_ref()
-            .ok()?
-            .iter()
-            .find(|(f, _)| f == name)
-            .map(|(_, v)| v)
+        field(&self.fields, name)
     }
 
     pub(super) fn message(&self) -> Option<String> {
         Some(self.field("message")?.string()?.to_owned())
     }
+}
+
+/// The field `name` out of an event's or a span's fields; none at all where
+/// the subscriber failed to render them.
+fn field<'a>(fields: &'a Result<Vec<(String, Value)>, String>, name: &str) -> Option<&'a Value> {
+    fields
+        .as_ref()
+        .ok()?
+        .iter()
+        .find(|(f, _)| f == name)
+        .map(|(_, v)| v)
 }
 
 /// Events which have the same message and carry fields of the same names,
@@ -274,12 +281,7 @@ impl Span {
     /// One of the span's own fields, by name; none at all where the
     /// subscriber failed to render them.
     pub(super) fn field(&self, name: &str) -> Option<&Value> {
-        self.fields
-            .as_ref()
-            .ok()?
-            .iter()
-            .find(|(f, _)| f == name)
-            .map(|(_, v)| v)
+        field(&self.fields, name)
     }
 
     /// The time of the earliest event in this span or in any span inside it,
@@ -453,7 +455,7 @@ impl Model {
     }
 
     pub(super) fn span(&self, id: SpanId) -> &Span {
-        &self.spans[id.0.get() - 1]
+        &self.spans[id.index()]
     }
 
     pub(super) fn event(&self, id: EventId) -> &Event {
@@ -640,21 +642,11 @@ impl Model {
 
         let fields = event_fields(event);
         for (name, _) in &fields {
-            // Kept in order as they are inserted rather than sorted
-            // afterwards, the way every other list here is: events arrive as
-            // they are read, and there is no point at which they stop.
-            if let Err(at) = self
-                .field_names
-                .binary_search_by(|seen| seen.as_str().cmp(name))
-            {
-                self.field_names.insert(at, name.clone());
-            }
+            insert_sorted(&mut self.field_names, name);
         }
         self.intern_kind(&fields);
-        if let Some(target) = &event.target
-            && let Err(at) = self.targets.binary_search(target)
-        {
-            self.targets.insert(at, target.clone());
+        if let Some(target) = &event.target {
+            insert_sorted(&mut self.targets, target);
         }
 
         self.events.push(Event {
@@ -728,9 +720,7 @@ impl Model {
         let id = SpanId::from_index(self.spans.len());
         if span.field_error.is_none() {
             for name in span.fields.keys() {
-                if let Err(at) = self.span_field_names.binary_search(name) {
-                    self.span_field_names.insert(at, name.clone());
-                }
+                insert_sorted(&mut self.span_field_names, name);
             }
         }
         let prefix = id_prefix(&span.name).to_owned();
@@ -942,24 +932,18 @@ impl Model {
     }
 }
 
-impl Extend<json::Event> for Model {
-    fn extend<I: IntoIterator<Item = json::Event>>(&mut self, events: I) {
+/// Owned or borrowed: a reread of files has the events already, and a
+/// command's events are handed over as they arrive.
+impl<E: Borrow<json::Event>> Extend<E> for Model {
+    fn extend<I: IntoIterator<Item = E>>(&mut self, events: I) {
         for event in events {
-            self.push(&event);
+            self.push(event.borrow());
         }
     }
 }
 
-impl<'a> Extend<&'a json::Event> for Model {
-    fn extend<I: IntoIterator<Item = &'a json::Event>>(&mut self, events: I) {
-        for event in events {
-            self.push(event);
-        }
-    }
-}
-
-impl FromIterator<json::Event> for Model {
-    fn from_iter<I: IntoIterator<Item = json::Event>>(events: I) -> Model {
+impl<E: Borrow<json::Event>> FromIterator<E> for Model {
+    fn from_iter<I: IntoIterator<Item = E>>(events: I) -> Model {
         let mut model = Model::new();
         model.extend(events);
         model.finish();
@@ -967,12 +951,14 @@ impl FromIterator<json::Event> for Model {
     }
 }
 
-impl<'a> FromIterator<&'a json::Event> for Model {
-    fn from_iter<I: IntoIterator<Item = &'a json::Event>>(events: I) -> Model {
-        let mut model = Model::new();
-        model.extend(events);
-        model.finish();
-        model
+/// Add `name` to a list kept in alphabetical order, if it is not there yet.
+///
+/// Kept in order as they are inserted rather than sorted afterwards, the way
+/// every other list here is: events arrive as they are read, and there is no
+/// point at which they stop.
+fn insert_sorted(names: &mut Vec<String>, name: &str) {
+    if let Err(at) = names.binary_search_by(|seen| seen.as_str().cmp(name)) {
+        names.insert(at, name.to_owned());
     }
 }
 

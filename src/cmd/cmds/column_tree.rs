@@ -6,6 +6,7 @@ use crate::{
         Column,
         args::{ParsedArg, ParsedArgKind, Symbol, shown},
         cmds::{typed, typed_target},
+        filter_line,
         predicate::{Atom, Predicate},
     },
     data::{
@@ -267,11 +268,7 @@ impl TreeSource for ColumnTree {
         );
         // Run as a line rather than set directly, so that it is a frame in
         // the history like any other filter, and saved.
-        let line = match filter {
-            Some(filter) => format!("filter {filter}"),
-            None => "filter".to_owned(),
-        };
-        session.handle_input(&line, view);
+        session.handle_input(&filter_line(filter), view);
     }
 
     fn lists_spans(&self) -> bool {
@@ -351,63 +348,19 @@ fn value_of(predicate: &Predicate, axis: &Axis) -> Option<String> {
     }
 }
 
-/// The values a predicate ORs together, if that is all it does --
-/// `target == a | target >>> b`, or a single `target == a` -- each beside the
-/// part of it which asks for it.
-fn disjunction_of<'a>(
-    predicate: &'a Predicate,
-    axis: &Axis,
-) -> Option<Vec<(&'a Predicate, String)>> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::Or, rhs) => {
-            let mut values = disjunction_of(lhs, axis)?;
-            values.extend(disjunction_of(rhs, axis)?);
-            Some(values)
-        }
-        _ => Some(vec![(predicate, value_of(predicate, axis)?)]),
-    }
-}
-
-/// The parts of the filter's top-level conjunction: `a & (b & c)` is `a`,
-/// `b` and `c`.
-pub(super) fn conjuncts(predicate: &Predicate) -> Vec<&Predicate> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            let mut parts = conjuncts(lhs);
-            parts.extend(conjuncts(rhs));
-            parts
-        }
-        _ => vec![predicate],
-    }
-}
-
-/// The values of the column the filter holds the events to: every value in a
-/// disjunction of them in the top-level conjunction, whether it asks for the
-/// value or for everything starting with it.
-///
-/// Only there, since that is the only place a value is sure to narrow the
-/// table to itself -- `level == warn | target == a` shows the events of every
-/// target, and `!(target == a)` the events of all but one.
+/// The values of the column the filter holds the events to; see
+/// [`ReadValue`](crate::cmd::predicate::ReadValue).
 fn filtered(filter: &Predicate, axis: &Axis) -> Vec<String> {
-    conjuncts(filter)
-        .into_iter()
-        .filter_map(|p| disjunction_of(p, axis))
-        .flatten()
-        .map(|(_, t)| t)
-        .collect()
+    filter.values(&|p| value_of(p, axis))
 }
 
 /// `column == literal` or `column >>> literal` -- or, for [`Symbol::Not`],
 /// `!column`, which `value` is the axis's line for.
 fn value_is(axis: &Axis, model: &Model, op: Symbol, value: &str) -> Predicate {
-    let column = Box::new(Predicate::Atom(Atom::Column(axis.column.clone())));
+    let column = Predicate::column(axis.column.clone());
     match op {
-        Symbol::Not => Predicate::Not(column),
-        op => Predicate::Binary(
-            column,
-            op,
-            Box::new(Predicate::Atom((axis.literal)(model, value))),
-        ),
+        Symbol::Not => Predicate::Not(Box::new(column)),
+        op => Predicate::binary(column, op, Predicate::Atom((axis.literal)(model, value))),
     }
 }
 
@@ -423,21 +376,15 @@ fn is_inside(path: &str, parent: &str, separator: Option<&str>) -> bool {
 }
 
 /// The filter with `value` put into it, or taken out of it if it is there
-/// already.
-///
-/// Taken out of every disjunction of values of the column in the top-level
-/// conjunction, and a disjunction left with nothing in it goes altogether. Put
-/// into the first of them, so that the values picked are ORed together -- or,
-/// where there is none, ANDed onto the end of the filter as a disjunction of
-/// its own.
+/// already; see [`Predicate::toggle`].
 ///
 /// A `parent` -- a value with others listed inside it -- goes in as
 /// `column >>> "value"`, to take them all in, and takes out the values inside
 /// it the filter held, since they are in it already. Taken out, it is taken
 /// out like any other. Put in, parent or not, it takes out the levels above
-/// it. The axis's line for no value goes in as `!column`.
-///
-/// Everything else in the filter is left as it was written.
+/// it: a level above would take it in along with everything else in that
+/// level, and the pick is for this value, not its neighbours. The axis's line
+/// for no value goes in as `!column`.
 fn toggle(
     filter: Option<Predicate>,
     axis: &Axis,
@@ -450,80 +397,13 @@ fn toggle(
         true => Symbol::StartsWith,
         false => Symbol::EqEq,
     };
-    let Some(filter) = filter else {
-        return Some(value_is(axis, model, op, value));
-    };
-    if filtered(&filter, axis).iter().any(|t| t == value) {
-        return remove(filter, axis, &|t| t == value);
-    }
-
-    // A level above it would take it in along with everything else in that
-    // level, so it goes: the pick is for this value, not its neighbours.
     let separator = axis.separator;
-    let filter = remove(filter, axis, &|t| {
-        is_inside(value, t, separator) || (parent && is_inside(t, value, separator))
-    });
-    let Some(filter) = filter else {
-        return Some(value_is(axis, model, op, value));
-    };
-    let mut added = false;
-    let filter = add(
+    Predicate::toggle(
         filter,
-        axis,
-        &value_is(axis, model, op.clone(), value),
-        &mut added,
-    );
-    Some(match added {
-        true => filter,
-        false => Predicate::Binary(
-            Box::new(filter),
-            Symbol::And,
-            Box::new(value_is(axis, model, op, value)),
-        ),
-    })
-}
-
-/// The values `taken` picks out of each disjunction of values of the column in
-/// the conjunction; `None` where nothing is left.
-///
-/// What is kept is kept as it was written, and ORed left to right as the
-/// parser reads a chain of them.
-fn remove(predicate: Predicate, axis: &Axis, taken: &dyn Fn(&str) -> bool) -> Option<Predicate> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            match (remove(*lhs, axis, taken), remove(*rhs, axis, taken)) {
-                (Some(lhs), Some(rhs)) => {
-                    Some(Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs)))
-                }
-                (one, None) | (None, one) => one,
-            }
-        }
-        predicate => match disjunction_of(&predicate, axis) {
-            Some(values) if values.iter().any(|(_, t)| taken(t)) => values
-                .into_iter()
-                .filter(|(_, t)| !taken(t))
-                .map(|(p, _)| p.clone())
-                .reduce(|lhs, rhs| Predicate::Binary(Box::new(lhs), Symbol::Or, Box::new(rhs))),
-            _ => Some(predicate),
-        },
-    }
-}
-
-/// `value` ORed onto the first disjunction of values of the column in the
-/// conjunction, with `added` set if there was one.
-fn add(predicate: Predicate, axis: &Axis, value: &Predicate, added: &mut bool) -> Predicate {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            let lhs = add(*lhs, axis, value, added);
-            let rhs = add(*rhs, axis, value, added);
-            Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs))
-        }
-        predicate if !*added && disjunction_of(&predicate, axis).is_some() => {
-            *added = true;
-            Predicate::Binary(Box::new(predicate), Symbol::Or, Box::new(value.clone()))
-        }
-        predicate => predicate,
-    }
+        &|p| value_of(p, axis),
+        &[(value.to_owned(), value_is(axis, model, op, value))],
+        &|t| is_inside(value, t, separator) || (parent && is_inside(t, value, separator)),
+    )
 }
 
 #[cfg(test)]

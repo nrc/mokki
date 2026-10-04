@@ -7,8 +7,9 @@ use crate::{
     UserError,
     cmd::{
         Column, Command,
-        args::{ParsedArg, ParsedArgKind, Symbol, shown},
-        cmds::{column_tree::conjuncts, placeholder_arg},
+        args::{ParsedArg, ParsedArgKind, shown},
+        cmds::{complete_word, placeholder_arg},
+        filter_line,
         predicate::{Atom, Predicate},
     },
     data::model::Model,
@@ -93,30 +94,15 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    if let Some(ParsedArgKind::Atom(a)) = arg.map(|a| &a.kind)
-        && before.last().and_then(unquoted) == Some(BY)
-        && !a.quoted
+    // Only a word the typed one is the start of: `events` finished as
+    // `event` would take a letter away.
+    if let Some(typed) = arg.and_then(ParsedArg::unquoted)
+        && before.last().and_then(ParsedArg::unquoted) == Some(BY)
+        && let words @ Completion::Suggestions(_) = complete_word(Some(typed), [EVENT, SPAN])
     {
-        // Only a word the typed one is the start of: `events` finished as
-        // `event` would take a letter away.
-        let words: Vec<String> = [EVENT, SPAN]
-            .into_iter()
-            .filter(|w| w.starts_with(a.text.as_str()))
-            .map(|w| format!("{w} "))
-            .collect();
-        if !words.is_empty() {
-            return Completion::Suggestions(words);
-        }
+        return words;
     }
     placeholder_arg(index, arg, "<FILTER?>")
-}
-
-/// The text of an unquoted atom.
-fn unquoted(arg: &ParsedArg) -> Option<&str> {
-    match &arg.kind {
-        ParsedArgKind::Atom(a) if !a.quoted => Some(a.text.as_str()),
-        _ => None,
-    }
 }
 
 /// What the arguments list the fields by -- `by event` or `by span`, or
@@ -128,14 +114,14 @@ fn parse_args(args: &[ParsedArg]) -> Result<(By, Option<&ParsedArg>), UserError>
 
     while let [arg, tail @ ..] = rest {
         rest = tail;
-        if unquoted(arg) == Some(BY) {
+        if arg.unquoted() == Some(BY) {
             // One argument too many, like a second filter -- rather than the
             // filter, which unquoted it never is.
             if by != By::All {
                 return Err(arg.error(format!("Unexpected argument: {arg}")));
             }
             match tail {
-                [word, tail @ ..] if let Some(word) = unquoted(word).and_then(by_word) => {
+                [word, tail @ ..] if let Some(word) = word.unquoted().and_then(by_word) => {
                     by = word;
                     rest = tail;
                 }
@@ -335,10 +321,7 @@ impl FieldsSidebar {
         // runs from -- in the middle of a walk through the history too -- and
         // run as a line rather than set directly, so that it is a frame in
         // the history like any other filter, and saved.
-        let line = match toggle(session.state.filter.clone(), &entry.fields) {
-            Some(filter) => format!("filter {filter}"),
-            None => "filter".to_owned(),
-        };
+        let line = filter_line(toggle(session.state.filter.clone(), &entry.fields));
         session.handle_input(&line, view);
     }
 }
@@ -477,132 +460,29 @@ impl SidebarController for FieldsSidebar {
 
 /// The field `predicate` asks for the events carrying, if it is `field(name)`
 /// and nothing else.
-fn field_of(predicate: &Predicate) -> Option<&str> {
+fn field_of(predicate: &Predicate) -> Option<String> {
     match predicate {
-        Predicate::Atom(Atom::Column(Column::Field(name))) => Some(name),
+        Predicate::Atom(Atom::Column(Column::Field(name))) => Some(name.clone()),
         _ => None,
     }
 }
 
-/// The fields a predicate ORs together, if that is all it does:
-/// `field(a) | field(b)`, which is also what `group(foo)` is read as, or a
-/// single `field(a)`.
-fn disjunction_of(predicate: &Predicate) -> Option<Vec<&str>> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::Or, rhs) => {
-            let mut fields = disjunction_of(lhs)?;
-            fields.extend(disjunction_of(rhs)?);
-            Some(fields)
-        }
-        _ => Some(vec![field_of(predicate)?]),
-    }
-}
-
-/// The fields the filter holds the events to carrying one of: every field in
-/// a disjunction of them in the top-level conjunction.
-///
-/// Only there, for the reason [`column_tree`](super::column_tree) gives for
-/// its values: `level == warn | field(a)` keeps events without `a` too.
+/// The fields the filter holds the events to carrying one of; see
+/// [`ReadValue`](crate::cmd::predicate::ReadValue). A disjunction of them is
+/// also what `group(foo)` is read as.
 fn filtered(filter: &Predicate) -> Vec<String> {
-    conjuncts(filter)
-        .into_iter()
-        .filter_map(disjunction_of)
-        .flatten()
-        .map(str::to_owned)
-        .collect()
-}
-
-/// `field(a) | field(b) | ...`, ORed left to right as the parser reads a chain
-/// of them; `None` for no fields at all.
-fn disjunction<S: AsRef<str>>(fields: &[S]) -> Option<Predicate> {
-    fields
-        .iter()
-        .map(|f| Predicate::Atom(Atom::Column(Column::Field(f.as_ref().to_owned()))))
-        .reduce(|lhs, rhs| Predicate::Binary(Box::new(lhs), Symbol::Or, Box::new(rhs)))
+    filter.values(&field_of)
 }
 
 /// The filter with `fields` put into it, or taken out of it if every one of
 /// them is there already -- for a field, whether it is, and for a group,
-/// whether the whole of it is.
-///
-/// Taken out of every disjunction of fields in the top-level conjunction, and
-/// a disjunction left with nothing in it goes altogether. Those which are not
-/// there already are ORed onto the first of them, or where there is none,
-/// ANDed onto the end of the filter as a disjunction of their own. Everything
-/// else in the filter is left as it was written.
+/// whether the whole of it is; see [`Predicate::toggle`].
 fn toggle(filter: Option<Predicate>, fields: &[String]) -> Option<Predicate> {
-    let held = filter.as_ref().map(filtered).unwrap_or_default();
-    let missing: Vec<&str> = fields
+    let fields: Vec<(String, Predicate)> = fields
         .iter()
-        .map(String::as_str)
-        .filter(|f| !held.iter().any(|h| h == f))
+        .map(|f| (f.clone(), Predicate::column(Column::Field(f.clone()))))
         .collect();
-    if missing.is_empty() {
-        return remove(filter?, fields);
-    }
-    let Some(filter) = filter else {
-        return disjunction(&missing);
-    };
-    let mut added = false;
-    let filter = add(filter, &missing, &mut added);
-    Some(match added {
-        true => filter,
-        false => Predicate::Binary(
-            Box::new(filter),
-            Symbol::And,
-            Box::new(disjunction(&missing)?),
-        ),
-    })
-}
-
-/// The predicate with `fields` taken out of each disjunction of fields in the
-/// conjunction; `None` where nothing is left.
-fn remove(predicate: Predicate, fields: &[String]) -> Option<Predicate> {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            match (remove(*lhs, fields), remove(*rhs, fields)) {
-                (Some(lhs), Some(rhs)) => {
-                    Some(Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs)))
-                }
-                (one, None) | (None, one) => one,
-            }
-        }
-        predicate => match disjunction_of(&predicate) {
-            Some(held) if held.iter().any(|h| fields.iter().any(|f| f == h)) => {
-                let kept: Vec<&str> = held
-                    .into_iter()
-                    .filter(|h| !fields.iter().any(|f| f == h))
-                    .collect();
-                disjunction(&kept)
-            }
-            _ => Some(predicate),
-        },
-    }
-}
-
-/// `fields` ORed one at a time onto the first disjunction of fields in the
-/// conjunction, with `added` set if there was one.
-fn add(predicate: Predicate, fields: &[&str], added: &mut bool) -> Predicate {
-    match predicate {
-        Predicate::Binary(lhs, Symbol::And, rhs) => {
-            let lhs = add(*lhs, fields, added);
-            let rhs = add(*rhs, fields, added);
-            Predicate::Binary(Box::new(lhs), Symbol::And, Box::new(rhs))
-        }
-        predicate if !*added && disjunction_of(&predicate).is_some() => {
-            *added = true;
-            fields.iter().fold(predicate, |lhs, field| {
-                Predicate::Binary(
-                    Box::new(lhs),
-                    Symbol::Or,
-                    Box::new(Predicate::Atom(Atom::Column(Column::Field(
-                        (*field).to_owned(),
-                    )))),
-                )
-            })
-        }
-        predicate => predicate,
-    }
+    Predicate::toggle(filter, &field_of, &fields, &|_| false)
 }
 
 /// What each field under a label is indented by.
@@ -753,36 +633,84 @@ fn groups(model: &Model) -> Vec<Group<'_>> {
 
     let mut groups: Vec<Group> = groups
         .into_iter()
-        .map(|(messages, fields)| {
-            let mut aliases: Vec<Alias> = Vec::new();
-            for message in messages {
-                let id = id_of(message);
-                match aliases.iter_mut().find(|alias| alias.id == id) {
-                    Some(alias) => alias.messages.push(message),
-                    None => aliases.push(Alias {
-                        id,
-                        number: None,
-                        messages: vec![message],
-                    }),
-                }
-            }
-            Group { fields, aliases }
+        .map(|(messages, fields)| Group {
+            fields,
+            aliases: aliases(messages),
         })
         .collect();
+    number(
+        groups
+            .iter_mut()
+            .flat_map(|group| &mut group.aliases)
+            .collect(),
+    );
+    groups
+}
 
+/// The aliases of a group whose messages, or names, are `messages`: one for
+/// each id they give it, in the order the first message giving each comes.
+/// Not numbered yet; see [`number`].
+fn aliases<'a>(messages: impl IntoIterator<Item = Option<&'a str>>) -> Vec<Alias<'a>> {
+    let mut aliases: Vec<Alias> = Vec::new();
+    for message in messages {
+        let id = id_of(message);
+        match aliases.iter_mut().find(|alias| alias.id == id) {
+            Some(alias) => alias.messages.push(message),
+            None => aliases.push(Alias {
+                id,
+                number: None,
+                messages: vec![message],
+            }),
+        }
+    }
+    aliases
+}
+
+/// Number every alias whose id another has too, or which is empty, counting
+/// each id from one in the order the aliases are listed in.
+fn number(mut aliases: Vec<&mut Alias>) {
     let mut shared: HashMap<&str, usize> = HashMap::new();
-    for alias in groups.iter().flat_map(|group| &group.aliases) {
+    for alias in &aliases {
         *shared.entry(alias.id).or_default() += 1;
     }
     let mut numbers: HashMap<&str, usize> = HashMap::new();
-    for alias in groups.iter_mut().flat_map(|group| &mut group.aliases) {
+    for alias in &mut aliases {
         if shared[alias.id] > 1 || alias.id.is_empty() {
             let number = numbers.entry(alias.id).or_default();
             *number += 1;
             alias.number = Some(*number);
         }
     }
-    groups
+}
+
+/// The fields of a group, out of all of them, `filter` lists, if it lists the
+/// group for its own sake: all of them where the filter is an id one of its
+/// `aliases` has, or text its label holds, and otherwise those whose names
+/// hold the text.
+fn kept<'a>(
+    fields: impl IntoIterator<Item = &'a str> + Clone,
+    aliases: &[Alias],
+    filter: &Filter,
+) -> Option<Vec<&'a str>> {
+    let all = || holding(fields.clone(), "").collect();
+    match filter {
+        Filter::None => Some(all()),
+        Filter::Id(id, n) => aliases
+            .iter()
+            .any(|a| a.id == id && (*n == 0 || a.number == Some(*n)))
+            .then(all),
+        Filter::Text(text) => {
+            let labelled = aliases
+                .iter()
+                .filter_map(|alias| alias.messages[0])
+                .any(|message| cut(message).0.contains(text.as_str()));
+            if labelled {
+                return Some(all());
+            }
+            let fields: Vec<&str> = holding(fields, text).collect();
+            (!fields.is_empty()).then_some(fields)
+        }
+    }
 }
 
 /// The fields of the group `id` names, as `group(id)` reads it: `foo` for the
@@ -954,33 +882,10 @@ fn grouped(model: &Model, filter: &Filter) -> Listing {
     for group in groups(model) {
         // A group whose events carry nothing but a message has no fields to
         // list, but is still listed when it is looked for, by its label.
-        let (listed, fields): (bool, Vec<&str>) = match filter {
-            Filter::None => (true, matching(group.fields, "").collect()),
-            Filter::Id(id, n) => {
-                let listed = group
-                    .aliases
-                    .iter()
-                    .any(|a| a.id == id && (*n == 0 || a.number == Some(*n)));
-                (listed, matching(group.fields, "").collect())
-            }
-            Filter::Text(filter) => {
-                let labelled = group
-                    .aliases
-                    .iter()
-                    .filter_map(|alias| alias.messages[0])
-                    .any(|message| cut(message).0.contains(filter.as_str()));
-                match labelled {
-                    true => (true, matching(group.fields, "").collect()),
-                    false => {
-                        let fields: Vec<&str> = matching(group.fields, filter).collect();
-                        (!fields.is_empty(), fields)
-                    }
-                }
-            }
-        };
-        if !listed {
+        let names = group.fields.iter().map(String::as_str);
+        let Some(fields) = kept(names, &group.aliases, filter) else {
             continue;
-        }
+        };
 
         let label = listing.lines.len();
         for alias in &group.aliases {
@@ -1053,18 +958,7 @@ fn span_groups(model: &Model) -> Vec<SpanGroup<'_>> {
     }
 
     let mut groups = gather(&spans, &children, roots);
-    let mut shared: HashMap<&str, usize> = HashMap::new();
-    each_alias(&mut groups, &mut |alias| {
-        *shared.entry(alias.id).or_default() += 1
-    });
-    let mut numbers: HashMap<&str, usize> = HashMap::new();
-    each_alias(&mut groups, &mut |alias| {
-        if shared[alias.id] > 1 || alias.id.is_empty() {
-            let number = numbers.entry(alias.id).or_default();
-            *number += 1;
-            alias.number = Some(*number);
-        }
-    });
+    number(every_alias(&mut groups));
     groups
 }
 
@@ -1094,35 +988,24 @@ fn gather<'a>(
     groups
         .into_iter()
         .map(|(fields, names, members)| {
-            let mut aliases: Vec<Alias> = Vec::new();
-            for name in names {
-                let id = id_of(Some(name));
-                match aliases.iter_mut().find(|alias| alias.id == id) {
-                    Some(alias) => alias.messages.push(Some(name)),
-                    None => aliases.push(Alias {
-                        id,
-                        number: None,
-                        messages: vec![Some(name)],
-                    }),
-                }
-            }
             let inside = members.iter().flat_map(|&i| children[i].iter().copied());
             SpanGroup {
                 fields: fields.to_vec(),
-                aliases,
+                aliases: aliases(names.into_iter().map(Some)),
                 children: gather(spans, children, inside.collect()),
             }
         })
         .collect()
 }
 
-/// Call `f` on every alias of every group in the tree, in the order the tree
-/// is listed in.
-fn each_alias<'a>(groups: &mut [SpanGroup<'a>], f: &mut impl FnMut(&mut Alias<'a>)) {
+/// Every alias of every group in the tree, in the order the tree is listed in.
+fn every_alias<'b, 'a>(groups: &'b mut [SpanGroup<'a>]) -> Vec<&'b mut Alias<'a>> {
+    let mut aliases = Vec::new();
     for group in groups {
-        group.aliases.iter_mut().for_each(&mut *f);
-        each_alias(&mut group.children, f);
+        aliases.extend(&mut group.aliases);
+        aliases.extend(every_alias(&mut group.children));
     }
+    aliases
 }
 
 /// The listing of `fields by span`: each group the filter leaves, drawn in a
@@ -1145,36 +1028,15 @@ fn spanned(model: &Model, filter: &Filter) -> Listing {
 }
 
 /// The fields of `group` the filter lists, if it lists the group for its own
-/// sake rather than only for the groups inside it to hang from: all of them
-/// where the filter is an id the group has or text its label holds.
-fn kept<'a>(group: &SpanGroup<'a>, filter: &Filter) -> Option<Vec<&'a str>> {
-    let all = || holding(group.fields.iter().copied(), "").collect();
-    match filter {
-        Filter::None => Some(all()),
-        Filter::Id(id, n) => group
-            .aliases
-            .iter()
-            .any(|a| a.id == id && (*n == 0 || a.number == Some(*n)))
-            .then(all),
-        Filter::Text(text) => {
-            let labelled = group
-                .aliases
-                .iter()
-                .filter_map(|alias| alias.messages[0])
-                .any(|name| cut(name).0.contains(text.as_str()));
-            if labelled {
-                return Some(all());
-            }
-            let fields: Vec<&str> = holding(group.fields.iter().copied(), text).collect();
-            (!fields.is_empty()).then_some(fields)
-        }
-    }
+/// sake rather than only for the groups inside it to hang from; see [`kept`].
+fn span_kept<'a>(group: &SpanGroup<'a>, filter: &Filter) -> Option<Vec<&'a str>> {
+    kept(group.fields.iter().copied(), &group.aliases, filter)
 }
 
 /// Whether the filter lists `group` or any group inside it, which is whether
 /// it is drawn.
 fn drawn(group: &SpanGroup, filter: &Filter) -> bool {
-    kept(group, filter).is_some() || group.children.iter().any(|g| drawn(g, filter))
+    span_kept(group, filter).is_some() || group.children.iter().any(|g| drawn(g, filter))
 }
 
 /// Draw `group` into the listing, and the groups inside it, if the filter
@@ -1195,7 +1057,7 @@ fn draw(
     if !drawn(group, filter) {
         return;
     }
-    let listed = kept(group, filter).unwrap_or_default();
+    let listed = span_kept(group, filter).unwrap_or_default();
     let inside: Vec<&SpanGroup> = group.children.iter().filter(|g| drawn(g, filter)).collect();
     // The tree carried on down past the group, so that its fields and the
     // rest of its label read as its own rather than as the start of the next

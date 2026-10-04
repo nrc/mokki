@@ -2,7 +2,7 @@ use crate::{
     UserError,
     cmd::{
         Command,
-        args::{Atom, ParsedArg, ParsedArgKind},
+        args::{ParsedArg, ParsedArgKind},
         cmds::{ALL, file_args, file_list, same_file, typed_path},
     },
     data::model::Model,
@@ -35,20 +35,8 @@ FILE: a file which is open; use quotes for a path with a `/` in it.
 fn close(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     // Read before the input is looked at, so that a line with nothing in it
     // is told what it is missing whatever there is to close.
-    let all = match args.as_slice() {
-        [
-            ParsedArg {
-                kind:
-                    ParsedArgKind::Atom(Atom {
-                        text,
-                        quoted: false,
-                        ..
-                    }),
-                ..
-            },
-        ] => text == ALL,
-        _ => false,
-    };
+    let is_all = |a: &ParsedArg| a.unquoted() == Some(ALL);
+    let all = matches!(args.as_slice(), [arg] if is_all(arg));
     let paths = if all {
         Vec::new()
     } else {
@@ -56,11 +44,7 @@ fn close(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     };
     // Among other files, `all` is ambiguous: every file, or one called `all`.
     // A file of that name is closed by quoting it.
-    if args.len() > 1
-        && args.iter().any(|a| {
-            matches!(&a.kind, ParsedArgKind::Atom(Atom { text, quoted: false, .. }) if text == ALL)
-        })
-    {
+    if args.len() > 1 && args.iter().any(is_all) {
         return Err(UserError::Other(format!(
             "`{ALL}` closes every file, so it goes on its own; quote it to close a file called {ALL}"
         )));

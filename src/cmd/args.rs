@@ -239,6 +239,16 @@ impl ParsedArg {
         }
     }
 
+    /// The text of an unquoted atom, or `None` for any other argument: a
+    /// keyword or an operator is only ever typed bare, and quoted, the same
+    /// text is a string.
+    pub(crate) fn unquoted(&self) -> Option<&str> {
+        match &self.kind {
+            ParsedArgKind::Atom(a) if !a.quoted => Some(&a.text),
+            _ => None,
+        }
+    }
+
     /// An error about this argument, pointed at where the argument was typed
     /// if it is one which knows.
     pub(crate) fn error(&self, message: String) -> UserError {

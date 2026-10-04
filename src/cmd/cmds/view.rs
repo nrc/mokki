@@ -3,7 +3,7 @@ use crate::{
     cmd::{
         CmdState, Command,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::by_prefix,
+        cmds::{by_prefix, complete_word, typed_word},
         predicate::Predicate,
     },
     data::{filter::span_path, model::Model},
@@ -104,18 +104,7 @@ fn complete_arg(
         return Completion::None;
     }
 
-    let typed = match arg.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a)) if !a.quoted => a.text.as_str(),
-        None => "",
-        _ => return Completion::None,
-    };
-    ViewMode::ALL
-        .iter()
-        .map(ToString::to_string)
-        .filter(|m| m.starts_with(typed))
-        .map(|m| format!("{m} "))
-        .collect::<Vec<_>>()
-        .into()
+    complete_word(typed_word(arg), ViewMode::ALL.map(|m| m.to_string()))
 }
 
 #[cfg(test)]

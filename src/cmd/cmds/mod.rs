@@ -205,32 +205,31 @@ fn state_of(arg: &ParsedArg) -> Result<StateOf<'_>, UserError> {
 fn by_prefix<T: Clone>(
     arg: &ParsedArg,
     typed: &str,
-    words: &[(String, T)],
+    words: &[(impl AsRef<str>, T)],
     expected: &str,
 ) -> Result<T, UserError> {
-    if let Some((_, value)) = words.iter().find(|(w, _)| w == typed) {
+    if let Some((_, value)) = words.iter().find(|(w, _)| w.as_ref() == typed) {
         return Ok(value.clone());
     }
-    let matched: Vec<&(String, T)> = words.iter().filter(|(w, _)| w.starts_with(typed)).collect();
-    let (message, label, suggestions) = match matched.as_slice() {
+    let matched: Vec<_> = words
+        .iter()
+        .filter(|(w, _)| w.as_ref().starts_with(typed))
+        .collect();
+    let (message, label, matched) = match matched.as_slice() {
         [(_, value)] => return Ok(value.clone()),
         [] => (
             format!("Expected {expected}: found `{typed}`"),
             "expected one of",
-            words.iter().map(|(w, _)| w.clone()).collect(),
+            words.iter().collect(),
         ),
-        matched => (
+        _ => (
             format!("`{typed}` is ambiguous"),
             "could be any of",
-            matched.iter().map(|(w, _)| w.clone()).collect(),
+            matched,
         ),
     };
-    match arg.error(message) {
-        // An argument with no span in the line has nowhere to draw the
-        // suggestions under.
-        error @ UserError::Other(_) => Err(error),
-        error => Err(error.suggesting(label, suggestions)),
-    }
+    let suggestions = matched.iter().map(|(w, _)| w.as_ref().to_owned()).collect();
+    Err(arg.error(message).suggesting(label, suggestions))
 }
 
 /// The names an argument which names a command could be finished as, for
@@ -241,10 +240,8 @@ fn complete_command_name(index: usize, arg: Option<&ParsedArg>, extra: &[&str]) 
         return Completion::None;
     }
 
-    let arg = match arg.map(|a| &a.kind) {
-        Some(ParsedArgKind::Atom(a)) if !a.quoted => a.text.as_str(),
-        None => "",
-        _ => return Completion::None,
+    let Some(arg) = typed_word(arg) else {
+        return Completion::None;
     };
 
     // A finished name is followed by a space: the word is done, and whatever
@@ -258,6 +255,34 @@ fn complete_command_name(index: usize, arg: Option<&ParsedArg>, extra: &[&str]) 
         .flat_map(|c| c.completion_names(arg))
         .chain(extra.iter().copied().filter(|w| w.starts_with(arg)))
         .map(|c| format!("{c} "))
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// What an argument being completed has typed of a word: nothing, for an
+/// argument not yet started, or `None` for one which is no word -- quoted, or
+/// no atom -- and so nothing a word could finish.
+fn typed_word(arg: Option<&ParsedArg>) -> Option<&str> {
+    match arg {
+        None => Some(""),
+        Some(arg) => arg.unquoted(),
+    }
+}
+
+/// The completion for an argument which is one of a fixed list of `words`:
+/// those `typed` is the start of, each followed by a space, since the word is
+/// finished and what comes next is the next thing rather than more of it.
+fn complete_word(
+    typed: Option<&str>,
+    words: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Completion {
+    let Some(typed) = typed else {
+        return Completion::None;
+    };
+    words
+        .into_iter()
+        .filter(|w| w.as_ref().starts_with(typed))
+        .map(|w| format!("{} ", w.as_ref()))
         .collect::<Vec<_>>()
         .into()
 }

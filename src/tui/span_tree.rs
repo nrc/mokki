@@ -4,7 +4,10 @@
 use std::{collections::HashSet, ops::Range};
 
 use crate::{
-    cmd::predicate::{Atom, Predicate},
+    cmd::{
+        filter_line,
+        predicate::{Atom, Predicate},
+    },
     data::{
         display::{SpanNode, Tree},
         model::{SPAN_SEPARATOR, SpanId},
@@ -113,10 +116,7 @@ impl Shift {
             ),
             // `view` has no path for the whole trace, so the window is taken
             // out of the filter directly.
-            None => match Predicate::with_span_window(filter, None) {
-                Some(filter) => format!("filter {filter}"),
-                None => "filter".to_owned(),
-            },
+            None => filter_line(Predicate::with_span_window(filter, None)),
         }
     }
 }

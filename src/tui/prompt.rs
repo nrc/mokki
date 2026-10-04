@@ -505,12 +505,7 @@ impl Prompt {
             && hidden == 0
             && !lines.is_empty()
         {
-            let indicator = format!("{n}/{m}");
-            let width = u16::try_from(indicator.chars().count())
-                .unwrap_or(u16::MAX)
-                .min(inner.width);
-            let area = Rect::new(inner.right() - width, inner.y, width, 1);
-            frame.render_widget(Paragraph::new(indicator).right_aligned(), area);
+            draw_position(frame, inner, inner.y, n, m);
         }
 
         let y = inner.y.saturating_add(prompt_row).min(inner.bottom() - 1);
@@ -524,12 +519,7 @@ impl Prompt {
             } else {
                 cycle.index
             };
-            let indicator = format!("{}/{}", index, cycle.candidates.len());
-            let width = u16::try_from(indicator.chars().count())
-                .unwrap_or(u16::MAX)
-                .min(inner.width);
-            let area = Rect::new(inner.right() - width, y, width, 1);
-            frame.render_widget(Paragraph::new(indicator).right_aligned(), area);
+            draw_position(frame, inner, y, index, cycle.candidates.len());
 
             // No cursor while cycling: the prompt holds a candidate rather
             // than anything the user typed, so there is nowhere in it to point
@@ -674,6 +664,17 @@ impl Prompt {
 
         None
     }
+}
+
+/// `n/m` at the right end of row `y` of `inner`: where in a list of `m` the
+/// prompt is, as a walk through the history or a cycle through completions.
+fn draw_position(frame: &mut Frame, inner: Rect, y: u16, n: usize, m: usize) {
+    let indicator = format!("{n}/{m}");
+    let width = u16::try_from(indicator.chars().count())
+        .unwrap_or(u16::MAX)
+        .min(inner.width);
+    let area = Rect::new(inner.right() - width, y, width, 1);
+    frame.render_widget(Paragraph::new(indicator).right_aligned(), area);
 }
 
 #[cfg(test)]

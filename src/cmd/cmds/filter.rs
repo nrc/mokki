@@ -2,7 +2,7 @@ use crate::{
     UserError,
     cmd::{
         CmdState, Command,
-        args::{Atom, ParsedArg, ParsedArgKind, Symbol},
+        args::{ParsedArg, ParsedArgKind, Symbol},
         cmds::placeholder_arg,
         predicate::Predicate,
     },
@@ -34,19 +34,9 @@ impl Command {
             // `&=` or `|=` in front: the rest of the line is joined to the
             // filter already set rather than put in its place. With no filter
             // set there is nothing to join it to, and the rest is the filter.
-            if let [
-                ParsedArg {
-                    kind:
-                        ParsedArgKind::Atom(Atom {
-                            text,
-                            quoted: false,
-                            ..
-                        }),
-                    ..
-                },
-                rest @ ..,
-            ] = args.as_slice()
-                && let Ok(symbol @ (Symbol::AndEq | Symbol::OrEq)) = text.parse::<Symbol>()
+            if let [first, rest @ ..] = args.as_slice()
+                && let Some(Ok(symbol @ (Symbol::AndEq | Symbol::OrEq))) =
+                    first.unquoted().map(str::parse::<Symbol>)
             {
                 let op = match symbol {
                     Symbol::AndEq => Symbol::And,

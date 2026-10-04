@@ -13,9 +13,8 @@ use crate::{
     Error, Options, UserError,
     cmd::{
         Column, Dispatcher,
-        args::Symbol,
         parse::{parse, parse_for_completion},
-        predicate::{Atom as PredicateAtom, Predicate},
+        predicate::Predicate,
         quote,
     },
     data::{display::Cache, json, model::Model},
@@ -1224,11 +1223,7 @@ impl State {
     /// change there.
     pub fn filter_predicate(&self) -> Option<Predicate> {
         self.sort_filters.iter().fold(self.filter.clone(), |p, c| {
-            let required = Predicate::Atom(PredicateAtom::Column(c.clone()));
-            Some(match p {
-                None => required,
-                Some(p) => Predicate::Binary(Box::new(p), Symbol::And, Box::new(required)),
-            })
+            Predicate::both(p, Some(Predicate::column(c.clone())))
         })
     }
 }
@@ -2682,10 +2677,10 @@ mod tests {
         // A required column is a filter to whoever is reading the status bar
         // -- where it came from is not the question the line answers -- so it
         // is written into the same list.
-        let level = Predicate::Binary(
-            Box::new(Predicate::Atom(PredicateAtom::Column(Column::Level))),
-            Symbol::Gte,
-            Box::new(Predicate::Atom(PredicateAtom::Number(3.0))),
+        let level = Predicate::binary(
+            Predicate::column(Column::Level),
+            crate::cmd::args::Symbol::Gte,
+            Predicate::Atom(crate::cmd::predicate::Atom::Number(3.0)),
         );
 
         assert_eq!(

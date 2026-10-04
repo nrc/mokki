@@ -134,7 +134,7 @@ fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
     // event, and only a field which is found in needs a name.
     if let Ok(fields) = &event.fields {
         for (name, value) in fields {
-            let text = field_value(value).loose_text();
+            let text = field_value(value).text();
             found.extend(occurrences(&text, term).map(|position| Found {
                 column: Column::Field(name.clone()),
                 position,

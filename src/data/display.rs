@@ -540,15 +540,7 @@ fn compare_values(a: &Option<ColumnValue>, b: &Option<ColumnValue>) -> Option<Or
         (None, None) => None,
         (None, Some(_)) => Some(Ordering::Less),
         (Some(_), None) => Some(Ordering::Greater),
-        (Some(a), Some(b)) => {
-            if a == b {
-                None
-            } else if a < b {
-                Some(Ordering::Less)
-            } else {
-                Some(Ordering::Greater)
-            }
-        }
+        (Some(a), Some(b)) => a.partial_cmp(b).filter(|o| o.is_ne()),
     }
 }
 
@@ -648,26 +640,12 @@ impl Column {
         }
     }
 
+    /// The text a value of this column is drawn as: the value's own, except
+    /// that a timestamp is a date in the `date` column.
     pub(super) fn stringify(&self, value: ColumnValue) -> String {
-        match self {
-            Column::Date => value.timestamp().strftime("%F").to_string(),
-            Column::Time => value.timestamp().strftime("%T.%6f").to_string(),
-            Column::Level => value.level().to_string(),
-            Column::Line | Column::ThreadId => value.number().to_string(),
-            // A thread is drawn by its name, which is what a person reading
-            // the log knows it as; the id is what is left when there is no
-            // name.
-            // `value` above keeps no thread which has neither half.
-            Column::Thread => value.thread().label().unwrap(),
-            Column::Message
-            | Column::Span
-            | Column::Target
-            | Column::Filename
-            | Column::Location
-            | Column::ThreadName => value.string(),
-            // A field is whichever kind the log line made it, so the column
-            // reads what it was given rather than one kind it knows.
-            Column::Field(_) => value.loose_text(),
+        match (self, value) {
+            (Column::Date, ColumnValue::Timestamp(t)) => t.strftime("%F").to_string(),
+            (_, value) => value.text(),
         }
     }
 }
@@ -697,50 +675,23 @@ pub(super) enum ColumnValue {
 }
 
 impl ColumnValue {
-    fn timestamp(self) -> Timestamp {
+    /// The text the value is drawn as, a timestamp as the time of day.
+    ///
+    /// Read off the value rather than the column, so that a field, which is
+    /// whichever kind the log line made it, reads as what it was given.
+    pub(super) fn text(self) -> String {
         match self {
-            ColumnValue::Timestamp(t) => t,
-            _ => unreachable!(),
-        }
-    }
-
-    fn string(self) -> String {
-        match self {
+            ColumnValue::Timestamp(t) => t.strftime("%T.%6f").to_string(),
             ColumnValue::String(s) => s,
-            _ => unreachable!(),
-        }
-    }
-
-    fn level(self) -> Level {
-        match self {
-            ColumnValue::Level(l) => l,
-            _ => unreachable!(),
-        }
-    }
-
-    /// Written back as a whole number, which is what every column holding one
-    /// has: `Display` for `f64` prints `20f64` as `20`, not `20.0`.
-    fn number(self) -> f64 {
-        match self {
-            ColumnValue::Number(n) => n,
-            _ => unreachable!(),
-        }
-    }
-
-    fn thread(self) -> Thread {
-        match self {
-            ColumnValue::Thread(t) => t,
-            _ => unreachable!(),
-        }
-    }
-
-    /// The text a value of no fixed kind is drawn as, which is what a field
-    /// holds: the column cannot say in advance which kind it will be, so it
-    /// reads whichever one the log line put there.
-    pub(super) fn loose_text(self) -> String {
-        match self {
+            ColumnValue::Level(l) => l.to_string(),
+            // Written back as a whole number, which is what every column
+            // holding one has: `Display` for `f64` prints `20f64` as `20`,
+            // not `20.0`.
             ColumnValue::Number(n) => n.to_string(),
-            value => value.string(),
+            // A thread is drawn by its name, which is what a person reading
+            // the log knows it as; the id is what is left when there is no
+            // name. `Column::value` keeps no thread which has neither half.
+            ColumnValue::Thread(t) => t.label().unwrap_or_default(),
         }
     }
 }
