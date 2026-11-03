@@ -63,23 +63,13 @@ use wrap::{Fitted, kept, truncate, wrap_lines};
 /// The columns left blank between one table column and the next.
 const COLUMN_GAP: u16 = 2;
 
-/// Which rows of a table are on show, for the panel's bottom border, or
+/// Which row of a table the cursor is on, for the panel's bottom border, or
 /// `None` when there is no row to name.
 ///
-/// Counted from one, and inclusive at both ends: this is read against the rows
-/// on the screen, not used to index anything.
-fn scroll_label(offset: usize, visible: u16, total: usize) -> Option<String> {
-    if total == 0 {
-        return None;
-    }
-
-    // At least the row at the offset, however little room the panel has: a
-    // label which counted backwards would be worse than none.
-    let last = offset
-        .saturating_add(usize::from(visible))
-        .clamp(offset + 1, total);
-
-    Some(format!(" {}-{} of {} ", offset + 1, last, total))
+/// Counted from one: this is read against the rows on the screen, not used to
+/// index anything.
+fn scroll_label(cursor: usize, total: usize) -> Option<String> {
+    (total > 0).then(|| format!(" {} of {total} ", cursor + 1))
 }
 
 /// How wide to draw each of a table's columns, in the width the panel has.
@@ -696,7 +686,8 @@ impl Tui {
         let page = usize::from(visible).max(1);
         let offset = self.scroll.min(total.saturating_sub(page));
 
-        frame.render_widget(labelled(block, offset, visible, total), area);
+        // The table has no selection, so its cursor is the row the arrows move.
+        frame.render_widget(labelled(block, offset, total), area);
 
         if inner.is_empty() {
             return;
@@ -741,7 +732,7 @@ impl Tui {
         let total = lines.len();
         let selected = self.span_nav.selected(&lines);
         let offset = centred(selected, visible, total);
-        frame.render_widget(labelled(block, offset, visible, total), area);
+        frame.render_widget(labelled(block, selected, total), area);
 
         if inner.is_empty() {
             return;
@@ -1108,11 +1099,11 @@ fn message_line(status: &Status, width: u16) -> String {
     format!("{}{continued}", truncate(&line, room))
 }
 
-/// The main panel's block with which rows are on show along its bottom: the
-/// scrollbar beside them says how far down they are, and this says which
-/// they are and how many there are in all.
-fn labelled(block: Block<'static>, offset: usize, visible: u16, total: usize) -> Block<'static> {
-    match scroll_label(offset, visible, total) {
+/// The main panel's block with the cursor's row along its bottom: the
+/// scrollbar beside the rows says how far down they are, and this says which
+/// row the cursor is on and how many there are in all.
+fn labelled(block: Block<'static>, cursor: usize, total: usize) -> Block<'static> {
+    match scroll_label(cursor, total) {
         Some(label) => block.title_bottom(Line::from(label).right_aligned()),
         None => block,
     }
@@ -3494,9 +3485,9 @@ mod tests {
         }
         show_content(&tui, &session, numbered(8));
         assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row3"]);
-        // And the count says so: the last five of the eight.
+        // And the count says so: the last page starts at the fourth of eight.
         let screen = drawn(&tui, 40, 20);
-        assert!(screen.contains("4-8 of 8"), "{screen}");
+        assert!(screen.contains(" 4 of 8 "), "{screen}");
     }
 
     #[test]
@@ -3533,13 +3524,29 @@ mod tests {
     }
 
     #[test]
-    fn the_bottom_border_says_which_rows_are_on_show() {
+    fn the_bottom_border_says_which_row_the_cursor_is_on() {
         let (mut tui, session) = bound();
         show_content(&tui, &session, numbered(20));
-        assert!(drawn(&tui, 40, 20).contains("1-5 of 20"));
+        assert!(drawn(&tui, 40, 20).contains(" 1 of 20 "));
 
         press_after_drawing(&mut tui, KeyCode::PageDown);
-        assert!(drawn(&tui, 40, 20).contains("6-10 of 20"));
+        assert!(drawn(&tui, 40, 20).contains(" 6 of 20 "));
+    }
+
+    #[test]
+    fn the_bottom_border_counts_the_selected_row_in_the_spans_view() {
+        // The tree keeps its selection in the middle of the panel, so the
+        // first row on show is not the one the cursor is on.
+        let model = Model::from_lines(span_lines(&[&["a", "b", "c", "d"], &["x"]]));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans"]);
+        tui.focus = Focus::Main;
+        drawn(&tui, 60, 20);
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Down));
+        let screen = drawn(&tui, 60, 20);
+        assert!(screen.contains(" 3 of 4 "), "{screen}");
     }
 
     #[test]
@@ -3554,7 +3561,7 @@ mod tests {
         let drawn = drawn(&tui, 40, 20);
         assert!(!drawn.contains(THUMB), "{drawn}");
         // The count is still there: it is what says how many rows there are.
-        assert!(drawn.contains("1-3 of 3"), "{drawn}");
+        assert!(drawn.contains(" 1 of 3 "), "{drawn}");
     }
 
     #[test]
@@ -3589,19 +3596,11 @@ mod tests {
     }
 
     #[test]
-    fn the_label_counts_the_rows_from_one_and_stops_at_the_last() {
-        // The last page is short, so the count has to end at the table rather
-        // than a panel's worth past the offset.
-        assert_eq!(scroll_label(0, 5, 20).unwrap(), " 1-5 of 20 ");
-        assert_eq!(scroll_label(15, 5, 20).unwrap(), " 16-20 of 20 ");
-        assert_eq!(scroll_label(18, 5, 20).unwrap(), " 19-20 of 20 ");
-        // A table which fits is still counted, so the total is always on show.
-        assert_eq!(scroll_label(0, 5, 3).unwrap(), " 1-3 of 3 ");
+    fn the_label_counts_the_rows_from_one() {
+        assert_eq!(scroll_label(0, 20).unwrap(), " 1 of 20 ");
+        assert_eq!(scroll_label(19, 20).unwrap(), " 20 of 20 ");
         // No rows, nothing to say.
-        assert_eq!(scroll_label(0, 5, 0), None);
-        // A panel with no room for a row still names the row at the offset,
-        // rather than counting backwards from it.
-        assert_eq!(scroll_label(4, 0, 20).unwrap(), " 5-5 of 20 ");
+        assert_eq!(scroll_label(0, 0), None);
     }
 
     #[test]
