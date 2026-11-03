@@ -378,6 +378,15 @@ impl Focus {
             &[Focus::Main, Focus::Input]
         }
     }
+
+    /// Which function key to use to shift focus to a panel.
+    fn key(self) -> u8 {
+        match self {
+            Focus::Main => 1,
+            Focus::Input => 2,
+            Focus::Side => 3,
+        }
+    }
 }
 
 impl Tui {
@@ -966,6 +975,19 @@ impl Tui {
             // command does, and anything else watching the session -- a
             // session file, another view -- sees the same ending.
             self.session().exit();
+            return;
+        }
+
+        // The ring is the panels on the screen, so a key for the side panel
+        // while it is closed falls through to the focused panel, which has
+        // nothing bound to it.
+        if let KeyCode::F(n) = key.code
+            && key.modifiers.is_empty()
+            && let Some(focus) = Focus::ring(self.shown.borrow().side_bar.is_some())
+                .iter()
+                .find(|f| f.key() == n)
+        {
+            self.focus = *focus;
             return;
         }
 
@@ -1851,7 +1873,7 @@ mod tests {
         let tui = typed(&[
             KeyCode::Char('a'),
             KeyCode::Up,
-            KeyCode::F(2),
+            KeyCode::F(12),
             KeyCode::Home,
         ]);
         assert_eq!(tui.prompt.input, "a");
@@ -2118,7 +2140,7 @@ mod tests {
         // The terminate check runs after every event, including the ones no key
         // is bound to, so it has to read the session rather than assume.
         let (mut tui, _session) = bound();
-        tui.handle_event(press(KeyCode::F(2)));
+        tui.handle_event(press(KeyCode::F(12)));
         tui.handle_event(Event::Resize(10, 10));
 
         assert!(!tui.terminated());
@@ -2183,6 +2205,20 @@ mod tests {
 
         for expected in [Focus::Input, Focus::Side, Focus::Main] {
             tui.handle_event(ctrl_tab(false));
+            assert_eq!(tui.focus, expected);
+        }
+    }
+
+    #[test]
+    fn the_function_keys_move_the_focus_to_their_panel() {
+        let (mut tui, session) = bound();
+        // Ignored rather than focusing a panel which is not on the screen.
+        tui.handle_event(press(KeyCode::F(3)));
+        assert_eq!(tui.focus, Focus::Input);
+
+        show_side_bar(&tui, &session, "help", "text");
+        for (n, expected) in [(1, Focus::Main), (3, Focus::Side), (2, Focus::Input)] {
+            tui.handle_event(press(KeyCode::F(n)));
             assert_eq!(tui.focus, expected);
         }
     }
