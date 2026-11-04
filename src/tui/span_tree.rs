@@ -129,9 +129,16 @@ pub(super) struct TreeLine<'a> {
     /// Which row of the span's events this line is, or `None` for the
     /// span's own.
     event: Option<usize>,
+    /// Whether this is the blank line after a span's events, which the
+    /// selection steps over.
+    gap: bool,
     /// The tree in front of the name, the name, and the mark after it, fitted
     /// into [`TREE_WIDTH`].
     pub(super) cell: String,
+    /// Where the line would be with every span opened all the way, from
+    /// nothing: what the position along the panel's border counts, so that
+    /// opening and closing spans leaves it alone.
+    pub(super) ordinal: usize,
     /// From one, at the top level on show.
     level: usize,
     /// The span at the top level this one is inside, or itself.
@@ -143,6 +150,7 @@ impl TreeLine<'_> {
     pub(super) fn row(&self) -> &[String] {
         match self.event {
             Some(i) => &self.node.events.rows[i],
+            None if self.gap => &[],
             None => &self.node.row,
         }
     }
@@ -159,13 +167,28 @@ impl TreeLine<'_> {
 impl SpanNav {
     /// Every span on show, in the order drawn.
     pub(super) fn lines<'a>(&self, tree: &'a Tree) -> Vec<TreeLine<'a>> {
-        let top = match self.shows_root(tree) {
+        let mut lines = Vec::new();
+        self.walk(
+            self.top(tree),
+            1,
+            &mut String::new(),
+            None,
+            &mut 0,
+            &mut lines,
+        );
+        lines
+    }
+
+    /// How many spans and events there are, on show or not.
+    pub(super) fn total(&self, tree: &Tree) -> usize {
+        self.top(tree).iter().map(|n| n.rows().count()).sum()
+    }
+
+    fn top<'a>(&self, tree: &'a Tree) -> &'a [SpanNode] {
+        match self.shows_root(tree) {
             true => std::slice::from_ref(&tree.root),
             false => &tree.root.children,
-        };
-        let mut lines = Vec::new();
-        self.walk(top, 1, &mut String::new(), None, &mut lines);
-        lines
+        }
     }
 
     /// Whether the root is at the top of the tree; see [`SpanNav::rooted`].
@@ -181,7 +204,14 @@ impl SpanNav {
                     .iter()
                     .position(|l| l.node.id == id && l.event == event)
             })
-            .unwrap_or_else(|| self.index.min(lines.len().saturating_sub(1)))
+            .unwrap_or_else(|| {
+                let at = self.index.min(lines.len().saturating_sub(1));
+                // A gap is never first, so there is always a line above it.
+                match lines.get(at) {
+                    Some(l) if l.gap => at - 1,
+                    _ => at,
+                }
+            })
     }
 
     /// Move the selection by `by`, `page` lines to a page. Both ends stop
@@ -197,6 +227,14 @@ impl SpanNav {
             Scroll::Down => (at + 1).min(last),
             Scroll::PageDown => (at + page).min(last),
         };
+        // A gap is never first, nor next to another, so there is always a
+        // line to step on to past it, or back from it at the end.
+        let down = matches!(by, Scroll::Down | Scroll::PageDown);
+        let to = match lines.get(to) {
+            Some(l) if l.gap && down && to < last => to + 1,
+            Some(l) if l.gap => to - 1,
+            _ => to,
+        };
         self.index = to;
         self.selected = lines.get(to).map(|l| (l.node.id, l.event));
     }
@@ -209,7 +247,8 @@ impl SpanNav {
     /// on screen to see change, so are left as they were too.
     ///
     /// A span without spans inside it has only collapsed and its events to
-    /// go between, since showing its spans would show nothing.
+    /// go between, since showing its spans would show nothing, and one
+    /// without events only collapsed and its spans.
     ///
     /// A span at the deepest level has its spans past what is drawn, so it
     /// opens to its events alone first. Opening it again moves the window
@@ -228,6 +267,7 @@ impl SpanNav {
             Opening::Full if deepest => (Opening::Full, true),
             Opening::Collapsed if !shows_spans(node, line.level) => (Opening::Full, false),
             Opening::Collapsed => (Opening::Spans, false),
+            Opening::Spans if node.events.rows.is_empty() => (Opening::Collapsed, false),
             Opening::Spans => (Opening::Full, false),
             Opening::Full => (Opening::Collapsed, false),
         };
@@ -259,6 +299,7 @@ impl SpanNav {
             None => return None,
             Some(Opening::Full) if shows_spans(node, line.level) => Opening::Spans,
             Some(Opening::Full | Opening::Spans) => Opening::Collapsed,
+            Some(Opening::Collapsed) if node.events.rows.is_empty() => Opening::Spans,
             Some(Opening::Collapsed) => Opening::Full,
         };
         self.put(line, to, all, false)
@@ -363,7 +404,7 @@ impl SpanNav {
         let spans = shows_spans(node, level);
         Some(if self.collapsed.contains(&node.path) {
             Opening::Collapsed
-        } else if self.full.contains(&node.path) {
+        } else if self.full.contains(&node.path) && !node.events.rows.is_empty() {
             Opening::Full
         } else if spans {
             Opening::Spans
@@ -404,13 +445,14 @@ impl SpanNav {
     /// Add the lines for `nodes`, siblings at `level`, and those of what is
     /// on show inside them. `rails` is the tree drawn in front of their
     /// branches: a line down past them for each level above with more to
-    /// come below.
+    /// come below. `count` is the [`TreeLine::ordinal`] of the next line.
     fn walk<'a>(
         &self,
         nodes: &'a [SpanNode],
         level: usize,
         rails: &mut String,
         top: Option<&'a SpanNode>,
+        count: &mut usize,
         lines: &mut Vec<TreeLine<'a>>,
     ) {
         for (i, node) in nodes.iter().enumerate() {
@@ -431,14 +473,23 @@ impl SpanNav {
                 Some(Opening::Full) if !shown && !node.children.is_empty() => COLLAPSED,
                 Some(Opening::Full) | None => "",
             };
+            // Kept with the mark rather than the name, so cutting a long name
+            // short never cuts the count.
+            let mark = match node.events.rows.len() {
+                0 => mark.to_owned(),
+                n => format!(" ({n}){mark}"),
+            };
             let top = top.unwrap_or(node);
             lines.push(TreeLine {
                 node,
                 event: None,
-                cell: cell(&format!("{rails}{branch}"), &node.name, mark),
+                gap: false,
+                cell: cell(&format!("{rails}{branch}"), &node.name, &mark),
+                ordinal: *count,
                 level,
                 top,
             });
+            *count += 1;
 
             let spans = shown && opening != Some(Opening::Collapsed);
             let len = rails.len();
@@ -453,14 +504,32 @@ impl SpanNav {
                     lines.push(TreeLine {
                         node,
                         event: Some(i),
+                        gap: false,
                         cell: cell.clone(),
+                        ordinal: *count + i,
                         level,
                         top,
                     });
                 }
+                lines.push(TreeLine {
+                    node,
+                    event: None,
+                    gap: true,
+                    cell,
+                    ordinal: *count + node.events.rows.len(),
+                    level,
+                    top,
+                });
             }
+            *count += node.events.rows.len();
             if spans {
-                self.walk(&node.children, level + 1, rails, Some(top), lines);
+                self.walk(&node.children, level + 1, rails, Some(top), count, lines);
+            } else {
+                *count += node
+                    .children
+                    .iter()
+                    .map(|c| c.rows().count())
+                    .sum::<usize>();
             }
             rails.truncate(len);
         }
@@ -568,7 +637,14 @@ mod tests {
         let tree = windowed(DEEP, None);
         assert_eq!(
             cells(&SpanNav::default(), &tree),
-            ["a ▾", "├─ b ▾", "│  └─ c ▸", "└─ b2 ▸", "x ▾", "└─ y ▸"]
+            [
+                "a ▾",
+                "├─ b ▾",
+                "│  └─ c ▸",
+                "└─ b2 (1) ▸",
+                "x ▾",
+                "└─ y (1) ▸"
+            ]
         );
     }
 
@@ -589,7 +665,7 @@ mod tests {
         let tree = windowed(DEEP, None);
         let mut nav = SpanNav::default();
         assert_eq!(nav.collapse(&tree, false), None);
-        assert_eq!(cells(&nav, &tree), ["a ▸", "x ▾", "└─ y ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a ▸", "x ▾", "└─ y (1) ▸"]);
 
         // Only `a` opens: what is inside it is left as it was, open here.
         assert_eq!(nav.expand(&tree, false), None);
@@ -603,7 +679,7 @@ mod tests {
         nav.expand(&tree, false);
         assert_eq!(
             cells(&nav, &tree),
-            ["a ▾", "├─ b ▸", "└─ b2 ▸", "x ▾", "└─ y ▸"]
+            ["a ▾", "├─ b ▸", "└─ b2 (1) ▸", "x ▾", "└─ y (1) ▸"]
         );
     }
 
@@ -620,6 +696,38 @@ mod tests {
     }
 
     #[test]
+    fn a_span_with_spans_but_no_events_goes_between_collapsed_and_its_spans() {
+        // Its events on show would be no more than a blank line under it.
+        // Opening all of `a` puts `b` as `a` is, so that is skipped too.
+        let tree = windowed(&[&["a", "b", "c"], &["a"]], None);
+        let mut nav = SpanNav::default();
+        select(&mut nav, &tree, "b");
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b ▸"]);
+        nav.expand(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b ▾", "   └─ c (1) ▸"]);
+        nav.collapse(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b ▸"]);
+        nav.collapse(&tree, false);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b ▾", "   └─ c (1) ▸"]);
+
+        select(&mut nav, &tree, "a");
+        nav.expand(&tree, true);
+        assert_eq!(
+            cells(&nav, &tree),
+            [
+                "a (1)",
+                "│",
+                "│",
+                "└─ b ▾",
+                "   └─ c (1)",
+                "      ",
+                "      "
+            ]
+        );
+    }
+
+    #[test]
     fn opening_the_deepest_level_moves_the_window_to_its_top_span() {
         // `x` is beside `a`, not inside it, so it goes with the level `a` is
         // on; `b2` is inside `a`, so it stays. `c` has no events of its own
@@ -632,7 +740,10 @@ mod tests {
         assert_eq!(shift.unwrap().line(&tree, None), r#"view spans "a.0""#);
 
         let tree = windowed(DEEP, Some("a"));
-        assert_eq!(cells(&nav, &tree), ["b ▾", "└─ c", "   └─ d ▸", "b2 ▸"]);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["b ▾", "└─ c ▾", "   └─ d (1) ▸", "b2 (1) ▸"]
+        );
         assert_eq!(selected(&nav, &tree), "c");
     }
 
@@ -646,7 +757,14 @@ mod tests {
         assert_eq!(nav.expand(&tree, false), None);
         assert_eq!(
             cells(&nav, &tree),
-            ["a ▾", "├─ b ▾", "│  └─ c ▸", "│     ", "└─ b2 ▸"]
+            [
+                "a (1) ▾",
+                "├─ b (1) ▾",
+                "│  └─ c (1) ▸",
+                "│     ",
+                "│     ",
+                "└─ b2 (1) ▸"
+            ]
         );
         assert_eq!(selected(&nav, &tree), "c");
 
@@ -657,7 +775,14 @@ mod tests {
         let tree = windowed(DEEPER, Some("a"));
         assert_eq!(
             cells(&nav, &tree),
-            ["b ▾", "└─ c", "   │", "   └─ d ▸", "b2 ▸"]
+            [
+                "b (1) ▾",
+                "└─ c (1)",
+                "   │",
+                "   │",
+                "   └─ d (1) ▸",
+                "b2 (1) ▸"
+            ]
         );
     }
 
@@ -665,7 +790,7 @@ mod tests {
     fn left_at_the_top_moves_the_window_up_a_level() {
         let mut nav = SpanNav::default();
         let tree = windowed(DEEP, Some("a |> b"));
-        assert_eq!(cells(&nav, &tree), ["c ▾", "└─ d ▸"]);
+        assert_eq!(cells(&nav, &tree), ["c ▾", "└─ d (1) ▸"]);
 
         // `c` is open, so the first press closes it and the second, with
         // nothing of it left on show, goes up.
@@ -718,7 +843,13 @@ mod tests {
         assert_eq!(nav.collapse(&tree, false), None);
         assert_eq!(
             cells(&nav, &tree),
-            ["<root> ▾", "├─ a ▾", "│  ├─ b ▸", "│  └─ b2 ▸", "└─ x ▸"]
+            [
+                "<root> (1) ▾",
+                "├─ a ▾",
+                "│  ├─ b ▸",
+                "│  └─ b2 (1) ▸",
+                "└─ x ▸"
+            ]
         );
         // The selection stays on the span it went up from.
         assert_eq!(selected(&nav, &tree), "x");
@@ -735,7 +866,7 @@ mod tests {
         let lines = nav.lines(&tree);
         assert_eq!(lines[1].cell, "│");
         assert_eq!(lines[1].row(), tree.root.events.rows[0]);
-        assert_eq!(lines[2].cell, "├─ a ▸");
+        assert_eq!(lines[3].cell, "├─ a ▸");
     }
 
     #[test]
@@ -747,9 +878,9 @@ mod tests {
         nav.collapse(&tree, false);
         select(&mut nav, &tree, "<root>");
         assert_eq!(nav.collapse(&tree, false), None);
-        assert_eq!(cells(&nav, &tree), ["<root> ▸"]);
+        assert_eq!(cells(&nav, &tree), ["<root> (1) ▸"]);
         assert_eq!(nav.collapse(&tree, false), None);
-        assert_eq!(cells(&nav, &tree)[..2], ["<root>", "│"]);
+        assert_eq!(cells(&nav, &tree)[..2], ["<root> (1)", "│"]);
     }
 
     #[test]
@@ -763,7 +894,7 @@ mod tests {
         nav.expand(&tree, false);
         select(&mut nav, &tree, "b");
         assert_eq!(nav.expand(&tree, false), None);
-        assert_eq!(cells(&nav, &tree)[..3], ["a ▾", "├─ b", "│  └─ c ▸"]);
+        assert_eq!(cells(&nav, &tree)[..3], ["a ▾", "├─ b ▾", "│  └─ c ▸"]);
         assert_eq!(selected(&nav, &tree), "b");
     }
 
@@ -780,7 +911,7 @@ mod tests {
 
         // And what it hands back leaves the root as it was.
         nav.follow(&tree, &fold(&["a.0"], Some("x.0")));
-        assert_eq!(cells(&nav, &tree), ["<root> ▸"]);
+        assert_eq!(cells(&nav, &tree), ["<root> (1) ▸"]);
     }
 
     #[test]
@@ -829,7 +960,7 @@ mod tests {
         else {
             panic!("not a tree");
         };
-        assert_eq!(cells(&SpanNav::default(), &tree), ["two ▸"]);
+        assert_eq!(cells(&SpanNav::default(), &tree), ["two (1) ▸"]);
     }
 
     #[test]
@@ -866,7 +997,7 @@ mod tests {
         let tree = windowed(DEEP, None);
         let mut nav = SpanNav::default();
         nav.follow(&tree, &fold(&["a.0"], Some("x.0 |> y.0")));
-        assert_eq!(cells(&nav, &tree), ["a ▸", "x ▾", "└─ y ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a ▸", "x ▾", "└─ y (1) ▸"]);
         assert_eq!(selected(&nav, &tree), "y");
     }
 
@@ -912,7 +1043,7 @@ mod tests {
         };
         let mut nav = SpanNav::default();
         nav.follow(&tree, &fold(&["a.1"], Some("a.1")));
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸", "a ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b (1) ▸", "a ▸"]);
         let lines = nav.lines(&tree);
         assert_eq!(nav.selected(&lines), 2);
 
@@ -921,7 +1052,7 @@ mod tests {
         nav.collapse(&tree, false);
         nav.step(&tree, Scroll::Down, 1);
         nav.expand(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▸", "a ▾", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a ▸", "a ▾", "└─ b (1) ▸"]);
         assert_eq!(nav.fold(&tree), fold(&["a.0"], Some("a.1")));
     }
 
@@ -933,13 +1064,13 @@ mod tests {
         // Only `a` opens to its events: `b` is left showing as it was.
         let tree = windowed(NESTED, None);
         let mut nav = SpanNav::default();
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1) ▸"]);
         assert_eq!(nav.expand(&tree, false), None);
-        assert_eq!(cells(&nav, &tree), ["a", "│", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1)", "│", "│", "└─ b (1) ▸"]);
         nav.expand(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▸"]);
         nav.expand(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1) ▸"]);
     }
 
     #[test]
@@ -949,14 +1080,14 @@ mod tests {
         let mut nav = SpanNav::default();
         select(&mut nav, &tree, "b");
         nav.expand(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b", "   "]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1)", "   ", "   "]);
         nav.expand(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1) ▸"]);
         // Right opens it as well, and left closes it.
         nav.expand(&tree, false);
-        assert_eq!(cells(&nav, &tree).len(), 3);
+        assert_eq!(cells(&nav, &tree).len(), 4);
         nav.collapse(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1) ▸"]);
     }
 
     #[test]
@@ -964,12 +1095,15 @@ mod tests {
         let tree = windowed(NESTED, None);
         let mut nav = SpanNav::default();
         nav.expand(&tree, true);
-        assert_eq!(cells(&nav, &tree), ["a", "│", "└─ b", "   "]);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["a (1)", "│", "│", "└─ b (1)", "   ", "   "]
+        );
         nav.expand(&tree, true);
-        assert_eq!(cells(&nav, &tree), ["a ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▸"]);
         // Collapsed inside, so opening `a` alone shows `b` collapsed.
         nav.expand(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1) ▸"]);
     }
 
     /// `a > b > c > d > e`, with `b2` beside `b`: each with an event of its
@@ -1007,14 +1141,18 @@ mod tests {
         assert_eq!(
             cells(&nav, &tree),
             [
-                "a",
+                "a (1)",
                 "│",
-                "├─ b",
+                "│",
+                "├─ b (1)",
                 "│  │",
-                "│  └─ c ▸",
+                "│  │",
+                "│  └─ c (1) ▸",
                 "│     ",
-                "└─ b2",
-                "   "
+                "│     ",
+                "└─ b2 (1)",
+                "   ",
+                "   ",
             ]
         );
         nav.expand(&tree, true);
@@ -1049,8 +1187,74 @@ mod tests {
         assert_eq!(line.row(), tree.root.children[0].events.rows[0]);
 
         nav.expand(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▸"]);
         assert_eq!(selected(&nav, &tree), "a");
+    }
+
+    #[test]
+    fn the_selection_steps_over_the_gap_after_a_span_s_events() {
+        // The gap has nothing to act on, and at the end of the tree there is
+        // nothing past it to step on to.
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav::default();
+        nav.expand(&tree, true);
+        let at = |nav: &SpanNav| nav.selected(&nav.lines(&tree));
+        select(&mut nav, &tree, "b");
+        assert_eq!(at(&nav), 3);
+        nav.step(&tree, Scroll::Up, 1);
+        assert_eq!(at(&nav), 1);
+        nav.step(&tree, Scroll::Down, 1);
+        assert_eq!(at(&nav), 3);
+        nav.step(&tree, Scroll::Down, 1);
+        nav.step(&tree, Scroll::Down, 1);
+        assert_eq!(at(&nav), 4);
+    }
+
+    #[test]
+    fn a_line_no_longer_on_show_never_leaves_the_selection_on_a_gap() {
+        // The selection falls back to the line it was on when its own goes,
+        // which can be a gap now.
+        let tree = windowed(NESTED, None);
+        let mut nav = SpanNav::default();
+        nav.expand(&tree, true);
+        nav.selected = None;
+        nav.index = 2;
+        assert!(nav.lines(&tree)[2].gap);
+        assert_eq!(nav.selected(&nav.lines(&tree)), 1);
+    }
+
+    #[test]
+    fn lines_are_counted_as_though_every_span_were_open() {
+        // `d` and its event are behind `c`'s mark, and `b2`'s and `y`'s
+        // events behind theirs, but they still count.
+        let tree = windowed(DEEP, None);
+        let nav = SpanNav::default();
+        let ordinals: Vec<usize> = nav.lines(&tree).iter().map(|l| l.ordinal).collect();
+        assert_eq!(ordinals, [0, 1, 2, 5, 7, 8]);
+        assert_eq!(nav.total(&tree), 10);
+    }
+
+    #[test]
+    fn a_span_counts_only_its_own_events_which_the_filter_leaves() {
+        // `a`'s error is filtered out and `b`'s event is not `a`'s own, so
+        // counting either would promise rows opening `a` does not show.
+        let lines = [
+            spanned(0, &["a"]),
+            spanned(1, &["a"]),
+            spanned(2, &["a"]).replace("INFO", "ERROR"),
+            spanned(3, &["a", "b"]),
+        ];
+        let state = State {
+            columns: vec![Column::Message],
+            view: ViewMode::Spans,
+            filter: Some(filter("level == info")),
+            ..State::default()
+        };
+        let DataKind::Tree(tree) = Cache::new().render(&Model::from_lines(lines), &state).kind
+        else {
+            panic!("not a tree");
+        };
+        assert_eq!(cells(&SpanNav::default(), &tree), ["a (2) ▾", "└─ b (1) ▸"]);
     }
 
     #[test]
@@ -1059,9 +1263,9 @@ mod tests {
         let tree = windowed(NESTED, None);
         let mut nav = SpanNav::default();
         nav.follow(&tree, &fold(&["a.0"], None));
-        assert_eq!(cells(&nav, &tree), ["a ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▸"]);
         nav.follow(&tree, &fold(&[], None));
-        assert_eq!(cells(&nav, &tree), ["a", "│", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1)", "│", "│", "└─ b (1) ▸"]);
         assert_eq!(nav.fold(&tree).collapsed, HashSet::new());
     }
 
@@ -1076,22 +1280,36 @@ mod tests {
         };
         select(&mut nav, &tree, "a");
         nav.collapse(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▸"]);
+        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a (1) ▸"]);
         nav.collapse(&tree, false);
         assert_eq!(
             cells(&nav, &tree),
-            ["<root> ▾", "└─ a", "   │", "   └─ b ▸"]
+            ["<root> ▾", "└─ a (1)", "   │", "   │", "   └─ b (1) ▸"]
         );
         nav.collapse(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▾", "   └─ b ▸"]);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["<root> ▾", "└─ a (1) ▾", "   └─ b (1) ▸"]
+        );
         // And with shift, `b` goes back with it.
         nav.expand(&tree, true);
         assert_eq!(
             cells(&nav, &tree),
-            ["<root> ▾", "└─ a", "   │", "   └─ b", "      "]
+            [
+                "<root> ▾",
+                "└─ a (1)",
+                "   │",
+                "   │",
+                "   └─ b (1)",
+                "      ",
+                "      "
+            ]
         );
         nav.collapse(&tree, true);
-        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▾", "   └─ b ▸"]);
+        assert_eq!(
+            cells(&nav, &tree),
+            ["<root> ▾", "└─ a (1) ▾", "   └─ b (1) ▸"]
+        );
     }
 
     #[test]
@@ -1100,9 +1318,9 @@ mod tests {
         let mut nav = SpanNav::default();
         select(&mut nav, &tree, "b");
         nav.collapse(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b", "   "]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1)", "   ", "   "]);
         nav.collapse(&tree, false);
-        assert_eq!(cells(&nav, &tree), ["a ▾", "└─ b ▸"]);
+        assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1) ▸"]);
     }
 
     #[test]
@@ -1113,8 +1331,8 @@ mod tests {
         let mut nav = SpanNav::default();
         select(&mut nav, &tree, "c");
         assert_eq!(nav.collapse(&tree, false), None);
-        assert_eq!(cells(&nav, &tree)[2..4], ["│  └─ c ▸", "│     "]);
+        assert_eq!(cells(&nav, &tree)[2..4], ["│  └─ c (1) ▸", "│     "]);
         assert_eq!(nav.collapse(&tree, false), None);
-        assert_eq!(cells(&nav, &tree)[2..4], ["│  └─ c ▸", "└─ b2 ▸"]);
+        assert_eq!(cells(&nav, &tree)[2..4], ["│  └─ c (1) ▸", "└─ b2 (1) ▸"]);
     }
 }

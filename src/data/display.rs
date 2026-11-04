@@ -126,7 +126,7 @@ pub struct SpanNode {
 impl SpanNode {
     /// This span's own row, every row of its table, and the same of the
     /// spans inside it, depth first. Boxed because it recurses.
-    fn rows(&self) -> Box<dyn Iterator<Item = &Vec<String>> + '_> {
+    pub(crate) fn rows(&self) -> Box<dyn Iterator<Item = &Vec<String>> + '_> {
         Box::new(
             std::iter::once(&self.row)
                 .chain(&self.events.rows)
@@ -284,16 +284,21 @@ fn span_tree(model: &Model, state: &State, columns: &[Column]) -> Tree {
         None => span_nodes(model, state, columns, model.root_spans()),
     };
     let unspanned = model.events().iter().filter(|e| e.span.is_none());
+    let times = || model.events().iter().filter_map(|e| e.time);
     Tree {
         heading: heading(&Column::Span, state),
         window,
-        // It has no fields, and its time is every event's: nothing of its
-        // own for any column.
+        // It has no fields, and its time is every event's.
         root: SpanNode {
             id: None,
             name: ROOT_NAME.to_owned(),
             path: String::new(),
-            row: vec![String::new(); columns.len()],
+            row: span_row(
+                times().min(),
+                times().max(),
+                columns.iter().map(|_| None).collect(),
+                columns,
+            ),
             events: table(model, state, columns, true, unspanned),
             children,
         },
@@ -369,7 +374,7 @@ fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]
                 id: Some(id),
                 name: span.name.clone(),
                 path: span.path.clone(),
-                row: span_row(span, values, columns),
+                row: span_row(span.first_time(), span.last_time(), values, columns),
                 events,
                 children,
             })
@@ -389,9 +394,14 @@ fn asks_about_a_field(predicate: &Predicate) -> bool {
 /// A span's row: its values as text, as an event's are, except its time,
 /// which is the stretch from its first event to its last rather than the
 /// first alone, which is what it sorts by.
-fn span_row(span: &Span, values: Vec<Option<ColumnValue>>, columns: &[Column]) -> Vec<String> {
+fn span_row(
+    first: Option<Timestamp>,
+    last: Option<Timestamp>,
+    values: Vec<Option<ColumnValue>>,
+    columns: &[Column],
+) -> Vec<String> {
     let mut row = stringify_row(values, columns);
-    if let (Some(first), Some(last)) = (span.first_time(), span.last_time()) {
+    if let (Some(first), Some(last)) = (first, last) {
         for (cell, column) in row.iter_mut().zip(columns) {
             if *column == Column::Time {
                 *cell = time_range(first, last);
@@ -1372,6 +1382,26 @@ mod tests {
         );
         // A span with the one event has the one time, not a range of it.
         assert_eq!(tree.root.children[0].children[0].row[0], "07:04:38.000003");
+    }
+
+    #[test]
+    fn the_root_s_time_runs_from_the_first_event_to_the_last_in_any_span() {
+        // The root holds every span, so its time is theirs as well as that of
+        // the events outside every span, here the earliest and the latest.
+        let model = Model::from_lines([
+            spanned(9, "late", &[]),
+            spanned(3, "early", &[("outer", 7)]),
+            spanned(5, "middle", &[]),
+        ]);
+        let state = State {
+            columns: vec![Column::Time, Column::Message],
+            view: ViewMode::Spans,
+            ..State::default()
+        };
+        let DataKind::Tree(tree) = Cache::new().render(&model, &state).kind else {
+            panic!("not a tree");
+        };
+        assert_eq!(tree.root.row, ["07:04:38.000003-000009", ""]);
     }
 
     #[test]

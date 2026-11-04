@@ -732,7 +732,9 @@ impl Tui {
         let total = lines.len();
         let selected = self.span_nav.selected(&lines);
         let offset = centred(selected, visible, total);
-        frame.render_widget(labelled(block, selected, total), area);
+        let at = lines.get(selected).map_or(0, |l| l.ordinal);
+        let label = labelled(block, at, self.span_nav.total(tree));
+        frame.render_widget(label, area);
 
         if inner.is_empty() {
             return;
@@ -3086,7 +3088,7 @@ mod tests {
         // As wide as its widest line, and as the message column's heading,
         // there being no message in any span's row. The heading is the
         // `span` column's, with its arrow: the default sort is by it.
-        let tree = "└─ inner ▸".chars().count();
+        let tree = "└─ inner (1) ▸".chars().count();
         let blank = |text: &str| " ".repeat(tree - text.chars().count());
         let message = " ".repeat("message".len());
         assert_eq!(
@@ -3097,24 +3099,24 @@ mod tests {
             panel[1],
             format!("outer ▾{}{gap}{message}{gap}0", blank("outer ▾"))
         );
-        assert_eq!(panel[2], format!("└─ inner ▸{gap}{message}{gap}1"));
+        assert_eq!(panel[2], format!("└─ inner (1) ▸{gap}{message}{gap}1"));
     }
 
     #[test]
     fn the_tree_column_is_at_least_as_wide_as_its_heading() {
-        // Spans with names shorter than `span ▼` would otherwise cut the
-        // heading short.
+        // Spans with names shorter than the heading would otherwise cut it
+        // short.
         let (tui, session) = bound();
         let mut data = spans(vec![crate::cmd::Column::Message], &[&["a"]]);
         let DataKind::Tree(tree) = &mut data.kind else {
             panic!("not a tree");
         };
-        Arc::make_mut(tree).heading = "span ▼".to_owned();
+        Arc::make_mut(tree).heading = "span, sorted ▼".to_owned();
         show_content(&tui, &session, data);
 
         let panel = main_panel(&tui, 60, 20);
         let gap = " ".repeat(usize::from(COLUMN_GAP));
-        assert_eq!(panel[0], format!("span ▼{gap}message"));
+        assert_eq!(panel[0], format!("span, sorted ▼{gap}message"));
     }
 
     #[test]
@@ -3150,7 +3152,7 @@ mod tests {
         assert_eq!(window().as_deref(), Some("a.0"));
         let panel = main_panel(&tui, 60, 20);
         assert!(panel[1].starts_with("b "), "{panel:?}");
-        assert_eq!(selected(&tui), "└─ c");
+        assert_eq!(selected(&tui), "└─ c ▾");
 
         // And back up: `b` is open, so it closes first.
         tui.handle_event(press(KeyCode::Up));
@@ -3172,18 +3174,19 @@ mod tests {
         // of its own, with the tree carried on down beside it to `b`.
         tui.handle_event(press(KeyCode::Char(' ')));
         assert_eq!(
-            main_panel(&tui, 60, 20)[1..4],
+            main_panel(&tui, 60, 20)[1..5],
             [
-                "a       07:04:38.000000-000001",
-                "│       07:04:38.000000         m        info",
-                "└─ b ▸  07:04:38.000001",
+                "a (1)       07:04:38.000000-0000",
+                "│           07:04:38.000000       m        info",
+                "│",
+                "└─ b (1) ▸  07:04:38.000001",
             ]
         );
 
         tui.handle_event(press(KeyCode::Enter));
         assert_eq!(
             main_panel(&tui, 60, 20)[1..3],
-            ["a ▸     07:04:38.000000-000001", ""]
+            ["a (1) ▸  07:04:38.000000-000001", ""]
         );
 
         // With shift, `b` goes the same way as `a`: round to its events.
@@ -3191,16 +3194,16 @@ mod tests {
         tui.handle_event(shifted(KeyCode::Char(' ')));
         tui.handle_event(shifted(KeyCode::Enter));
         let panel = main_panel(&tui, 60, 20);
-        assert_eq!(panel[3], "└─ b    07:04:38.000001");
-        assert_eq!(panel[4], "        07:04:38.000001         m        info");
+        assert_eq!(panel[4], "└─ b (1)  07:04:38.000001");
+        assert_eq!(panel[5], "          07:04:38.000001         m        info");
 
         // Right is space again, and left the same steps backwards.
         tui.handle_event(shifted(KeyCode::Left));
         assert_eq!(
             main_panel(&tui, 60, 20)[1..4],
             [
-                "a ▾     07:04:38.000000-000001",
-                "└─ b ▸  07:04:38.000001",
+                "a (1) ▾     07:04:38.000000-0000",
+                "└─ b (1) ▸  07:04:38.000001",
                 "",
             ]
         );
@@ -3546,7 +3549,11 @@ mod tests {
         tui.handle_event(press(KeyCode::Down));
         tui.handle_event(press(KeyCode::Down));
         let screen = drawn(&tui, 60, 20);
-        assert!(screen.contains(" 3 of 4 "), "{screen}");
+        assert!(screen.contains(" 3 of 7 "), "{screen}");
+        // `d` and its event are behind `c`'s mark, and are stepped over.
+        tui.handle_event(press(KeyCode::Down));
+        let screen = drawn(&tui, 60, 20);
+        assert!(screen.contains(" 6 of 7 "), "{screen}");
     }
 
     #[test]
