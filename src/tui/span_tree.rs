@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-use super::wrap::truncate;
+use super::wrap::{kept, truncate};
 
 /// The most the tree column is ever given, in characters: the tree in front
 /// of a name, the name, and the mark after it. A deep tree of long names would
@@ -135,6 +135,9 @@ pub(super) struct TreeLine<'a> {
     /// The tree in front of the name, the name, and the mark after it, fitted
     /// into [`TREE_WIDTH`].
     pub(super) cell: String,
+    /// Where the search and highlighted terms are in [`TreeLine::cell`]: in
+    /// the span's name, on its own line, and nowhere on its events'.
+    pub(super) marked: Vec<Range<usize>>,
     /// Where the line would be with every span opened all the way, from
     /// nothing: what the position along the panel's border counts, so that
     /// opening and closing spans leaves it alone.
@@ -155,12 +158,13 @@ impl TreeLine<'_> {
         }
     }
 
-    /// Where the search term is in [`TreeLine::row`]: only events are
-    /// searched.
+    /// Where the search and highlighted terms are in [`TreeLine::row`].
     pub(super) fn found(&self) -> &[(usize, Range<usize>)] {
-        self.event
-            .and_then(|i| self.node.events.found.get(i))
-            .map_or(&[], Vec::as_slice)
+        match self.event {
+            Some(i) => self.node.events.found.get(i).map_or(&[], Vec::as_slice),
+            None if self.gap => &[],
+            None => &self.node.found,
+        }
     }
 }
 
@@ -507,11 +511,18 @@ impl SpanNav {
                 n => format!(" ({n}){mark}"),
             };
             let top = top.unwrap_or(node);
+            let (cell, marked) = cell(
+                &format!("{rails}{branch}"),
+                &node.name,
+                &mark,
+                &node.name_found,
+            );
             lines.push(TreeLine {
                 node,
                 event: None,
                 gap: false,
-                cell: cell(&format!("{rails}{branch}"), &node.name, &mark),
+                cell,
+                marked,
                 ordinal: *count,
                 level,
                 top,
@@ -533,6 +544,7 @@ impl SpanNav {
                         event: Some(i),
                         gap: false,
                         cell: cell.clone(),
+                        marked: Vec::new(),
                         ordinal: *count + i,
                         level,
                         top,
@@ -543,6 +555,7 @@ impl SpanNav {
                     event: None,
                     gap: true,
                     cell,
+                    marked: Vec::new(),
                     ordinal: *count + node.events.rows.len(),
                     level,
                     top,
@@ -572,15 +585,24 @@ fn shows_spans(node: &SpanNode, level: usize) -> bool {
 /// A line of the tree column, the name cut short so that the tree in front
 /// of it and the mark after it both fit: those are what say where the span
 /// is, and a name can be read from its start.
-fn cell(tree: &str, name: &str, mark: &str) -> String {
-    let taken = tree.chars().count() + mark.chars().count();
-    let room = usize::from(TREE_WIDTH).saturating_sub(taken);
+///
+/// With it, `found` moved from the name into the line: what is past the end
+/// of what is kept of the name is cut off with it.
+fn cell(tree: &str, name: &str, mark: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    let before = tree.chars().count();
+    let room = usize::from(TREE_WIDTH).saturating_sub(before + mark.chars().count());
     // At least a column, since `truncate` leaves a line alone at a width of
     // nothing.
     let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
     // A name is one line of the column, whatever the span was given.
     let name = name.lines().next().unwrap_or("");
-    format!("{tree}{}{mark}", truncate(name, room))
+    let shown = kept(name, room);
+    let found = found
+        .iter()
+        .filter(|r| r.start < shown)
+        .map(|r| before + r.start..before + r.end.min(shown))
+        .collect();
+    (format!("{tree}{}{mark}", truncate(name, room)), found)
 }
 
 #[cfg(test)]
@@ -1013,6 +1035,16 @@ mod tests {
         assert!(cells[2].chars().count() <= usize::from(TREE_WIDTH));
         assert!(cells[2].starts_with("   └─ nnn"), "{cells:?}");
         assert!(cells[2].ends_with("n... ▸"), "{cells:?}");
+    }
+
+    #[test]
+    fn a_mark_in_a_name_moves_with_it_and_is_cut_short_with_it() {
+        // A mark which runs past what is kept of the name stops where the
+        // name does, and one which starts past it is not drawn on the dots.
+        let long = "n".repeat(40);
+        let (cell, marked) = cell("├─ ", &long, " ▸", &[1..3, 20..30, 35..38]);
+        let kept = cell.chars().count() - "... ▸".chars().count();
+        assert_eq!(marked, [4..6, 23..kept]);
     }
 
     /// What `nav` has collapsed and selected, as the side bar would be told.

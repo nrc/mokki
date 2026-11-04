@@ -13,7 +13,7 @@ use crate::{
         predicate::{Atom, Predicate},
     },
     data::{
-        filter::{Found, shown, span_matches},
+        filter::{Found, shown, span_found, span_matches},
         json::Level,
         model::{Event, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
     },
@@ -82,8 +82,8 @@ impl Tree {
     /// Whether there is nothing to draw: no spans, and no event outside them
     /// on show. Every span is kept whether or not its events are, so a filter
     /// which leaves nothing in a model with spans is not an empty tree --
-    /// unless it asks about a field, which leaves out the spans it finds
-    /// nothing in; see [`span_nodes`].
+    /// unless it asks about a field, or there is a search, which leave out
+    /// the spans they find nothing in; see [`span_nodes`].
     pub fn is_empty(&self) -> bool {
         self.root.children.is_empty() && self.root.events.rows.is_empty()
     }
@@ -115,6 +115,13 @@ pub struct SpanNode {
     /// The span's own cells, a column to each heading: what it has of its
     /// own for a column, and nothing for the columns only an event fills.
     pub row: Vec<String>,
+    /// Where the search and highlighted terms are in [`SpanNode::row`], as
+    /// [`Table::found`] has them for a row.
+    pub found: Vec<(usize, Range<usize>)>,
+    /// Where the search and highlighted terms are in the name, in
+    /// characters. Apart from [`SpanNode::found`] because the name is drawn
+    /// in the tree column, which is not one of the row's.
+    pub name_found: Vec<Range<usize>>,
     /// The events on show recorded directly in this span. No rows for a span
     /// whose events the filter left out, or which has none of its own.
     pub events: Table,
@@ -299,6 +306,8 @@ fn span_tree(model: &Model, state: &State, columns: &[Column]) -> Tree {
                 columns.iter().map(|_| None).collect(),
                 columns,
             ),
+            found: Vec::new(),
+            name_found: Vec::new(),
             events: table(model, state, columns, true, unspanned),
             children,
         },
@@ -335,6 +344,9 @@ fn windows(model: &Model, spans: &[SpanId], path: &str) -> Vec<SpanId> {
 /// a span reads the span's fields as its own; see
 /// [`Subject`](crate::data::filter).
 ///
+/// A search leaves out a span in the same way: one is kept where the term is
+/// in it, or in something inside it.
+///
 /// The siblings are sorted as events are, by what each span has of its own
 /// for the sort columns, `span` being its name. A column no span has a value
 /// for -- the level, the message -- tells no two apart and is passed over,
@@ -363,18 +375,25 @@ fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]
                 span.events().iter().map(|&e| model.event(e)),
             );
             let children = span_nodes(model, state, columns, span.children());
-            if let Some(filter) = pruned
-                && events.rows.is_empty()
+            let (searched, found) = span_found(span, state);
+            if events.rows.is_empty()
                 && children.is_empty()
-                && !span_matches(model, span, filter)
+                && (!searched || pruned.is_some_and(|f| !span_matches(model, span, f)))
             {
                 return None;
             }
+            let name_found = found
+                .iter()
+                .filter(|f| f.column == Column::Span)
+                .map(|f| f.position..f.position + f.length)
+                .collect();
             Some(SpanNode {
                 id: Some(id),
                 name: span.name.clone(),
                 path: span.path.clone(),
                 row: span_row(span.first_time(), span.last_time(), values, columns),
+                found: found_cells(found, columns),
+                name_found,
                 events,
                 children,
             })
@@ -1548,13 +1567,20 @@ mod tests {
     }
 
     #[test]
-    fn a_span_with_nothing_on_show_stays_in_the_tree() {
-        // `outer` has no event of its own and the search empties `inner`, but
-        // both stay: the tree is the shape of the trace, and the filter
-        // narrows its events rather than its spans.
+    fn a_search_keeps_the_spans_the_term_is_in_or_under() {
+        // `outer` is kept for the term in its child's field, though neither
+        // holds an event with it: a span is searched as an event is, and an
+        // event does not carry its span's fields. `other` has the term
+        // nowhere in or under it.
         let model = Model::from_lines([
-            spanned(1, "drop", &[("outer", 1), ("inner", 1)]),
-            spanned(2, "keep", &[("kept", 1)]),
+            traced(
+                1,
+                "drop",
+                "",
+                r#"{"name":"outer"},{"name":"inner","role":"keep"}"#,
+            ),
+            traced(2, "keep", "", r#"{"name":"kept"}"#),
+            traced(3, "drop", "", r#"{"name":"other"}"#),
             MINIMAL.to_owned(),
         ]);
         let state = State {
@@ -1569,6 +1595,33 @@ mod tests {
         );
         // The event outside every span was searched out too.
         assert!(tree.root.events.rows.is_empty());
+    }
+
+    #[test]
+    fn a_highlight_marks_a_span_and_leaves_every_span_in_the_tree() {
+        // A field of the span's own is marked in its column, as an event's
+        // is; a span's time is the first of its range, so a mark there lines
+        // up with the cell.
+        let model = Model::from_lines([
+            traced(1, "a", "", r#"{"name":"walk","route":"/walk"}"#),
+            traced(2, "b", "", r#"{"name":"run"}"#),
+        ]);
+        let state = State {
+            columns: vec![Column::Message, Column::Field("route".to_owned())],
+            view: ViewMode::Spans,
+            highlight: Some("walk".to_owned()),
+            ..State::default()
+        };
+        let data = Cache::new().render(&model, &state);
+        let DataKind::Tree(tree) = data.kind else {
+            panic!("not a tree");
+        };
+        let [walk, run] = &tree.root.children[..] else {
+            panic!("{tree:?}");
+        };
+        assert_eq!(walk.name_found, vec![0..4]);
+        assert_eq!(walk.found, [(1, 1..5)]);
+        assert!(run.name_found.is_empty() && run.found.is_empty());
     }
 
     /// An event with a message at a time, carrying `fields` besides, in
@@ -1685,14 +1738,15 @@ mod tests {
 
     #[test]
     fn a_spans_view_is_empty_only_with_no_spans_and_nothing_outside_them() {
-        // Spans are kept whatever the filter leaves in them, so a search
-        // which finds nothing still leaves a tree to draw; only a model of
+        // Spans are kept whatever the filter leaves in them, so a filter
+        // which leaves no event still leaves a tree to draw; only a model of
         // no spans, whose events outside them are all left out, has nothing.
+        let args = crate::cmd::args::parse_args("message == nothing").unwrap();
         let empty = |lines: Vec<String>| {
             let state = State {
                 columns: vec![Column::Message],
                 view: ViewMode::Spans,
-                search: Some("nothing".to_owned()),
+                filter: Some(Predicate::parse(&args, &Model::new()).unwrap()),
                 ..State::default()
             };
             Cache::new()

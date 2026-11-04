@@ -9,7 +9,7 @@ use crate::{
     data::{
         display::{ColumnValue, field_value},
         json::Level,
-        model::{Event, Model, SPAN_SEPARATOR, Span, parse_timestamp},
+        model::{Event, Model, SPAN_SEPARATOR, Span, Value, parse_timestamp},
     },
     session::State,
 };
@@ -55,25 +55,40 @@ pub(super) fn shown(
         return None;
     }
 
-    let mut found = match &state.search {
-        // A term of no text is in every event and nowhere in particular, so
-        // there is nothing to find and nothing to leave out.
-        Some(term) if term.is_empty() => Vec::new(),
-        Some(term) => {
-            let found = find_text(model, event, term);
-            if found.is_empty() {
-                return None;
-            }
-            found
-        }
-        None => Vec::new(),
-    };
+    let (searched, found) = found(state, |term| find_text(model, event, term));
+    searched.then_some(found)
+}
 
-    // Only marked: a highlighted term leaves every event where it was.
+/// Whether a span is kept by the search term, and where the search and
+/// highlighted terms were found in it.
+///
+/// Unlike [`shown`], the places are given for a span the search does not
+/// keep: it may still be kept for something inside it, and is marked where
+/// the terms are in it all the same. Only the span's own columns and fields
+/// are searched, not those of the spans it is inside, which are searched as
+/// spans of their own.
+pub(super) fn span_found(span: &Span, state: &State) -> (bool, Vec<Found>) {
+    found(state, |term| {
+        find_in(term, |c| c.span_value(span), &span.fields)
+    })
+}
+
+/// Whether the search term keeps something, and where it and the
+/// highlighted term were found in it, `find` being where a term is found.
+fn found(state: &State, find: impl Fn(&str) -> Vec<Found>) -> (bool, Vec<Found>) {
+    let mut found = state.search.as_deref().map(&find).unwrap_or_default();
+    // A term of no text is in everything and nowhere in particular, so there
+    // is nothing to find and nothing to leave out.
+    let searched = state
+        .search
+        .as_ref()
+        .is_none_or(|term| term.is_empty() || !found.is_empty());
+
+    // Only marked: a highlighted term leaves everything where it was.
     if let Some(term) = &state.highlight {
-        found.extend(find_text(model, event, term));
+        found.extend(find(term));
     }
-    Some(found)
+    (searched, found)
 }
 
 /// Where a search or highlighted term was found in an event, which is where
@@ -108,8 +123,19 @@ pub(super) struct Found {
 /// In order: the columns as they are listed, then the fields as the log line
 /// wrote them, and each of those left to right.
 fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
+    find_in(term, |c| c.value(event, model), &event.fields)
+}
+
+/// Every place `term` is found in anything with columns and fields, an event
+/// or a span: `value` reads its value for a column, and `fields` are the
+/// fields as the log line wrote them. See [`find_text`].
+fn find_in(
+    term: &str,
+    value: impl Fn(&Column) -> Option<ColumnValue>,
+    fields: &Result<Vec<(String, Value)>, String>,
+) -> Vec<Found> {
     // Every position in every text would be a match, which is no use to
-    // anything; `shown` keeps the event without asking.
+    // anything; `found` keeps the event without asking.
     if term.is_empty() {
         return Vec::new();
     }
@@ -117,7 +143,7 @@ fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
     let length = term.chars().count();
     let mut found = Vec::new();
     for column in &Column::ALL {
-        let Some(value) = column.value(event, model) else {
+        let Some(value) = value(column) else {
             continue;
         };
         let text = column.stringify(value);
@@ -132,7 +158,7 @@ fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
     // are asked for by name. Read straight off the event rather than through
     // a `Column` for each: building one would mean a `String` per field per
     // event, and only a field which is found in needs a name.
-    if let Ok(fields) = &event.fields {
+    if let Ok(fields) = fields {
         for (name, value) in fields {
             let text = field_value(value).text();
             found.extend(occurrences(&text, term).map(|position| Found {

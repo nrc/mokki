@@ -762,12 +762,16 @@ impl Tui {
             std::iter::once(tree.heading.as_str()).chain(headers.iter().map(String::as_str)),
         )
         .bold();
-        // An event's cells are counted from the first column after the tree's,
+        // A line's cells are counted from the first column after the tree's,
         // as its table's search marks are.
         let rows = lines.iter().map(|line| {
             let found = line.found();
+            let cell = match line.marked.is_empty() {
+                true => Text::raw(line.cell.as_str()),
+                false => styled_line(&line.cell, None, &line.marked).into(),
+            };
             Row::new(
-                std::iter::once(Text::from(line.cell.as_str())).chain(
+                std::iter::once(cell).chain(
                     line.row()
                         .iter()
                         .enumerate()
