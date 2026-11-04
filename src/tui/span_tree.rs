@@ -748,8 +748,20 @@ mod tests {
     #[test]
     fn left_and_right_do_nothing_to_a_span_with_nothing_inside_it() {
         // Collapsing it would mark it as though it had something to hide.
-        // The filter leaves out every event, which `b2` has.
-        let tree = filtered(DEEP, Some(filter("level == error")));
+        // The event's own `k` is read before `b2`'s, so the filter leaves it
+        // out, while `b2` is kept for its own.
+        let line = r#"{"timestamp":"2026-08-24T07:04:38.000000Z","level":"INFO","fields":{"message":"m","k":1},"spans":[{"name":"a"},{"name":"b2","k":2}]}"#;
+        let state = State {
+            columns: vec![Column::Message],
+            view: ViewMode::Spans,
+            filter: Some(filter("field(k) == 2")),
+            ..State::default()
+        };
+        let DataKind::Tree(tree) = Cache::new().render(&Model::from_lines([line]), &state).kind
+        else {
+            panic!("not a tree");
+        };
+        assert_eq!(cells(&SpanNav::default(), &tree), ["a ▾", "└─ b2"]);
         let mut nav = SpanNav::default();
         select(&mut nav, &tree, "b2");
         assert_eq!(nav.collapse(&tree, false), None);

@@ -80,10 +80,8 @@ pub struct Tree {
 
 impl Tree {
     /// Whether there is nothing to draw: no spans, and no event outside them
-    /// on show. Every span is kept whether or not its events are, so a filter
-    /// which leaves nothing in a model with spans is not an empty tree --
-    /// unless it asks about a field, or there is a search, which leave out
-    /// the spans they find nothing in; see [`span_nodes`].
+    /// on show. A filter or a search leaves out the spans it finds nothing
+    /// in; see [`span_nodes`].
     pub fn is_empty(&self) -> bool {
         self.root.children.is_empty() && self.root.events.rows.is_empty()
     }
@@ -332,17 +330,15 @@ fn windows(model: &Model, spans: &[SpanId], path: &str) -> Vec<SpanId> {
         .collect()
 }
 
-/// The nodes for a list of sibling spans. A span the filter left no event in
-/// is kept, with an empty table: the tree is the shape of the trace, which
-/// the filter narrows the events of rather than the spans.
+/// The nodes for a list of sibling spans. Under a filter, a span is kept
+/// where it holds something on show -- an event, or a span which is kept --
+/// so that the spans around an event the filter keeps are drawn for the
+/// event to be inside.
 ///
-/// Unless the filter asks about a field, which spans carry as events do: then
-/// a span is kept where it passes the filter itself, or holds something which
-/// does -- an event, or a span which is kept -- so that the spans a field is
-/// found in are drawn with what is inside them, and the spans around an
-/// event it is found in are drawn for the event to be inside. What is inside
-/// a span reads the span's fields as its own; see
-/// [`Subject`](crate::data::filter).
+/// A filter which asks about a field, which spans carry as events do, also
+/// keeps a span which passes it itself, so that the spans a field is found
+/// in are drawn with what is inside them. What is inside a span reads the
+/// span's fields as its own; see [`Subject`](crate::data::filter).
 ///
 /// A search leaves out a span in the same way: one is kept where the term is
 /// in it, or in something inside it.
@@ -361,7 +357,6 @@ fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]
         })
         .collect();
     spans.sort_by(|(_, a), (_, b)| compare_rows(a, b, &sort));
-    let pruned = state.filter.as_ref().filter(|f| asks_about_a_field(f));
 
     spans
         .into_iter()
@@ -378,7 +373,11 @@ fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]
             let (searched, found) = span_found(span, state);
             if events.rows.is_empty()
                 && children.is_empty()
-                && (!searched || pruned.is_some_and(|f| !span_matches(model, span, f)))
+                && (!searched
+                    || state
+                        .filter
+                        .as_ref()
+                        .is_some_and(|f| !asks_about_a_field(f) || !span_matches(model, span, f)))
             {
                 return None;
             }
@@ -1709,18 +1708,10 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_which_asks_about_no_field_keeps_every_span() {
-        // The tree is still the shape of the trace when it is narrowed by
-        // anything an event alone has.
+    fn a_filter_on_what_only_an_event_has_leaves_out_the_spans_it_empties() {
+        // No span has a message, so only the spans around `d` are kept.
         let tree = filtered_spans("message == d");
-        assert_eq!(
-            outlines(&tree),
-            [
-                r#"request[][handler[][]]"#,
-                r#"request[][handler[][db[][]]]"#,
-                r#"startup["d"][worker[][]]"#,
-            ]
-        );
+        assert_eq!(outlines(&tree), [r#"startup["d"][]"#]);
     }
 
     #[test]
@@ -1737,12 +1728,11 @@ mod tests {
     }
 
     #[test]
-    fn a_spans_view_is_empty_only_with_no_spans_and_nothing_outside_them() {
-        // Spans are kept whatever the filter leaves in them, so a filter
-        // which leaves no event still leaves a tree to draw; only a model of
-        // no spans, whose events outside them are all left out, has nothing.
-        let args = crate::cmd::args::parse_args("message == nothing").unwrap();
-        let empty = |lines: Vec<String>| {
+    fn a_spans_view_is_empty_when_the_filter_leaves_no_event() {
+        // A filter is read against events alone, so a span it would pass
+        // has nothing to keep it.
+        let empty = |filter: &str, lines: Vec<String>| {
+            let args = crate::cmd::args::parse_args(filter).unwrap();
             let state = State {
                 columns: vec![Column::Message],
                 view: ViewMode::Spans,
@@ -1753,8 +1743,9 @@ mod tests {
                 .render(&Model::from_lines(lines), &state)
                 .is_empty_table()
         };
-        assert!(!empty(vec![spanned(1, "a", &[("outer", 1)])]));
-        assert!(empty(vec![MINIMAL.to_owned()]));
+        let lines = || vec![spanned(1, "a", &[("outer", 1)])];
+        assert!(empty("message == nothing", lines()));
+        assert!(empty("!(message == a)", lines()));
     }
 
     #[test]
