@@ -7,7 +7,8 @@ use crate::{
     cmd::args::shown,
     data::model::Model,
     session::{
-        History, Key, KeyPress, Selection, Session, SidebarController, SidebarOverflow, State, View,
+        History, Key, KeyPress, Scroll, Selection, Session, SidebarController, SidebarOverflow,
+        State, View,
     },
 };
 
@@ -293,11 +294,6 @@ impl<S: TreeSource> SidebarController for TreeSidebar<S> {
 
     fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View) {
         match key.key {
-            // Both ends stop rather than wrap round.
-            Key::Up => self.select(self.selected.saturating_sub(1), view),
-            Key::Down if self.selected + 1 < self.paths.len() => {
-                self.select(self.selected + 1, view)
-            }
             Key::Left => self.collapse(view),
             Key::Right => self.expand(view),
             Key::Enter | Key::Char(' ') => {
@@ -307,7 +303,13 @@ impl<S: TreeSource> SidebarController for TreeSidebar<S> {
                 self.source
                     .pick(path, self.parent[self.selected], session, view);
             }
-            _ => {}
+            // Both ends stop rather than wrap round.
+            key => {
+                if let Some(by) = Scroll::from_key(key) {
+                    let page = view.sidebar_height();
+                    self.select(by.step(self.selected, self.paths.len(), |i| i, page), view)
+                }
+            }
         }
     }
 
@@ -575,6 +577,21 @@ mod tests {
         // And the keys move through what is shown.
         session.press_key(Key::Down, &view);
         assert_eq!(selected(&session, &view), (2, "e".to_owned()));
+    }
+
+    #[test]
+    fn home_end_and_the_page_keys_move_the_selection_and_stop_at_either_end() {
+        // A view with no side panel has no height to page by, so a page is
+        // one line rather than none.
+        let (mut session, view, _) = opened(TREE);
+        session.press_key(Key::End, &view);
+        assert_eq!(selected(&session, &view), (5, "f".to_owned()));
+        session.press_key(Key::PageDown, &view);
+        assert_eq!(selected(&session, &view), (5, "f".to_owned()));
+        session.press_key(Key::PageUp, &view);
+        assert_eq!(selected(&session, &view), (4, "e".to_owned()));
+        session.press_key(Key::Home, &view);
+        assert_eq!(selected(&session, &view), (0, "a".to_owned()));
     }
 
     #[test]

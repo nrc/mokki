@@ -409,6 +409,16 @@ pub trait View {
     fn set_sidebar_selection(&self, selection: Option<Selection>) {
         let _ = selection;
     }
+
+    /// How many rows the side panel has for its text, for a controller moving
+    /// its selection by a page: only the view knows, as with
+    /// [`View::scroll_sidebar`].
+    ///
+    /// 0 by default, for the views with nowhere to show a side bar, where
+    /// [`Scroll::step`] still moves a page by one line.
+    fn sidebar_height(&self) -> usize {
+        0
+    }
 }
 
 /// What [`View::waker`] hands out: a poke, from any thread, saying the session
@@ -434,6 +444,65 @@ pub enum Scroll {
     /// twice.
     PageUp,
     PageDown,
+    Home,
+    End,
+}
+
+impl Scroll {
+    /// The scroll `key` asks for, or `None` for a key which is not for moving
+    /// through a panel.
+    pub fn from_key(key: Key) -> Option<Scroll> {
+        match key {
+            Key::Up => Some(Scroll::Up),
+            Key::Down => Some(Scroll::Down),
+            Key::PageUp => Some(Scroll::PageUp),
+            Key::PageDown => Some(Scroll::PageDown),
+            Key::Home => Some(Scroll::Home),
+            Key::End => Some(Scroll::End),
+            _ => None,
+        }
+    }
+
+    /// The entry a selection on entry `at` moves to, of `count` entries where
+    /// entry `i` starts on line `line(i)`, in a panel `page` lines tall. Both
+    /// ends stop rather than wrap round.
+    ///
+    /// A page is counted in lines rather than entries, since an entry can be
+    /// more than one line: a page of entries would move past some unseen. It
+    /// goes to the furthest entry starting within a page, but always at least
+    /// one entry, so that one taller than the panel cannot stop it.
+    pub fn step(
+        self,
+        at: usize,
+        count: usize,
+        line: impl Fn(usize) -> usize,
+        page: usize,
+    ) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let last = count - 1;
+        let page = page.max(1);
+        match self {
+            Scroll::Up => at.saturating_sub(1),
+            Scroll::Down => (at + 1).min(last),
+            Scroll::PageUp => {
+                let to = line(at).saturating_sub(page);
+                (0..at)
+                    .find(|&i| line(i) >= to)
+                    .unwrap_or(at.saturating_sub(1))
+            }
+            Scroll::PageDown => {
+                let to = line(at) + page;
+                (at + 1..count)
+                    .take_while(|&i| line(i) <= to)
+                    .last()
+                    .unwrap_or((at + 1).min(last))
+            }
+            Scroll::Home => 0,
+            Scroll::End => last,
+        }
+    }
 }
 
 /// A key press on its way from the view to a [`SidebarController`].
@@ -475,4 +544,45 @@ pub enum Key {
     BackTab,
     Backspace,
     Delete,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first line of each of four entries, the second of them three lines
+    /// tall.
+    fn line(i: usize) -> usize {
+        [0, 1, 4, 5][i]
+    }
+
+    #[test]
+    fn a_page_moves_to_the_furthest_entry_starting_within_a_page_of_lines() {
+        // By lines rather than entries, since an entry can be more than one
+        // line: a page of entries would step over some of them unseen.
+        assert_eq!(Scroll::PageDown.step(0, 4, line, 4), 2);
+        assert_eq!(Scroll::PageUp.step(3, 4, line, 4), 1);
+    }
+
+    #[test]
+    fn a_page_moves_at_least_one_entry_past_one_taller_than_the_panel() {
+        // Otherwise a page down on the tall entry would never get past it.
+        assert_eq!(Scroll::PageDown.step(1, 4, line, 2), 2);
+        assert_eq!(Scroll::PageUp.step(2, 4, line, 2), 1);
+    }
+
+    #[test]
+    fn home_and_end_go_to_the_first_and_last_entries_and_paging_stops_there() {
+        assert_eq!(Scroll::Home.step(2, 4, line, 2), 0);
+        assert_eq!(Scroll::End.step(1, 4, line, 2), 3);
+        assert_eq!(Scroll::PageDown.step(3, 4, line, 2), 3);
+        assert_eq!(Scroll::PageUp.step(0, 4, line, 2), 0);
+    }
+
+    #[test]
+    fn an_empty_list_stays_at_its_start() {
+        // There is no line to read for an entry which is not there.
+        assert_eq!(Scroll::PageDown.step(0, 0, |_| unreachable!(), 2), 0);
+        assert_eq!(Scroll::End.step(0, 0, |_| unreachable!(), 2), 0);
+    }
 }

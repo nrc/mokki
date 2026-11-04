@@ -10,8 +10,8 @@ use crate::{
     data::model::Model,
     input::InputSource,
     session::{
-        Completion, History, Key, KeyPress, Selection, Session, SidebarController, SidebarOverflow,
-        State, View,
+        Completion, History, Key, KeyPress, Scroll, Selection, Session, SidebarController,
+        SidebarOverflow, State, View,
     },
 };
 
@@ -169,10 +169,6 @@ impl SidebarController for HistorySidebar {
         let frames = session.history().entry_count();
         let selected = session.history().selected_entry();
         let to = match key.key {
-            // Up the panel is back in time, since the oldest entry is at the
-            // top; both ends stop rather than wrap round.
-            Key::Up => (selected + 1).min(frames),
-            Key::Down => selected.saturating_sub(1),
             // A digit jumps straight to that entry, which is what the numbers
             // down the side of the panel are for.
             Key::Char(c) if c.is_ascii_digit() => {
@@ -184,7 +180,20 @@ impl SidebarController for HistorySidebar {
                 }
                 number
             }
-            _ => return,
+            // Up the panel is back in time, since the oldest entry is at the
+            // top; both ends stop rather than wrap round.
+            key => {
+                let Some(by) = Scroll::from_key(key) else {
+                    return;
+                };
+                let down = by.step(
+                    frames - selected,
+                    frames + 1,
+                    |i| 2 * i,
+                    view.sidebar_height(),
+                );
+                frames - down
+            }
         };
         if to != selected {
             session.select_history(to, view);
@@ -414,6 +423,26 @@ mod tests {
         let (mut session, view) = opened(&["search one", "search two"]);
         session.history_prev(&view);
         session.handle_input("history", &view);
+        assert_eq!(selected(&session, &view), 1);
+    }
+
+    #[test]
+    fn home_and_end_walk_to_the_oldest_entry_and_back_to_now() {
+        // Up the panel is back in time, so home is the oldest entry rather
+        // than entry 0.
+        let (mut session, view) = opened(&["search one", "search two"]);
+        press(&mut session, &view, Key::Home, false);
+        assert_eq!(selected(&session, &view), 2);
+        assert!(
+            showing(&session).contains("Showing all events"),
+            "{}",
+            showing(&session)
+        );
+        press(&mut session, &view, Key::End, false);
+        assert_eq!(selected(&session, &view), 0);
+        // A page with no side panel to measure is one line, which is half an
+        // entry: still a whole entry moved.
+        press(&mut session, &view, Key::PageUp, false);
         assert_eq!(selected(&session, &view), 1);
     }
 

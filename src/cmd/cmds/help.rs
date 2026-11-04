@@ -247,6 +247,8 @@ mod tests {
         assert_eq!(press(Key::Down), [Scroll::Down]);
         assert_eq!(press(Key::PageUp), [Scroll::PageUp]);
         assert_eq!(press(Key::PageDown), [Scroll::PageDown]);
+        assert_eq!(press(Key::Home), [Scroll::Home]);
+        assert_eq!(press(Key::End), [Scroll::End]);
     }
 
     #[test]
@@ -255,7 +257,6 @@ mod tests {
         // is neither scrolled by nor swallowed into the side bar.
         assert_eq!(press(Key::Char('j')), []);
         assert_eq!(press(Key::Enter), []);
-        assert_eq!(press(Key::Home), []);
     }
 
     #[test]

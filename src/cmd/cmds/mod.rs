@@ -9,9 +9,7 @@ use crate::{
     },
     data::model::Model,
     input::InputSource,
-    session::{
-        Completion, Key, KeyPress, Scroll, Session, SidebarController, SidebarOverflow, View,
-    },
+    session::{Completion, KeyPress, Scroll, Session, SidebarController, SidebarOverflow, View},
 };
 
 /// The list of columns at the foot of the help of every command which takes a
@@ -156,17 +154,12 @@ impl SidebarController for TextSidebar {
 /// Move a side bar which is a page to read by the key pressed on it, for
 /// [`TextSidebar`] and the side bar `show` opens.
 fn scroll_page(key: KeyPress, view: &dyn View) {
-    let by = match key.key {
-        Key::Up => Scroll::Up,
-        Key::Down => Scroll::Down,
-        Key::PageUp => Scroll::PageUp,
-        Key::PageDown => Scroll::PageDown,
-        // Everything else is nothing to do with reading a page: the keys
-        // which run commands are the command input's, and the user is one
-        // esc away from them.
-        _ => return,
-    };
-    view.scroll_sidebar(by);
+    // Everything else is nothing to do with reading a page: the keys which
+    // run commands are the command input's, and the user is one esc away from
+    // them.
+    if let Some(by) = Scroll::from_key(key.key) {
+        view.scroll_sidebar(by);
+    }
 }
 
 /// The word `show` and `reset` read as every command there is, and `close` as

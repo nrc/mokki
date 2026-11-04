@@ -15,8 +15,8 @@ use crate::{
     data::model::Model,
     input::InputSource,
     session::{
-        Completion, History, Key, KeyPress, Selection, Session, SidebarController, SidebarOverflow,
-        State, View,
+        Completion, History, Key, KeyPress, Scroll, Selection, Session, SidebarController,
+        SidebarOverflow, State, View,
     },
 };
 
@@ -430,17 +430,6 @@ impl SidebarController for FieldsSidebar {
                 entry,
                 inside: Some((i + 1) % fields),
             },
-            // From entry to entry, stopping at either end rather than
-            // wrapping round, as a tree does. By event, that is from group to
-            // group, past the fields under each.
-            (Key::Up, None) => Place {
-                entry: entry.saturating_sub(1),
-                inside: None,
-            },
-            (Key::Down, None) if entry + 1 < self.listing.entries.len() => Place {
-                entry: entry + 1,
-                inside: None,
-            },
             // Only a group has fields inside it, so without `by`
             // these do nothing.
             (Key::Right, None) if fields > 0 => Place {
@@ -452,7 +441,27 @@ impl SidebarController for FieldsSidebar {
                 inside: None,
             },
             (Key::Enter | Key::Char(' '), _) => return self.pick(session, view),
-            _ => return,
+            // Inside a group, within its fields, but stopping at either end
+            // rather than wrapping round as up and down do. Otherwise from
+            // entry to entry, as a tree does: by event, that is from group to
+            // group, past the fields under each.
+            (key, inside) => {
+                let Some(by) = Scroll::from_key(key) else {
+                    return;
+                };
+                let page = view.sidebar_height();
+                let entries = &self.listing.entries;
+                match inside {
+                    Some(i) => Place {
+                        entry,
+                        inside: Some(by.step(i, fields, |i| entries[entry].inside[i].line, page)),
+                    },
+                    None => Place {
+                        entry: by.step(entry, entries.len(), |e| entries[e].line, page),
+                        inside: None,
+                    },
+                }
+            }
         };
         self.select(place, view);
     }
@@ -1844,6 +1853,25 @@ mod tests {
         // And left again goes no further out.
         press(&mut session, &view, &[Key::Left, Key::Down]);
         assert_eq!(selected(&session, &view), "load ok");
+    }
+
+    #[test]
+    fn home_end_and_the_page_keys_stay_inside_an_open_group_without_going_round() {
+        // Up and down go round a group's fields, but these are for getting
+        // to an end, and going round would make the end impossible to find.
+        let (mut session, view) = opened(grouped_model(), "fields by event");
+        press(&mut session, &view, &[Key::End]);
+        assert_eq!(selected(&session, &view), "<no message> [.1]");
+        press(&mut session, &view, &[Key::Home, Key::PageDown]);
+        assert_eq!(selected(&session, &view), "foo one [foo.1]");
+        press(&mut session, &view, &[Key::Down, Key::Right, Key::End]);
+        assert_eq!(selected(&session, &view), "y");
+        press(&mut session, &view, &[Key::PageDown]);
+        assert_eq!(selected(&session, &view), "y");
+        press(&mut session, &view, &[Key::Home]);
+        assert_eq!(selected(&session, &view), "a");
+        press(&mut session, &view, &[Key::PageUp]);
+        assert_eq!(selected(&session, &view), "a");
     }
 
     #[test]

@@ -120,6 +120,12 @@ fn text_width(text: &str) -> u16 {
     u16::try_from(text.chars().count()).unwrap_or(u16::MAX)
 }
 
+/// The scroll `key` asks for in the main panel: read as a side bar's keys are,
+/// so that the same keys move both panels the same way.
+fn scroll_of(key: KeyEvent) -> Option<Scroll> {
+    key_press(key).and_then(|press| Scroll::from_key(press.key))
+}
+
 /// A key press in the terminal's terms, as the session's.
 ///
 /// `None` for a key the session has no name for -- a function key, say: a side
@@ -785,25 +791,26 @@ impl Tui {
     }
 
     /// Hand a key to the spans view's tree: up and down move through it;
-    /// right, space and enter step the span on through collapsed, its spans
+    /// right steps the span on through collapsed, its spans
     /// and its events, and left steps it back, with shift the spans inside
     /// it as well -- and they move the window, past the deepest level or back
-    /// up from the top.
+    /// up from the top. Tab is right for every span on show with the same
+    /// name, and shift-tab is shift-right for them.
     fn tree_key(&mut self, key: KeyEvent, tree: &display::Tree) {
         let all = key.modifiers.contains(KeyModifiers::SHIFT);
         self.spans_moved = Some(SpansMoved::Tree);
         let page = self.body_height.get();
         let mut shift = None;
         match key.code {
-            KeyCode::Up => self.span_nav.step(tree, Scroll::Up, page),
-            KeyCode::Down => self.span_nav.step(tree, Scroll::Down, page),
-            KeyCode::PageUp => self.span_nav.step(tree, Scroll::PageUp, page),
-            KeyCode::PageDown => self.span_nav.step(tree, Scroll::PageDown, page),
             KeyCode::Left => shift = self.span_nav.collapse(tree, all),
-            KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => {
-                shift = self.span_nav.expand(tree, all)
+            KeyCode::Right => shift = self.span_nav.expand(tree, all, false),
+            KeyCode::Tab => shift = self.span_nav.expand(tree, false, true),
+            KeyCode::BackTab => shift = self.span_nav.expand(tree, true, true),
+            _ => {
+                if let Some(by) = scroll_of(key) {
+                    self.span_nav.step(tree, by, page)
+                }
             }
-            _ => {}
         }
         // Run as a line, as a side bar's pick is: the window is the filter's,
         // and moving it is a frame in the history like any other filter.
@@ -1059,14 +1066,13 @@ impl Tui {
 
         match self.focus {
             Focus::Input => self.handle_prompt_key(key),
-            Focus::Main => match key.code {
-                _ if let Some(tree) = self.shown_tree() => self.tree_key(key, &tree),
-                KeyCode::Up => self.scroll_main(Scroll::Up),
-                KeyCode::Down => self.scroll_main(Scroll::Down),
-                KeyCode::PageUp => self.scroll_main(Scroll::PageUp),
-                KeyCode::PageDown => self.scroll_main(Scroll::PageDown),
-                _ => {}
-            },
+            Focus::Main => {
+                if let Some(tree) = self.shown_tree() {
+                    self.tree_key(key, &tree)
+                } else if let Some(by) = scroll_of(key) {
+                    self.scroll_main(by)
+                }
+            }
             // The side panel's keys are its controller's, and are handled
             // above: nothing is left to do with one here.
             Focus::Side => {}
@@ -1148,6 +1154,8 @@ fn scrolled(offset: usize, by: Scroll, height: u16, total: usize) -> usize {
         Scroll::PageUp => offset.saturating_sub(page),
         Scroll::Down => offset.saturating_add(1).min(total.saturating_sub(page)),
         Scroll::PageDown => offset.saturating_add(page).min(total.saturating_sub(page)),
+        Scroll::Home => 0,
+        Scroll::End => total.saturating_sub(page),
     }
 }
 
@@ -1297,6 +1305,10 @@ impl View for Tui {
 
     fn scroll_sidebar(&self, by: Scroll) {
         self.scroll_side(by);
+    }
+
+    fn sidebar_height(&self) -> usize {
+        usize::from(self.side_extent.get().1)
     }
 
     fn set_sidebar_selection(&self, selection: Option<Selection>) {
@@ -3163,16 +3175,43 @@ mod tests {
     }
 
     #[test]
-    fn space_and_enter_open_a_span_to_its_events_under_its_row() {
+    fn tab_and_shift_tab_open_every_span_with_the_selected_one_s_name() {
+        // Terminals send shift-tab as `BackTab`, so that is what has to
+        // reach the tree, and not be taken as moving the focus.
+        let model = Model::from_lines(span_lines(&[&["a", "b"], &["x", "b"]]));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans"]);
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Tab));
+        let panel = main_panel(&tui, 60, 30);
+        assert_eq!(panel[2], "└─ b (1)  07:04:38.000000");
+        assert_eq!(panel[5], "x ▾       07:04:38.000001");
+        assert_eq!(panel[6], "└─ b (1)  07:04:38.000001");
+        tui.handle_event(press(KeyCode::BackTab));
+        assert_eq!(main_panel(&tui, 60, 30)[4], "└─ b (1) ▸  07:04:38.000001");
+        assert_eq!(tui.focus, Focus::Main);
+    }
+
+    #[test]
+    fn right_opens_a_span_to_its_events_under_its_row() {
         let model = Model::from_lines(span_lines(&[&["a"], &["a", "b"]]));
         let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
         let mut tui = Tui::new(Arc::clone(&session));
         run_lines(&mut tui, &["view spans"]);
         tui.focus = Focus::Main;
 
+        // Space and enter are not right: they are left free for something
+        // else to be bound to.
+        let before = main_panel(&tui, 60, 20);
+        tui.handle_event(press(KeyCode::Char(' ')));
+        tui.handle_event(press(KeyCode::Enter));
+        assert_eq!(main_panel(&tui, 60, 20), before);
+
         // The event's row is drawn as in the events view, under no heading
         // of its own, with the tree carried on down beside it to `b`.
-        tui.handle_event(press(KeyCode::Char(' ')));
+        tui.handle_event(press(KeyCode::Right));
         assert_eq!(
             main_panel(&tui, 60, 20)[1..5],
             [
@@ -3183,7 +3222,7 @@ mod tests {
             ]
         );
 
-        tui.handle_event(press(KeyCode::Enter));
+        tui.handle_event(press(KeyCode::Right));
         assert_eq!(
             main_panel(&tui, 60, 20)[1..3],
             ["a (1) ▸  07:04:38.000000-000001", ""]
@@ -3191,13 +3230,13 @@ mod tests {
 
         // With shift, `b` goes the same way as `a`: round to its events.
         let shifted = |code| Event::Key(KeyEvent::new(code, KeyModifiers::SHIFT));
-        tui.handle_event(shifted(KeyCode::Char(' ')));
-        tui.handle_event(shifted(KeyCode::Enter));
+        tui.handle_event(shifted(KeyCode::Right));
+        tui.handle_event(shifted(KeyCode::Right));
         let panel = main_panel(&tui, 60, 20);
         assert_eq!(panel[4], "└─ b (1)  07:04:38.000001");
         assert_eq!(panel[5], "          07:04:38.000001         m        info");
 
-        // Right is space again, and left the same steps backwards.
+        // Left is the same steps backwards.
         tui.handle_event(shifted(KeyCode::Left));
         assert_eq!(
             main_panel(&tui, 60, 20)[1..4],
@@ -3508,6 +3547,18 @@ mod tests {
 
         press_after_drawing(&mut tui, KeyCode::PageUp);
         assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row5"]);
+    }
+
+    #[test]
+    fn home_and_end_scroll_the_main_panel_to_its_first_and_last_pages() {
+        // End stops with the last row at the foot of the panel, as scrolling
+        // down does, rather than leaving the panel mostly empty.
+        let (mut tui, session) = bound();
+        show_content(&tui, &session, numbered(20));
+        press_after_drawing(&mut tui, KeyCode::End);
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row15"]);
+        press_after_drawing(&mut tui, KeyCode::Home);
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row0"]);
     }
 
     #[test]
