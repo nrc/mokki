@@ -37,7 +37,7 @@ Use `!` after a column name to filter out rows where the column is missing.
                 show: show_state,
                 reset: reset_state,
             }),
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: sort,
             complete_arg,
         }

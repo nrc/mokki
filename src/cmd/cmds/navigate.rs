@@ -36,7 +36,7 @@ Each of these may be shortened to any prefix of it which is not the start of ano
             // picked in it is a `filter` line, which is.
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: navigate,
             complete_arg,
         }

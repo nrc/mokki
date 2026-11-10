@@ -28,7 +28,7 @@ what the command prints.",
             // for `open`.
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: run,
             complete_arg,
         }

@@ -35,7 +35,7 @@ If used with no arguments, displays the current set of displayed columns.
                 show: show_state,
                 reset: |state| state.columns = State::default().columns,
             }),
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: columns,
             complete_arg,
         }

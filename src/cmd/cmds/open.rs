@@ -28,7 +28,7 @@ instead.",
             // session is reading now.
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: open,
             // Nothing to offer: the files which could be opened are every file
             // there is.

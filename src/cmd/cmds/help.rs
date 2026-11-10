@@ -24,7 +24,7 @@ COMMAND: a command to provide detailed help for",
             signature: "help [COMMAND]",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: show_help,
             complete_arg,
         }

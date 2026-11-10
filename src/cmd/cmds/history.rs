@@ -31,7 +31,7 @@ FRAME: jump to this frame in history",
             signature: "history [FRAME]",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: show_history,
             complete_arg,
         }

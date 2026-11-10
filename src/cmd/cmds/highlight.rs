@@ -33,7 +33,7 @@ With no argument, drops the highlighted term.
                 },
                 reset: |state| state.highlight = None,
             }),
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: highlight,
             complete_arg,
         }

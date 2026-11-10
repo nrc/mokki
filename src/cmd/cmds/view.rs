@@ -30,7 +30,7 @@ held to the span too.
                 show: |state| format!("View: {}", state.view),
                 reset: |state| state.view = ViewMode::default(),
             }),
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: view,
             complete_arg,
         }

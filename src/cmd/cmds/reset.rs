@@ -26,7 +26,7 @@ The input and the history are left as they are: to throw away the history as wel
             signature: "reset [COMMAND | all]",
             historic: true,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: reset,
             complete_arg,
         }

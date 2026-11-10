@@ -19,7 +19,7 @@ and the `stdout` side bar opened to show what it prints.",
             signature: "refresh",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: refresh,
             complete_arg: super::no_args_complete,
         }

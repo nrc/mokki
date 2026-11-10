@@ -24,7 +24,7 @@ With a command, shows its state in the status bar: the displayed columns for `co
             signature: "show [COMMAND | all]?",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: show,
             complete_arg,
         }

@@ -44,7 +44,7 @@ Up and down move through the list, and enter or space adds the selected field to
             signature: "fields [by event|span]? [FILTER]?",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: fields,
             complete_arg,
         }

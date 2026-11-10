@@ -35,7 +35,7 @@ With no argument, drops the grouping.
                 },
                 reset: |state| state.group = Vec::new(),
             }),
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: group,
             complete_arg,
         }

@@ -25,7 +25,7 @@ FILE: a file which is open; use quotes for a path with a `/` in it.
             signature: "close [FILE+ | all]",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: close,
             complete_arg,
         }

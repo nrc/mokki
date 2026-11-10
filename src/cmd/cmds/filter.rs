@@ -95,7 +95,7 @@ In the spans view, a field an event does not carry is read from the nearest span
                 },
                 reset: |state| state.filter = None,
             }),
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: filter,
             complete_arg,
         }

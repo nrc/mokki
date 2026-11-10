@@ -27,7 +27,7 @@ lines are kept, and they are thrown away as the command is run again by `run` or
             // Opens a side bar and leaves the state alone, as `help` does.
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::default(),
+            shorthand: crate::cmd::Shorthand::Abbrev,
             exec: stdout,
             complete_arg,
         }

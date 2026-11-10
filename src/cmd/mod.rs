@@ -680,18 +680,6 @@ enum Shorthand {
     SingleQuotedArg(char),
 }
 
-impl Shorthand {
-    /// The same as the derived `Default`, and callable where that is not: a
-    /// command is built in a `const fn`, which cannot reach a trait method.
-    ///
-    /// An inherent function of this name is what `Shorthand::default()` finds,
-    /// so the commands are written the way anything else would be. The two
-    /// must give back the same variant, which is what the test below is for.
-    const fn default() -> Shorthand {
-        Shorthand::Abbrev
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,15 +767,6 @@ mod tests {
         for name in ["tim", "times", "Time", "TIME", " time", "time "] {
             assert!(name.parse::<Column>().is_err(), "`{name}`");
         }
-    }
-
-    #[test]
-    fn the_two_ways_of_asking_for_the_default_shorthand_agree() {
-        // `Shorthand::default()` reaches the inherent function rather than the
-        // trait's, since a command is built in a `const fn` and cannot call a
-        // trait method; the `#[default]` variant is the same one, and has to
-        // stay the same one.
-        assert_eq!(Shorthand::default(), <Shorthand as Default>::default());
     }
 
     #[test]
