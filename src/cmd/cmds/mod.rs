@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     InputError, UserError,
@@ -108,6 +111,7 @@ pub struct TextSidebar {
     text: String,
     /// How far a wrapped line's continuations are indented.
     indent: usize,
+    bold: Vec<(usize, Range<usize>)>,
 }
 
 impl TextSidebar {
@@ -117,6 +121,7 @@ impl TextSidebar {
             title,
             text,
             indent: SidebarOverflow::INDENT,
+            bold: Vec::new(),
         }
     }
 
@@ -124,6 +129,11 @@ impl TextSidebar {
     /// the usual amount.
     pub(super) fn with_indent(self, indent: usize) -> TextSidebar {
         TextSidebar { indent, ..self }
+    }
+
+    /// Draw these parts of the text in bold; see [`SidebarController::bold`].
+    pub(super) fn with_bold(self, bold: Vec<(usize, Range<usize>)>) -> TextSidebar {
+        TextSidebar { bold, ..self }
     }
 }
 
@@ -144,6 +154,10 @@ impl SidebarController for TextSidebar {
         SidebarOverflow::Wrap {
             indent: self.indent,
         }
+    }
+
+    fn bold(&self) -> Vec<(usize, Range<usize>)> {
+        self.bold.clone()
     }
 
     fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {

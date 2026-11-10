@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{iter, ops::Range, sync::LazyLock};
 
 use crate::{
     UserError,
@@ -54,7 +54,12 @@ fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserErro
             // lookup says about the word -- the commands an ambiguous one
             // could be -- is moved along to where it was typed.
             let cmd = lookup_cmd(n).map_err(|e| e.shift(*position as usize))?;
-            let mut text = format!("`{}`:\n\n> ", cmd.name);
+            let mut text = format!("`{}`", cmd.name);
+            let shorthands = shorthands(cmd);
+            if !shorthands.is_empty() {
+                text.push_str(&format!(" (`{}`)", shorthands.join("`, `")));
+            }
+            text.push_str(":\n\n> ");
             text.push_str(cmd.signature);
             text.push_str("\n\n");
             text.push_str(cmd.help);
@@ -73,16 +78,44 @@ fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserErro
         Some(a) => {
             return Err(a.error(format!("Expected command name: found {a}")));
         }
-        None => help_sidebar(HELP_TEXT.clone()).with_indent(DESCRIPTION_COLUMN),
+        None => help_sidebar(HELP_TEXT.0.clone())
+            .with_indent(DESCRIPTION_COLUMN)
+            .with_bold(HELP_TEXT.1.clone()),
     };
     view.show_sidebar(Box::new(sidebar));
 
     Ok(())
 }
 
-/// The help text, rendered by the first side bar to ask for it and kept for
-/// the rest of the run.
-static HELP_TEXT: LazyLock<String> = LazyLock::new(help_msg);
+/// The help text and the parts of it in bold, rendered by the first side bar
+/// to ask for it and kept for the rest of the run.
+static HELP_TEXT: LazyLock<(String, Bold)> = LazyLock::new(help_msg);
+
+/// Lines of a text and the characters of each drawn in bold.
+type Bold = Vec<(usize, Range<usize>)>;
+
+/// The shortest prefix of `word` -- the command's name or one of its aliases
+/// -- which runs `cmd`, if it is shorter than the name.
+fn shortest_prefix(cmd: &Command, word: &'static str) -> Option<&'static str> {
+    (1..=word.len())
+        .map(|n| &word[..n])
+        .find(|p| lookup_cmd(p).is_ok_and(|c| c.name == cmd.name))
+        .filter(|p| p.len() < cmd.name.len())
+}
+
+/// The shortest words which run `cmd`, one for its name and each alias,
+/// without repeats: `co` is short for both `columns` and `cols`.
+fn shorthands(cmd: &Command) -> Vec<&'static str> {
+    let mut result = Vec::new();
+    for word in iter::once(cmd.name).chain(cmd.aliases.iter().copied()) {
+        if let Some(p) = shortest_prefix(cmd, word)
+            && !result.contains(&p)
+        {
+            result.push(p);
+        }
+    }
+    result
+}
 
 /// The help as a page to read.
 ///
@@ -101,9 +134,14 @@ const NAME_WIDTH: usize = 10;
 /// here, so it carries on under itself rather than under the names.
 const DESCRIPTION_COLUMN: usize = NAME_WIDTH + 2;
 
-fn help_msg() -> String {
+fn help_msg() -> (String, Bold) {
+    let mut bold = Vec::new();
     let mut result = "Use `ctrl + tab` to cycle focus between panels.\n\nUse `tab` for autocomplete.\n\nUse `shift` + `up`/`down` to browse history.\n\nCommands:\n\n".to_owned();
     for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
+        if let Some(p) = shortest_prefix(c, c.name) {
+            // After the backtick.
+            bold.push((result.matches('\n').count(), 1..1 + p.len()));
+        }
         result.push('`');
         result.push_str(c.name);
         result.push('`');
@@ -119,7 +157,7 @@ fn help_msg() -> String {
         result.push('\n');
     }
 
-    result
+    (result, bold)
 }
 
 #[cfg(test)]
@@ -159,7 +197,7 @@ mod tests {
     fn press(key: Key) -> Vec<Scroll> {
         let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Recorder::default();
-        help_sidebar(HELP_TEXT.clone()).on_press(
+        help_sidebar(HELP_TEXT.0.clone()).on_press(
             KeyPress {
                 key,
                 ctrl: false,
@@ -293,5 +331,51 @@ mod tests {
         let view = exec_args(&Command::help(), "").unwrap().view_state;
         let sidebar = view.side_bar.as_ref().expect("the side bar it opens");
         assert!(!sidebar.takes_focus());
+    }
+
+    /// The first line of the detailed page for `name`.
+    fn page_header(name: &str) -> String {
+        let view = exec_args(&Command::help(), name).unwrap().view_state;
+        let text = view.side_bar.expect("the side bar it opens").display();
+        text.lines().next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_detailed_page_names_the_shortest_word_which_runs_the_command() {
+        // `hi` is also the start of `highlight`.
+        assert_eq!(page_header("history"), "`history` (`his`):");
+        // An alias which is shorter than any prefix of the name.
+        assert_eq!(page_header("help"), "`help` (`h`):");
+    }
+
+    #[test]
+    fn a_detailed_page_names_a_shorthand_for_each_alias() {
+        assert_eq!(page_header("exit"), "`exit` (`e`, `q`):");
+        // `columns` and `cols` are both cut short to `co`, which is listed once.
+        assert_eq!(page_header("columns"), "`columns` (`co`):");
+    }
+
+    #[test]
+    fn a_detailed_page_with_no_shorthand_has_no_brackets() {
+        // `clear` only runs as the whole word.
+        assert_eq!(page_header("clear"), "`clear`:");
+    }
+
+    #[test]
+    fn the_list_of_commands_bolds_the_shortest_prefix_of_each_name() {
+        let (text, bold) = &*HELP_TEXT;
+        let bolded = |name: &str| {
+            let line = text
+                .lines()
+                .position(|l| l.starts_with(&format!("`{name}`")))
+                .expect("listed");
+            bold.iter()
+                .find(|(l, _)| *l == line)
+                .map(|(_, r)| text.lines().nth(line).unwrap()[r.clone()].to_owned())
+        };
+        assert_eq!(bolded("history").as_deref(), Some("his"));
+        // `h` runs `help` as an alias, and it is a prefix of the name too.
+        assert_eq!(bolded("help").as_deref(), Some("h"));
+        assert_eq!(bolded("clear"), None);
     }
 }
