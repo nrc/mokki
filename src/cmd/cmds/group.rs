@@ -19,10 +19,9 @@ impl Command {
             help: concat!(
                 "Group events by a column, or by the fields of a group of events.
 
-COL: the name of a column, or `group(ID)`.
+`COL`: the name of a column, or `group(ID)`.
 
-With no argument, drops the grouping.
-
+With no argument, resets grouping.
 ",
                 available_columns!()
             ),

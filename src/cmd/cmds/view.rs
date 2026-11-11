@@ -16,13 +16,12 @@ impl Command {
         Command {
             name: "view",
             aliases: &[],
-            help: "Choose what the rows of the table are.
+            help: "Change the view mode.
 
-MODE: `events` or `spans`.
-PATH: for `spans`, the path of a span, as `outer |> inner.1` -- the ids of the
-spans down to it, which `navigate spans` shows, an id with no number being the
-one numbered 0 -- whose children are the top of the tree. Kept in the filter as `span >>> PATH`, so the events are
-held to the span too.
+`MODE`: `events` or `spans`.
+`PATH`: Only available in `spans` mode. The path to a span used as the root of the span tree. E.g.,
+`outer |> inner.1`. See `navigate spans` for finding id paths to spans. Adds `span >>> PATH` to the
+current filter.
 ",
             signature: "view MODE [PATH]",
             historic: true,
@@ -62,7 +61,7 @@ fn view(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
         session.state.filter =
             Predicate::with_span_window(session.state.filter.take(), Some(&span_path(&path)));
     }
-    session.view_state.main_focused = true;
+
     Ok(())
 }
 

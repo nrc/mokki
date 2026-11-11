@@ -3258,24 +3258,6 @@ mod tests {
     }
 
     #[test]
-    fn view_hands_the_focus_to_the_main_panel() {
-        // From the side bar too: what the main panel is has just changed,
-        // and its keys are the ones which move through it.
-        let model = Model::from_lines(span_lines(&[&["a", "b"]]));
-        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
-        let mut tui = Tui::new(Arc::clone(&session));
-        run_lines(&mut tui, &["view spans"]);
-        assert_eq!(tui.focus, Focus::Main);
-        run_lines(&mut tui, &["navigate spans"]);
-        assert_eq!(tui.focus, Focus::Side);
-        run_lines(&mut tui, &["view events"]);
-        assert_eq!(tui.focus, Focus::Main);
-        // A line which fails leaves it at the prompt.
-        run_lines(&mut tui, &["view nonesuch"]);
-        assert_eq!(tui.focus, Focus::Input);
-    }
-
-    #[test]
     fn the_spans_view_and_a_side_bar_of_spans_move_together() {
         let model = Model::from_lines(span_lines(&[&["a", "b", "c"], &["x", "y"]]));
         let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));

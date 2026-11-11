@@ -31,10 +31,9 @@ macro_rules! available_columns {
   - `thread_name`
   - `thread_id`
   - `location` - `filename:line`
-  - `thread` - either `thread_name` or `thread_id`.
-  - `field(NAME)` - a custom field called NAME.
-  - `group(ID)` - the fields of the group of events `fields by event` lists as ID (`foo` or `foo.2`), in alphabetical order.
-"
+  - `thread` - `thread_name` or `thread_id`.
+  - `field(NAME)` - a field called `NAME`.
+  - `group(ID)` - the fields of a group of events, see `fields by event`."
     };
 }
 

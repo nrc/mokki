@@ -20,7 +20,7 @@ impl Command {
             aliases: &["h"],
             help: "Display this help message, or detailed help for any command.
 
-COMMAND: a command to provide detailed help for",
+`COMMAND`: provide detailed help for the specified command.",
             signature: "help [COMMAND]",
             historic: false,
             state: None,
@@ -61,16 +61,11 @@ fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserErro
             }
             text.push_str(":\n\n> ");
             text.push_str(cmd.signature);
-            text.push_str("\n\n");
-            text.push_str(cmd.help);
             if !cmd.aliases.is_empty() {
-                text.push_str("\n\nAliases:\n");
-                for a in cmd.aliases {
-                    text.push_str("  - `");
-                    text.push_str(a);
-                    text.push_str("`\n");
-                }
+                text.push_str(&format!("\n\nAliases: `{}`", cmd.aliases.join("`, `")));
             }
+            text.push_str("\n\n\n");
+            text.push_str(cmd.help);
             // Not indented: the page is prose, and a continuation of it is
             // not set apart from the line it carries on.
             help_sidebar(text).with_indent(0)
@@ -136,7 +131,21 @@ const DESCRIPTION_COLUMN: usize = NAME_WIDTH + 2;
 
 fn help_msg() -> (String, Bold) {
     let mut bold = Vec::new();
-    let mut result = "Use `ctrl + tab` to cycle focus between panels.\n\nUse `tab` for autocomplete.\n\nUse `shift` + `up`/`down` to browse history.\n\nCommands:\n\n".to_owned();
+    let mut result = "Use `ctrl + tab` to cycle focus between panels, or `f1` for the main panel, `f2` for the command panel, and `f3` for the side panel.
+
+Use `tab` for autocomplete.
+ 
+Use `shift` + `up`/`down` to browse history.
+
+Use `up`/`down` to scroll; `PageUp`, `PageDown`, `Home`, and `End` have the usual scrolling behavior.
+
+In the spans view, `left` and `right` are used to collapse or open sub-trees (through three possible states). Use with `shift` to apply the same state to all nested spans. `tab` opens the current span and every other span with the same name. `shift` + `tab` opens the current span, every span with the same name, and any nested spans. 
+
+In the navigation side panel, `left` and `right` are used to collapse or open sub-trees. `space` or `enter` toggles the currently selected item in the filter.
+
+In the fields side panel, `left` and `right` are used to step out or in to a group.
+
+Commands:\n\n".to_owned();
     for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
         if let Some(p) = shortest_prefix(c, c.name) {
             // After the backtick.
@@ -353,6 +362,15 @@ mod tests {
         assert_eq!(page_header("exit"), "`exit` (`e`, `q`):");
         // `columns` and `cols` are both cut short to `co`, which is listed once.
         assert_eq!(page_header("columns"), "`columns` (`co`):");
+    }
+
+    #[test]
+    fn a_detailed_page_lists_the_aliases_on_one_line_under_the_signature() {
+        let view = exec_args(&Command::help(), "exit").unwrap().view_state;
+        let text = view.side_bar.expect("the side bar it opens").display();
+        let lines: Vec<_> = text.lines().filter(|l| !l.is_empty()).collect();
+        assert!(lines[1].starts_with("> "));
+        assert_eq!(lines[2], "Aliases: `quit`");
     }
 
     #[test]

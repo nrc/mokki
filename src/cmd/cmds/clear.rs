@@ -9,7 +9,9 @@ impl Command {
         Command {
             name: "clear",
             aliases: &[],
-            help: "Clears the session, including history.",
+            help: "Clear the session.
+
+Includes command state and history (but not inputs).",
             signature: "clear",
             historic: false,
             state: None,

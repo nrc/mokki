@@ -16,12 +16,11 @@ impl Command {
         Command {
             name: "open",
             aliases: &[],
-            help: "Add a file to the set of files contributing events.
+            help: "Open a file containing log data.
 
-FILE: a file to read; use quotes for a path with a `/` in it.
+`FILE`: a path; use quotes for a path with escapes.
 
-A session reading a command's output stops reading it, and reads the specified file(s)
-instead.",
+If currently reading process output, will switch to only reading from files.",
             signature: "open FILE+",
             // Which files are read is not something to walk back through: the
             // frames are what was shown, and they are shown from whatever the

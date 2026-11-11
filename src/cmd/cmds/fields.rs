@@ -25,21 +25,18 @@ impl Command {
         Command {
             name: "fields",
             aliases: &[],
-            help: "List available custom fields: those the events carry and those the spans carry, once each.
+            help: "List available fields.
 
-by event: list the fields the events carry in groups, one for each set of fields some kind of event carries, under the messages of the events which carry it. Events with the same message and the same fields are one kind.
+Fields are data attached to events and spans. Different spans or events are likely to have different fields. Fields can be used in most places that other columns can using `field(NAME)`.
 
-by span: list the fields the spans carry in groups drawn as a tree, as `by event` does the events': one group for each set of fields some spans in the same group of the level above carry, under the names of those spans, with the groups of the spans inside them under it.
+With no arguments, this command lists the names of all available fields. Using a `by ...` argument groups the fields together, each group has an id and that can be used with `group(ID)` in most place a column can be used.
 
-`event` and `span` may be shortened to any prefix of them, or written in the plural, but `by` may not, and none of them may be quoted: `'by'` is a filter. `by event` or `by span` may come before or after the filter.
+`by event`: groups fields by the events which have those fields. The id of an event is highlighted.
+`by span`: groups fields by spans.
 
-Each message or span name gives its group an id, drawn in bold: its first four letters and digits, or fewer if something else comes first. An id more than one group has, and the id of a group of events with no message, is told apart by a number after it -- `foo.1`, `foo.2`, or `.1` for no message -- and shown whole, in brackets after the message or name. A group's messages or names with the same id are shown as the first of them, and `...` under it.
+`FILTER`: list only the fields whose names contain this text. If there is a `by` clause then a group whose span or event contains the filter is shown with all its fields. A group id can be used as a filter to show that specific group of fields. It must be unquoted and contain a dot, use `.0` for ids without a dot.
 
-FILTER: list only the fields whose names contain this text. By event or by span, a group whose messages or names contain it is listed with all its fields, and an id with a number -- `foo.2`, unquoted -- lists only the group it is the id of. `foo.0` lists every group with the id `foo`, numbered or not. By span, the groups a listed group is inside are listed too, with none of their fields. Any other filter with a dot in it has to be quoted.
-
-The displayed list of names are the legal inputs to the `field` helper, and by event, the ids are the legal inputs to the `group` helper: `foo` or `foo.2`, but not `foo.0`.
-
-Up and down move through the list, and enter or space adds the selected field to the filter as `field(NAME)`, or takes it out again. By event or by span, up and down move from group to group, right moves into the fields of the selected one and left out again, and up and down go round the fields of the one they are in. A group is added to the filter as all of its fields, or taken out once all of them are in it. The fields in the filter are ORed together, and ANDed with the rest of the filter. The ones already in it are shown in bold, and so is a group all of whose fields are.
+Within the field listing panel, use up and down cursor keys to move through the list, and right or left to move into or out of a group. Use space or enter to add or remove a field or group to the main filter.
 ",
             signature: "fields [by event|span]? [FILTER]?",
             historic: false,

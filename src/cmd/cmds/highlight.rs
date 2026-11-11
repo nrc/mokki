@@ -14,14 +14,12 @@ impl Command {
         Command {
             name: "highlight",
             aliases: &[],
-            help: "Highlight a term in all data of all events.
+            help: "Highlight a search term.
 
-TERM: the text to highlight (optionally quoted).
+`TERM`: the text to highlight (optionally quoted).
 
-Draws the term in bold wherever it is found, as `search` does, but shows every
-event whether or not the term is in it.
-
-With no argument, drops the highlighted term.
+Highlights the term like `search`, but does not filter events.
+With no argument, resets the highlighted term.
 ",
             signature: "highlight [TERM]?",
             historic: true,

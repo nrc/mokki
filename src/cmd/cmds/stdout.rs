@@ -15,14 +15,11 @@ impl Command {
         Command {
             name: "stdout",
             aliases: &[],
-            help: "Show what the command being run has printed which is not an event.
+            help: "Show output from a running sub-process.
 
-out: show only what it printed to stdout
-err: show only what it printed to stderr
-
-With neither, shows both, in the order they were printed. The newest lines are at the bottom, and
-are kept in view as they arrive unless the panel has been scrolled away from them. The last 1000
-lines are kept, and they are thrown away as the command is run again by `run` or `refresh`.",
+`out`: show stdout.
+`err`: show stderr.
+No argument: show stdout and stderr.",
             signature: "stdout [out | err]?",
             // Opens a side bar and leaves the state alone, as `help` does.
             historic: false,

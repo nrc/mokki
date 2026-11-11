@@ -15,18 +15,16 @@ impl Command {
         Command {
             name: "reset",
             aliases: &[],
-            help: "Reset the state a command has set to what a new session starts with.
+            help: "Reset a command's state.
 
-COMMAND: the command whose state to reset.
+`COMMAND`: the command whose state to reset, or `all` to resets every command's state.
 
-Closes the command's side bar, if it is open. `reset all` resets every command's state, and closes any side bar.
-
-The input and the history are left as they are: to throw away the history as well, use `clear`.
+Input history is not reset. To reset history, use `clear`.
 ",
             signature: "reset [COMMAND | all]",
             historic: true,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: crate::cmd::Shorthand::None,
             exec: reset,
             complete_arg,
         }

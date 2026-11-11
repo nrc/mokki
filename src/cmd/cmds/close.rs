@@ -17,11 +17,9 @@ impl Command {
             aliases: &[],
             help: "Close one or more files.
 
-The file will no longer be watched, and its events will be removed from Sawmill.
+The file will no longer be watched, and its events will be removed.
 
-FILE: a file which is open; use quotes for a path with a `/` in it.
-
-`close all` closes every file.",
+`FILE`: the path of a file to close; use quotes if escapes are required. Use `all` to close all open files.",
             signature: "close [FILE+ | all]",
             historic: false,
             state: None,

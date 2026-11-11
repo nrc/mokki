@@ -17,9 +17,8 @@ impl Command {
             aliases: &[],
             help: "Show the state a command has set.
 
-COMMAND: the command whose state to show.
-
-With a command, shows its state in the status bar: the displayed columns for `columns`, the filter for `filter`, and so on. With no argument, or `all`, opens a side bar showing the state of every command which has any.
+`COMMAND`: the command whose state to show.
+`all` shows the state of all commands.
 ",
             signature: "show [COMMAND | all]?",
             historic: false,

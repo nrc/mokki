@@ -56,37 +56,57 @@ impl Command {
 
         Command {
             name: "filter",
-            aliases: &[],
+            aliases: &["f"],
             help: concat!(
                 "Filter the displayed events.
 
-PREDICATE: logical predicate for filtering events. If the predicate evaluates to true, the event is retained.
+`PREDICATE`: logical predicate for filtering events. If the predicate evaluates to true, the event is retained.
+
+Using `&=` or `|=` adds the predicate to the filter already set; the default is to replace it. E.g., `filter &= level >= warn` keeps the events the current filter keeps and which are at least warnings.
 
 The grammar of predicates is:
 
-predicate ::= COL | binop | `!` predicate
+```
+predicate ::= COL | cmp | `!` predicate
             | predicate `&` predicate
             | predicate `|` predicate
-binop     ::= literal op literal | literal `<<` range
-literal   ::= number | string | COL
-range     ::= value `..` value | value `..=` value
-value     ::= number | string
+cmp       ::= value op value | value `<<` range
+range     ::= literal `..` literal | literal `..=` literal
+value     ::= literal | COL
+literal   ::= number | string
 op        ::= `==` | `!=` | `<` | `>` | `<=` | `>=` | `>>` | `>>>` | `>><`
+```
 
-Where COL is the name of a column -- or `field(NAME)`, which is the field called NAME out of the ones the log line carried, and which any prefix of `field` will do for, or `group(ID)`, which is any of the fields of the group of events `fields by event` lists as ID, so `x == group(foo)` is `x == field(a) | x == field(b)` and `group(foo)` alone is `field(a) | field(b)` -- a string is a single word or quoted string, `>>` is the 'contains' operator, `>>>` is 'starts with', and `>><` is 'ends with'. `<<` is 'within': `line << 10..20` is lines 10 to 19, `line << 10..=20` includes line 20 too, and the ends are compared the way `>=` and `<` would compare them, so `level << info..=warn` is infos and warnings. Any fragment may be wrapped in parentheses for precedence.
+Where:
 
-An atomic COL is true if there is any value in that column for an event.
+- `COL` is one of:
+  - the name of a column,
+  - `field(NAME)` - to identify a custom field (accepts prefixes),
+  - `group(ID)` - any field which is part of a group (`fields by event` lists IDs).
+- Any fragment may be wrapped in parentheses for precedence.
+- A `string` is a single word or a quoted string, 
 
-Starting the predicate with `&=` or `|=` adds it to the filter already set rather than replacing it: `filter &= level >= warn` keeps the events the current filter keeps and which are at least warnings, and `|=` joins the two with `|` the same way.
+## Operators
 
-`span` is compared as the span's path: the names of the spans it is inside and its own, joined by ` |> ` -- `span == 'serve |> request'`. A name on its own is a span inside no other; `span >>< request` finds a span by its name wherever it is, and `span >>> serve` a span and everything inside it.
+- `==`, `!=`, `<`, `>`, `<=`, and `>=` have their usual meanings,
+- `>>` is the 'contains' operator - true if the rhs is a substring of the lhs,
+- `>>>` is 'starts with' - true if the rhs is a prefix of the rhs,
+- `>><` is 'ends with' - true if the rhs is a suffix of the rhs,
+- `<<` is 'within' - true if the lhs is within the rhs which must be a range,
+- `..` and `..=` define ranges, exclusive or inclusive of the upper limit.
 
-In the spans view, a field an event does not carry is read from the nearest span it is inside which does, so `field(method)` keeps every event inside a span with a `method`. A filter which uses a field also leaves out the spans it finds nothing in: a span is kept where it passes the filter itself -- read by its path, its time, and its fields and those of the spans it is inside -- or where something inside it does.
+A `COL` as an expression with no operators is true if there is any value in that column for an event.
+
+## Spans
+
+Spans are identified using a path notation, using `|>` as the path operator. E.g., a span called `request` inside a span called `serve` is identified using `serve |> request`. These paths can be used in strings in the filter predicate syntax. Comparisons of spans are based on these paths. E.g., `span >>< request` finds includes all events whose span is `request`, wherever that is in the span tree. `span >>> serve` refers to all spans called `serve` and all spans nested inside them.
+
+In the spans view, an event is treated as if it has all of it's spans fields (the event's field takes priority if a field is present in both). The effect is that if a span is shown based on its fields, then all of its events are shown. Likewise, if any event is shown, then its span will also be shown.
 
 ",
                 available_columns!()
             ),
-            signature: "filter [PREDICATE]",
+            signature: "filter [`&=` | `|=`]? [PREDICATE]",
             historic: true,
             state: Some(CmdState {
                 show: |state| match &state.filter {

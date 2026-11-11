@@ -18,15 +18,14 @@ impl Command {
             name: "sort",
             aliases: &[],
             help: concat!(
-                "Define the sort order of events.
+                "Set the sort order of rows.
 
-COL: the name of a column.
+`COL`: the name of a column to include in the sort.
 
-With one or many columns, defines the current sort order. With no columns as arguments, displays the current sort order.
-
-Use `+` to indicate ascending order (the default) and `-` to indicate descending order.
-
+`+` indicates ascending order (the default), `-` indicates descending order.
 Use `!` after a column name to filter out rows where the column is missing.
+
+With no columns as arguments, displays the current sort order.
 
 ",
                 available_columns!()

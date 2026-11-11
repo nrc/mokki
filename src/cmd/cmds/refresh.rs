@@ -14,8 +14,7 @@ impl Command {
         Command {
             name: "refresh",
             aliases: &[],
-            help: "Re-read all inputs and rebuild all internal data. A command being run is killed and run again,
-and the `stdout` side bar opened to show what it prints.",
+            help: "Re-read all inputs and rebuild all internal data. Any processes being run are killed and re-started.",
             signature: "refresh",
             historic: false,
             state: None,

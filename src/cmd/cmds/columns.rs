@@ -17,15 +17,16 @@ impl Command {
             name: "columns",
             aliases: &["cols"],
             help: concat!(
-                "Manage the columns displayed in tables of events.
+                "Manage the displayed columns.
 
-COL: the name of a column.
+`COL`: the name of a column.
 
-+COL: adds a column from the displayed set,
--COL: removes a column from the displayed set,
-(COL,*): sets the displayed columns.
+`+COL`: shows a column,
+`-COL`: hides a column,
+`(COL,*)`: sets the displayed columns.
 
-If used with no arguments, displays the current set of displayed columns.
+If used with no arguments, shows the displayed columns.
+
 ",
                 available_columns!()
             ),

@@ -25,9 +25,9 @@ impl Command {
         Command {
             name: "history",
             aliases: &[],
-            help: "Open the history sidebar to show and navigate session history.
+            help: "Show and navigate session history.
 
-FRAME: jump to this frame in history",
+`FRAME`: jump to a frame in history",
             signature: "history [FRAME]",
             historic: false,
             state: None,
