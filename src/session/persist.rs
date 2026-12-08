@@ -260,6 +260,10 @@ mod tests {
             highlight: Some("bang".to_owned()),
             view: ViewMode::Spans,
             histogram: true,
+            squash: crate::session::Squash {
+                events: true,
+                spans: true,
+            },
         }
     }
 

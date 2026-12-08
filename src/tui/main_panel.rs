@@ -275,7 +275,7 @@ impl Tui {
             .map(|line| {
                 let found = line.found();
                 let cell = match line.marked.is_empty() {
-                    true => Text::raw(line.cell.as_str()),
+                    true => Text::raw(line.drawn(usize::from(tree_width))),
                     false => styled_line(&line.cell, None, &line.marked).into(),
                 };
                 Row::new(

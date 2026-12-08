@@ -115,6 +115,10 @@ mod tests {
             highlight: Some("fail".to_owned()),
             view: ViewMode::Spans,
             histogram: true,
+            squash: crate::session::Squash {
+                events: true,
+                spans: true,
+            },
         }
     }
 

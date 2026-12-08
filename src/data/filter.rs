@@ -625,6 +625,7 @@ mod tests {
             highlight: None,
             view: ViewMode::Events,
             histogram: false,
+            squash: crate::session::Squash::default(),
         }
     }
 
@@ -868,6 +869,7 @@ mod tests {
             highlight: None,
             view: ViewMode::Events,
             histogram: false,
+            squash: crate::session::Squash::default(),
         };
         let data = Cache::new().render(&model, &state);
         let DataKind::Table(table) = data.kind else {

@@ -132,6 +132,9 @@ pub struct SpanNode {
     /// How many rows [`SpanNode::rows`] has, worked out once rather than by
     /// walking the tree for each count the view asks for.
     pub count: usize,
+    /// The spans `squash` folded into this node, `id` first: only `id` for
+    /// a node which is one span, and none for the root.
+    spans: Vec<SpanId>,
 }
 
 impl SpanNode {
@@ -248,6 +251,10 @@ pub struct Table {
     /// The event each row is, for a side bar which follows the selection.
     /// None at all for a histogram, whose rows are no events.
     pub ids: Vec<EventId>,
+    /// How many events each row stands for, more than one where `squash`
+    /// has folded some together. None at all for a table whose rows are one
+    /// event each, or no events.
+    pub counts: Vec<usize>,
 }
 
 impl Table {
@@ -257,6 +264,15 @@ impl Table {
             rows,
             found,
             ids: Vec::new(),
+            counts: Vec::new(),
+        }
+    }
+
+    /// How many events the rows stand for.
+    pub fn events(&self) -> usize {
+        match self.counts.is_empty() {
+            true => self.rows.len(),
+            false => self.counts.iter().sum(),
         }
     }
 }
@@ -754,7 +770,7 @@ fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[C
         row: span_row(
             times().min(),
             times().max(),
-            columns.iter().map(|_| None).collect(),
+            vec![String::new(); columns.len()],
             columns,
         ),
         found: Vec::new(),
@@ -765,6 +781,7 @@ fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[C
         },
         children,
         count: 0,
+        spans: Vec::new(),
     }
     .counted();
     Tree {
@@ -829,7 +846,7 @@ fn span_nodes(
         .collect();
     spans.sort_by(|(_, a), (_, b)| compare_rows(a, b, &sort));
 
-    spans
+    let nodes = spans
         .into_iter()
         .filter_map(|(id, values)| {
             let span = model.span(id);
@@ -873,17 +890,259 @@ fn span_nodes(
                     id: Some(id),
                     name: span.name.clone(),
                     path: span.path.clone(),
-                    row: span_row(span.first_time(), span.last_time(), values, columns),
+                    row: span_row(
+                        span.first_time(),
+                        span.last_time(),
+                        stringify_row(&values, columns),
+                        columns,
+                    ),
                     found: found_cells(found, columns),
                     name_found,
                     events,
                     children,
                     count: 0,
+                    spans: vec![id],
                 }
                 .counted(),
             )
         })
+        .collect();
+    match state.squash.spans {
+        true => squash_nodes(model, state, filter, columns, bins, nodes),
+        false => nodes,
+    }
+}
+
+/// Sibling nodes with those next to each other whose names start alike
+/// squashed into one; see [`squash_prefix`].
+fn squash_nodes(
+    model: &Model,
+    state: &State,
+    filter: Option<&Filter>,
+    columns: &[Column],
+    bins: Option<&[Bins]>,
+    nodes: Vec<SpanNode>,
+) -> Vec<SpanNode> {
+    let name = |node: &SpanNode| squash_prefix(&model.span(node.spans[0]).name);
+    let mut runs: Vec<Vec<SpanNode>> = Vec::new();
+    for node in nodes {
+        match runs.last_mut() {
+            Some(run) if name(&run[0]) == name(&node) => run.push(node),
+            _ => runs.push(vec![node]),
+        }
+    }
+    runs.into_iter()
+        .map(|mut run| match run.len() {
+            1 => run.remove(0),
+            _ => squashed_node(model, state, filter, columns, bins, run),
+        })
         .collect()
+}
+
+/// One node for spans squashed together, holding the events of all of them
+/// and the spans inside all of them -- which are sorted and squashed again,
+/// since those of one span can now sit next to those of another.
+///
+/// The node is the first span's to the view, which keeps what it has opened
+/// and selected by its id.
+fn squashed_node(
+    model: &Model,
+    state: &State,
+    filter: Option<&Filter>,
+    columns: &[Column],
+    bins: Option<&[Bins]>,
+    mut nodes: Vec<SpanNode>,
+) -> SpanNode {
+    let mut children: Vec<SpanNode> = nodes
+        .iter_mut()
+        .flat_map(|n| std::mem::take(&mut n.children))
+        .collect();
+    let (to_read, sort) = columns_to_read(columns, &state.sort);
+    let sort_values = |node: &SpanNode| -> Vec<Option<ColumnValue>> {
+        let span = model.span(node.spans[0]);
+        to_read.iter().map(|c| c.span_value(span)).collect()
+    };
+    children.sort_by(|a, b| compare_rows(&sort_values(a), &sort_values(b), &sort));
+    let children = squash_nodes(model, state, filter, columns, bins, children);
+
+    let first = nodes.remove(0);
+    let ids: Vec<SpanId> = first
+        .spans
+        .iter()
+        .chain(nodes.iter().flat_map(|n| &n.spans))
+        .copied()
+        .collect();
+    let spans: Vec<&Span> = ids.iter().map(|&id| model.span(id)).collect();
+
+    let cells: Vec<(String, bool)> = columns
+        .iter()
+        .map(|c| {
+            let values: Vec<_> = spans.iter().map(|s| c.span_value(s)).collect();
+            squashed_cell(c, &values.iter().collect::<Vec<_>>())
+        })
+        .collect();
+    let found = first
+        .found
+        .into_iter()
+        .filter(|(i, _)| cells[*i].1)
+        .collect();
+    let row = span_row(
+        spans.iter().filter_map(|s| s.first_time()).min(),
+        spans.iter().filter_map(|s| s.last_time()).max(),
+        cells.into_iter().map(|(cell, _)| cell).collect(),
+        columns,
+    );
+
+    let names: Vec<String> = spans.iter().map(|s| s.name.clone()).collect();
+    let (name, same_name) = squashed_text(&names);
+    let count = count_prefix(ids.len());
+    let shift = count.chars().count();
+    let name_found = match same_name {
+        true => first
+            .name_found
+            .into_iter()
+            .map(|r| r.start + shift..r.end + shift)
+            .collect(),
+        false => Vec::new(),
+    };
+
+    let events = match bins {
+        Some(bins) => {
+            let under = spans.iter().flat_map(|s| events_under(model, s));
+            histogram(
+                model,
+                bins,
+                &shown_events(model, state, filter, true, under),
+            )
+        }
+        None => table(
+            model,
+            state,
+            filter,
+            columns,
+            true,
+            spans
+                .iter()
+                .flat_map(|s| s.events().iter().map(|&e| model.event(e))),
+        ),
+    };
+
+    SpanNode {
+        id: first.id,
+        name: format!("{count}{name}"),
+        path: first.path,
+        row,
+        found,
+        name_found,
+        events,
+        children,
+        count: 0,
+        spans: ids,
+    }
+    .counted()
+}
+
+/// How many characters of a message or a span's name two rows next to each
+/// other have to share to be squashed: a message or name shorter than this
+/// has to be the same.
+const SQUASH_PREFIX: usize = 8;
+
+/// The part of a message or a span's name which has to match for two rows to
+/// be squashed.
+fn squash_prefix(text: &str) -> &str {
+    text.char_indices()
+        .nth(SQUASH_PREFIX)
+        .map_or(text, |(i, _)| &text[..i])
+}
+
+/// What two events next to each other have to share to be squashed.
+fn squash_key(event: &Event) -> (Option<&str>, Option<&str>, Option<Level>) {
+    (
+        event.message().map(squash_prefix),
+        event.target.as_deref(),
+        event.level,
+    )
+}
+
+/// What the first column of a row which is `n` rows squashed starts with.
+fn count_prefix(n: usize) -> String {
+    format!("[{n}] ")
+}
+
+/// What rows squashed together show for one column, and whether they all
+/// share it: the value they share, or the range of their values for numbers
+/// and times, or else what all of them start with followed by `...`.
+fn squashed_cell(column: &Column, values: &[&Option<ColumnValue>]) -> (String, bool) {
+    let texts: Vec<String> = values
+        .iter()
+        .map(|v| {
+            v.as_ref()
+                .map(|v| column.stringify(v.reborrow()))
+                .unwrap_or_default()
+        })
+        .collect();
+    let (text, same) = squashed_text(&texts);
+    if same {
+        return (text, true);
+    }
+
+    let numbers: Option<Vec<f64>> = values
+        .iter()
+        .map(|v| match v {
+            Some(ColumnValue::Number(n)) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    if let Some(numbers) = numbers {
+        let min = numbers.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let text = |n| column.stringify(ColumnValue::Number(n));
+        return (format!("{}..={}", text(min), text(max)), false);
+    }
+
+    let times: Option<Vec<Timestamp>> = values
+        .iter()
+        .map(|v| match v {
+            Some(ColumnValue::Timestamp(t)) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    if let Some(times) = times
+        && let (Some(&first), Some(&last)) = (times.iter().min(), times.iter().max())
+    {
+        let text = match column {
+            Column::Time => time_range(first, last),
+            _ => {
+                let text = |t| column.stringify(ColumnValue::Timestamp(t));
+                format!("{}..={}", text(first), text(last))
+            }
+        };
+        return (text, false);
+    }
+
+    (text, false)
+}
+
+/// The text all of `texts` share, or what all of them start with followed by
+/// `...`, and whether they all share it.
+fn squashed_text(texts: &[String]) -> (String, bool) {
+    if texts.iter().all(|t| *t == texts[0]) {
+        return (texts[0].clone(), true);
+    }
+    let prefix = texts[1..]
+        .iter()
+        .fold(texts[0].as_str(), |prefix, t| common_prefix(prefix, t));
+    (format!("{prefix}..."), false)
+}
+
+/// The longest start `a` and `b` share.
+fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let end = a
+        .char_indices()
+        .zip(b.chars())
+        .find(|((_, x), y)| x != y)
+        .map_or(a.len().min(b.len()), |((i, _), _)| i);
+    &a[..end]
 }
 
 /// Every event in a span or in the spans inside it. Boxed because it recurses.
@@ -906,16 +1165,15 @@ fn asks_about_a_field(predicate: &Predicate) -> bool {
     }
 }
 
-/// A span's row: its values as text, as an event's are, except its time,
-/// which is the stretch from its first event to its last rather than the
-/// first alone, which is what it sorts by.
+/// A span's row: its cells, except its time, which is the stretch from its
+/// first event to its last rather than the first alone, which is what it
+/// sorts by.
 fn span_row(
     first: Option<Timestamp>,
     last: Option<Timestamp>,
-    values: Vec<Option<ColumnValue>>,
+    mut row: Vec<String>,
     columns: &[Column],
 ) -> Vec<String> {
-    let mut row = stringify_row(values, columns);
     if let (Some(first), Some(last)) = (first, last) {
         for (cell, column) in row.iter_mut().zip(columns) {
             if *column == Column::Time {
@@ -993,21 +1251,78 @@ fn sorted_table<'a>(
     rows.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &sort));
 
     let searched: Vec<bool> = rows.iter().map(|(_, searched, ..)| *searched).collect();
-    let mut ids = Vec::new();
-    let (rows, found) = rows
+    let rows: Vec<_> = rows
         .into_iter()
         .zip(in_context(&searched, state.search_context))
         .filter(|(_, kept)| *kept)
-        .map(|((values, _, found, id), _)| {
-            ids.push(id);
-            (stringify_row(values, columns), found_cells(found, columns))
+        .map(|((values, _, found, id), _)| (values, found, id))
+        .collect();
+
+    // The spans view draws the count in the tree column, which is empty
+    // beside an event.
+    let prefix = state.view != ViewMode::Spans;
+    let mut ids = Vec::new();
+    let mut counts = Vec::new();
+    let (rows, found) = rows
+        .chunk_by(|(.., a), (.., b)| {
+            state.squash.events && squash_key(model.event(*a)) == squash_key(model.event(*b))
+        })
+        .map(|run| {
+            let (values, found, id) = &run[0];
+            ids.push(*id);
+            counts.push(run.len());
+            let found = found_cells(found.clone(), columns);
+            if run.len() == 1 {
+                return (stringify_row(values, columns), found);
+            }
+            squashed_row(
+                columns,
+                run.iter().map(|(values, ..)| values),
+                found,
+                prefix,
+            )
         })
         .unzip();
 
     Table {
         ids,
+        counts,
         ..Table::new(rows, found)
     }
+}
+
+/// One row for events squashed together, and where the search and
+/// highlighted terms are in it: those found in the first event, in the cells
+/// all of them share. With `prefix`, the first cell starts with the count.
+fn squashed_row<'a, 'v: 'a>(
+    columns: &[Column],
+    rows: impl ExactSizeIterator<Item = &'a Vec<Option<ColumnValue<'v>>>> + Clone,
+    found: Vec<(usize, Range<usize>)>,
+    prefix: bool,
+) -> (Vec<String>, Vec<(usize, Range<usize>)>) {
+    let count = match prefix {
+        true => count_prefix(rows.len()),
+        false => String::new(),
+    };
+    let shift = count.chars().count();
+    let cells: Vec<(String, bool)> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| squashed_cell(c, &rows.clone().map(|r| &r[i]).collect::<Vec<_>>()))
+        .collect();
+    let found = found
+        .into_iter()
+        .filter(|(i, _)| cells[*i].1)
+        .map(|(i, r)| match i {
+            0 => (i, r.start + shift..r.end + shift),
+            _ => (i, r),
+        })
+        .collect();
+    let mut row: Vec<String> = cells.into_iter().map(|(cell, _)| cell).collect();
+    if let Some(first) = row.first_mut() {
+        first.insert_str(0, &count);
+    }
+    (row, found)
 }
 
 /// Which rows are kept: those the search keeps, and those within `context`
@@ -1119,11 +1434,15 @@ fn compare_values(a: &Option<ColumnValue>, b: &Option<ColumnValue>) -> Option<Or
 /// `zip` stops at the displayed columns, dropping the value of a column which
 /// was only computed to sort by; a column the event has nothing in is drawn
 /// empty rather than left out, or the row would not line up with the headings.
-fn stringify_row(values: Vec<Option<ColumnValue>>, columns: &[Column]) -> Vec<String> {
+fn stringify_row(values: &[Option<ColumnValue>], columns: &[Column]) -> Vec<String> {
     values
-        .into_iter()
+        .iter()
         .zip(columns)
-        .map(|(v, c)| v.map(|v| c.stringify(v)).unwrap_or_default())
+        .map(|(v, c)| {
+            v.as_ref()
+                .map(|v| c.stringify(v.reborrow()))
+                .unwrap_or_default()
+        })
         .collect()
 }
 
@@ -1318,6 +1637,7 @@ mod tests {
             highlight: None,
             view: ViewMode::Events,
             histogram: false,
+            squash: crate::session::Squash::default(),
         };
         Cache::new().render(model, &state)
     }
@@ -1796,6 +2116,7 @@ mod tests {
             highlight: None,
             view: ViewMode::Events,
             histogram: false,
+            squash: crate::session::Squash::default(),
             search: Some(term.to_owned()),
             search_context: 0,
         };
@@ -2946,5 +3267,142 @@ mod tests {
         let a = &tree.root.children[0];
         assert_eq!(a.row, ["07:04:38.000001-000002", ""]);
         assert_eq!(a.events.rows, [["", "x: 1"], ["", "y: 1"]]);
+    }
+
+    /// An event at a time, at a level, with a message and a `count`.
+    fn squashable(micros: u32, level: &str, message: &str, count: u32) -> String {
+        format!(
+            r#"{{"timestamp":"2026-08-24T07:04:38.{micros:06}Z","level":"{level}","fields":{{"message":"{message}","count":{count}}}}}"#
+        )
+    }
+
+    fn squashed_state(view: ViewMode, events: bool, spans: bool) -> State {
+        State {
+            columns: vec![
+                Column::Time,
+                Column::Message,
+                Column::Field("count".to_owned()),
+            ],
+            view,
+            squash: crate::session::Squash { events, spans },
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn adjacent_events_alike_are_squashed_into_one_row() {
+        let model = Model::from_lines([
+            squashable(1, "INFO", "request 1", 1),
+            squashable(2, "INFO", "request 2", 5),
+            squashable(3, "INFO", "request 3", 3),
+            squashable(4, "INFO", "reply", 2),
+            // Another level breaks the run.
+            squashable(5, "WARN", "reply", 2),
+            // A message shorter than the prefix has to be the whole of it.
+            squashable(6, "WARN", "rep", 2),
+            squashable(7, "INFO", "request 4", 4),
+        ]);
+        let data = Cache::new().render(&model, &squashed_state(ViewMode::Events, true, true));
+        assert_eq!(
+            data.table().rows,
+            [
+                ["[3] 07:04:38.000001-000003", "request ...", "1..=5"],
+                ["07:04:38.000004", "reply", "2"],
+                ["07:04:38.000005", "reply", "2"],
+                ["07:04:38.000006", "rep", "2"],
+                ["07:04:38.000007", "request 4", "4"],
+            ]
+        );
+        assert_eq!(data.table().ids.len(), data.table().rows.len());
+
+        let data = Cache::new().render(&model, &squashed_state(ViewMode::Events, false, true));
+        assert_eq!(data.table().rows.len(), 7);
+    }
+
+    #[test]
+    fn a_squashed_cell_with_nothing_shared_is_an_ellipsis() {
+        let thread = |micros: u32, name: &str| {
+            format!(
+                r#"{{"timestamp":"2026-08-24T07:04:38.{micros:06}Z","level":"INFO","threadName":"{name}","fields":{{"message":"tick"}}}}"#
+            )
+        };
+        let model = Model::from_lines([thread(1, "alpha"), thread(2, "beta")]);
+        let state = State {
+            columns: vec![Column::Message, Column::ThreadName],
+            ..squashed_state(ViewMode::Events, true, false)
+        };
+        let data = Cache::new().render(&model, &state);
+        assert_eq!(data.table().rows, [["[2] tick", "..."]]);
+    }
+
+    #[test]
+    fn events_are_squashed_within_each_group() {
+        let model = Model::from_lines([
+            squashable(1, "INFO", "request 1", 1),
+            squashable(2, "INFO", "request 2", 1),
+            squashable(3, "INFO", "request 3", 2),
+        ]);
+        let state = squashed_state(
+            ViewMode::Grouped(vec![Column::Field("count".to_owned())]),
+            true,
+            true,
+        );
+        let DataKind::Grouped(groups) = Cache::new().render(&model, &state).kind else {
+            panic!("not grouped");
+        };
+        let rows: Vec<_> = groups.iter().map(|(_, t)| t.rows.clone()).collect();
+        assert_eq!(
+            rows,
+            [
+                vec![vec!["[2] 07:04:38.000001-000002", "request ..."]],
+                vec![vec!["07:04:38.000003", "request 3"]],
+            ]
+        );
+    }
+
+    #[test]
+    fn adjacent_sibling_spans_alike_are_squashed_with_what_is_inside_them() {
+        // The `query` spans are inside different spans until those are
+        // squashed, which puts them next to each other to be squashed too.
+        let model = Model::from_lines([
+            spanned(1, "a1", &[("connection-a", 1)]),
+            spanned(2, "querying 1", &[("connection-a", 1), ("query", 1)]),
+            spanned(3, "b1", &[("connection-b", 1)]),
+            spanned(4, "querying 2", &[("connection-b", 1), ("query", 2)]),
+            spanned(5, "o1", &[("other", 1)]),
+        ]);
+        let squash = |events, spans| State {
+            squash: crate::session::Squash { events, spans },
+            ..State::default()
+        };
+
+        let tree = spans_view(&model, squash(false, true));
+        assert_eq!(
+            outlines(&tree),
+            [
+                r#"[2] connection-...["a1", "b1"][[2] query["querying 1", "querying 2"][]]"#,
+                r#"other["o1"][]"#,
+            ]
+        );
+        assert_eq!(tree.root.children[0].count, 6);
+
+        // Counted in events, not in the rows they are squashed into.
+        let tree = spans_view(&model, squash(true, true));
+        let query = &tree.root.children[0].children[0];
+        assert_eq!(query.events.rows.len(), 1);
+        assert_eq!(query.events.events(), 2);
+        // The count is drawn in the tree column, not in the row.
+        assert_eq!(query.events.counts, [2]);
+        assert_eq!(query.events.rows, [["querying ..."]]);
+
+        let tree = spans_view(&model, squash(true, false));
+        assert_eq!(tree.root.children.len(), 3);
+
+        // Times as a span's are, from the first event to the last.
+        let state = squashed_state(ViewMode::Spans, false, true);
+        let DataKind::Tree(tree) = Cache::new().render(&model, &state).kind else {
+            panic!("not a tree");
+        };
+        assert_eq!(tree.root.children[0].row[0], "07:04:38.000001-000004");
     }
 }

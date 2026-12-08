@@ -56,11 +56,12 @@ mod run;
 mod search;
 mod show;
 mod sort;
+mod squash;
 mod stdout;
 mod view;
 
 #[rustfmt::skip]
-pub const COMMANDS: [Command; 20] = [
+pub const COMMANDS: [Command; 21] = [
     Command::help(),
     Command::exit(),
 
@@ -70,6 +71,7 @@ pub const COMMANDS: [Command; 20] = [
     Command::columns(),
     Command::fields(),
     Command::highlight(),
+    Command::squash(),
     Command::group(),
     Command::view(),
 
@@ -90,9 +92,9 @@ pub const COMMANDS: [Command; 20] = [
 /// Where the help message puts a blank line: after the command each `true` sits
 /// under, to break the list into the groups the commands fall into.
 #[rustfmt::skip]
-pub const CMD_HELP_BREAKS: [bool; 20] = [
+pub const CMD_HELP_BREAKS: [bool; 21] = [
     false, true,
-    false, false, false, false, false, false, false, true,
+    false, false, false, false, false, false, false, false, true,
     true,
     false, false, false, true,
     false, false, false, false, false,

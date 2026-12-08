@@ -1,7 +1,7 @@
 //! The spans view's tree: which spans are on show in the column down the left
 //! of the main panel, and walking it with the arrows.
 
-use std::{collections::HashSet, ops::Range};
+use std::{borrow::Cow, collections::HashSet, ops::Range};
 
 use crate::{
     cmd::{
@@ -149,6 +149,24 @@ pub(super) struct TreeLine<'a> {
 }
 
 impl TreeLine<'_> {
+    /// [`TreeLine::cell`] as drawn in a tree column `width` wide: for an
+    /// event row `squash` folded several events into, with how many at the
+    /// right of the column, rather than at the start of the row's first cell.
+    pub(super) fn drawn(&self, width: usize) -> Cow<'_, str> {
+        let count = self
+            .event
+            .and_then(|i| self.node.events.counts.get(i))
+            .filter(|&&n| n > 1);
+        match count {
+            Some(n) => {
+                let count = format!("[{n}]");
+                let pad = width.saturating_sub(self.cell.chars().count() + count.len());
+                Cow::Owned(format!("{}{:pad$}{count}", self.cell, ""))
+            }
+            None => Cow::Borrowed(&self.cell),
+        }
+    }
+
     /// The cells of the line after the tree column's.
     pub(super) fn row(&self) -> &[String] {
         match self.event {
@@ -534,7 +552,7 @@ impl SpanNav {
             // Kept with the mark rather than the name, so cutting a long name
             // short never cuts the count. A histogram's rows are no count of
             // anything.
-            let mark = match node.events.rows.len() {
+            let mark = match node.events.events() {
                 n if n > 0 && !histogram => format!(" ({n}){mark}"),
                 _ => mark.to_owned(),
             };
@@ -621,7 +639,7 @@ fn widest(nodes: &[SpanNode], histogram: bool, level: usize, rails: &mut String)
             _ => tree::branch(last),
         };
         let events = node.events.rows.len();
-        let mut mark = match events {
+        let mut mark = match node.events.events() {
             n if n > 0 && !histogram => format!(" ({n})"),
             _ => String::new(),
         };
@@ -638,6 +656,11 @@ fn widest(nodes: &[SpanNode], histogram: bool, level: usize, rails: &mut String)
         if events > 0 {
             // The line down beside the events to the spans after them.
             max = max.max(rails.chars().count() + 1);
+        }
+        if let Some(&n) = node.events.counts.iter().max()
+            && n > 1
+        {
+            max = max.max(rails.chars().count() + format!("│ [{n}]").chars().count());
         }
         if shows_spans(node, level) {
             max = max.max(widest(&node.children, histogram, level + 1, rails));
@@ -1324,6 +1347,41 @@ mod tests {
         assert_eq!(cells(&nav, &tree), ["a (1) ▸"]);
         nav.expand(&tree, false, false);
         assert_eq!(cells(&nav, &tree), ["a (1) ▾", "└─ b (1) ▸"]);
+    }
+
+    #[test]
+    fn a_count_of_squashed_events_is_drawn_in_the_tree_column() {
+        // The tree column is empty beside an event, so the count goes there
+        // rather than pushing the row's first cell along. The span's own
+        // count is of events, not rows.
+        let lines = [
+            spanned(0, &["a"]),
+            spanned(1, &["a"]),
+            spanned(2, &["a", "b"]),
+        ];
+        let state = State {
+            columns: vec![Column::Message],
+            view: ViewMode::Spans,
+            squash: crate::session::Squash {
+                events: true,
+                spans: false,
+            },
+            ..State::default()
+        };
+        let DataKind::Tree(tree) = Cache::new().render(&Model::from_lines(lines), &state).kind
+        else {
+            panic!("not a tree");
+        };
+        let mut nav = SpanNav::default();
+        nav.expand(&tree, false, false);
+        assert_eq!(cells(&nav, &tree), ["a (2)", "│", "│", "└─ b (1) ▸"]);
+        assert_eq!(tree.root.children[0].events.rows, [["m"]]);
+        // At the right of the column, however wide it is.
+        let lines = nav.lines(&tree);
+        assert_eq!(lines[1].drawn(10), "│      [2]");
+        assert_eq!(lines[2].drawn(10), "│");
+        // The column always has room for it, a space clear of the tree.
+        assert!(nav.widest(&tree) >= "│ [2]".chars().count());
     }
 
     #[test]

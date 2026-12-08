@@ -1207,6 +1207,16 @@ pub struct State {
     /// Whether each table is drawn as a count of the events holding each value
     /// of each column, rather than the events themselves; see `view`.
     pub histogram: bool,
+    /// Which rows `squash` folds together where they are alike and next to
+    /// each other.
+    pub squash: Squash,
+}
+
+/// What `squash` folds together: events, spans, both or neither.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Squash {
+    pub events: bool,
+    pub spans: bool,
 }
 
 impl State {
@@ -1281,6 +1291,7 @@ impl Default for State {
             highlight: None,
             view: ViewMode::default(),
             histogram: false,
+            squash: Squash::default(),
         }
     }
 }

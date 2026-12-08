@@ -101,6 +101,21 @@ Worth knowing before touching the search:
 - Switching between the events and spans views drops the context; grouping and
   ungrouping, which stay in the events view, do not.
 
+Worth knowing before touching `squash`:
+
+- Events are squashed in `sorted_table`, after the sort and the search context, so the
+  context is counted in rows before they are squashed. That covers the events view,
+  each group and each span's table; histograms are never squashed.
+- A squashed row's count, `[n] `, starts its first cell, except in the spans view, where
+  the tree column beside an event is empty and the count is drawn there, right-aligned, from
+  `Table::counts`. A span's `(n)` counts events, not rows (`Table::events`).
+- Spans are squashed in `span_nodes`. A squashed `SpanNode` holds every member in
+  `spans`, and its children -- those of every member -- are sorted and squashed again.
+  To the view it is its first member: its `id` and `path` are the first span's.
+- A cell the rows differ in is a range for numbers and times -- `a..=b`, or a span's
+  time notation for `time` -- and otherwise the shared start of the texts and `...`.
+  Search marks are kept only in cells every row shares.
+
 Worth knowing before touching the history:
 
 - A frame holds the state as it was *before* its own line ran, so the line which left
@@ -129,10 +144,11 @@ Worth knowing before touching the side panel:
 ## Current state
 
 The line is read, parsed, dispatched and drawn: `filter`, `search`, `highlight`, `sort`,
-`columns`, `group`, `fields`, `history`, `navigate`, `clear`, `show`, `reset`, `view`, `open`,
+`columns`, `group`, `squash`, `fields`, `history`, `navigate`, `clear`, `show`, `reset`, `view`, `open`,
 `close`, `refresh`, `run`, `stdout`, `help` and `exit` all do something. `group` puts the
 table in `ViewMode::Grouped`: a table per group of events sharing a value, or a range of
-values, for each column grouped by.
+values, for each column grouped by. `squash` (`State::squash`) folds adjacent rows which are
+alike into one row starting `[n] `.
 
 `cargo build` prints two `unexpected cfg` warnings, which come from the `errare` derive
 rather than from this crate.
