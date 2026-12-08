@@ -26,7 +26,10 @@ current filter.
             signature: "view MODE [PATH]",
             historic: true,
             state: Some(CmdState {
-                show: |state| format!("View: {}", state.view),
+                show: |state| match &state.view {
+                    ViewMode::Grouped(_) => format!("View: {}", ViewMode::Events),
+                    v => format!("View: {}", v),
+                },
                 reset: |state| state.view = ViewMode::default(),
             }),
             shorthand: crate::cmd::Shorthand::Abbrev,
@@ -44,7 +47,7 @@ fn view(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
         [arg] => (parse_mode(arg)?, None),
         [arg, path] => match parse_mode(arg)? {
             ViewMode::Spans => (ViewMode::Spans, Some(parse_path(path)?)),
-            ViewMode::Events => {
+            _ => {
                 return Err(path.error(format!(
                     "Unexpected argument: `{path}`, only `view spans` takes a path"
                 )));
@@ -81,14 +84,19 @@ fn parse_mode(arg: &ParsedArg) -> Result<ViewMode, UserError> {
     let ParsedArgKind::Atom(Atom { text, .. }) = &arg.kind else {
         return Err(arg.error(format!("Unexpected argument: `{arg}`; {}", expected())));
     };
-    let modes: Vec<(String, ViewMode)> =
-        ViewMode::ALL.iter().map(|m| (m.to_string(), *m)).collect();
+    let modes: Vec<(String, ViewMode)> = ViewMode::SWITCHABLE
+        .iter()
+        .map(|m| (m.to_string(), m.clone()))
+        .collect();
     by_prefix(arg, text, &modes, "`events` or `spans`")
 }
 
 /// What `view` takes, for the errors which say it did not get it.
 fn expected() -> String {
-    let modes: Vec<String> = ViewMode::ALL.iter().map(|m| format!("`{m}`")).collect();
+    let modes: Vec<String> = ViewMode::SWITCHABLE
+        .iter()
+        .map(|m| format!("`{m}`"))
+        .collect();
     format!("Expected one of {}", modes.join(" or "))
 }
 
@@ -103,7 +111,7 @@ fn complete_arg(
         return Completion::None;
     }
 
-    complete_word(typed_word(arg), ViewMode::ALL.map(|m| m.to_string()))
+    complete_word(typed_word(arg), ViewMode::SWITCHABLE.map(|m| m.to_string()))
 }
 
 #[cfg(test)]

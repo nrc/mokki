@@ -55,7 +55,6 @@ mod tests {
             sort_filters: vec![Column::Span],
             search: Some("warn".to_owned()),
             highlight: Some("fail".to_owned()),
-            group: vec![Column::Target],
             view: ViewMode::Spans,
         };
         exec(&mut session, &Command::clear(), args)?;

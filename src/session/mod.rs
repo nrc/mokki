@@ -1167,13 +1167,11 @@ pub struct State {
     /// A term drawn in bold wherever it is found, as the search term is, but
     /// which leaves every event in the table.
     pub highlight: Option<String>,
-    /// The columns events are grouped by, set by `group`: one column, or the
-    /// fields a `group(ID)` stands for. Empty when they are not grouped.
-    pub group: Vec<Column>,
-    /// Whether the table's rows are events or spans, set by `view`.
+    /// Whether the table's rows are events, spans or groups of events, set by
+    /// `view` and `group`.
     ///
-    /// Left out of the summary, unlike the rest: the table says which it is
-    /// showing by its rows.
+    /// Left out of the summary, unlike the rest, except for the grouping: the
+    /// table says which it is showing by its rows.
     pub view: ViewMode,
 }
 
@@ -1200,17 +1198,15 @@ impl State {
             (None, Some(t)) => Some(format!("Search: {}", quote(t, '"'))),
             (Some(p), Some(t)) => Some(format!("Search: {}; filter: {p}", quote(t, '"'))),
         };
-        let group = self
-            .group
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        match (summary, group.is_empty()) {
-            (None, true) => "Showing all events".to_owned(),
-            (Some(s), true) => s,
-            (None, false) => format!("Group: {group}"),
-            (Some(s), false) => format!("{s}; group: {group}"),
+        let group = match &self.view {
+            ViewMode::Grouped(columns) => Some(join_columns(columns)),
+            _ => None,
+        };
+        match (summary, group) {
+            (None, None) => "Showing all events".to_owned(),
+            (Some(s), None) => s,
+            (None, Some(g)) => format!("Group: {g}"),
+            (Some(s), Some(g)) => format!("{s}; group: {g}"),
         }
     }
 
@@ -1237,24 +1233,26 @@ impl Default for State {
             sort_filters: Vec::new(),
             search: None,
             highlight: None,
-            group: Vec::new(),
             view: ViewMode::Events,
         }
     }
 }
 
 /// What a row of the table is, as `view` names it.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum ViewMode {
     #[default]
     Events,
     Spans,
+    /// The columns events are grouped by, set by `group`: one column, or the
+    /// fields a `group(ID)` stands for. Never empty: ungrouped is `Events`.
+    Grouped(Vec<Column>),
 }
 
 impl ViewMode {
-    /// Every mode, in the order completion offers them.
-    pub const ALL: [ViewMode; 2] = [ViewMode::Events, ViewMode::Spans];
+    /// Every mode that can be switched to using the `view` command, in the order completion offers them.
+    pub const SWITCHABLE: [ViewMode; 2] = [ViewMode::Events, ViewMode::Spans];
 }
 
 impl fmt::Display for ViewMode {
@@ -1262,8 +1260,17 @@ impl fmt::Display for ViewMode {
         match self {
             ViewMode::Events => write!(f, "events"),
             ViewMode::Spans => write!(f, "spans"),
+            ViewMode::Grouped(columns) => write!(f, "grouped by {}", join_columns(columns)),
         }
     }
+}
+
+fn join_columns(columns: &[Column]) -> String {
+    columns
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The direction a sort column is read in.

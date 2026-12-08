@@ -112,7 +112,6 @@ mod tests {
             sort_filters: vec![Column::Level],
             search: Some("warn".to_owned()),
             highlight: Some("fail".to_owned()),
-            group: vec![Column::Target],
             view: ViewMode::Spans,
         }
     }

@@ -262,6 +262,7 @@ impl Shown {
     fn rows(&self) -> usize {
         match &self.content.kind {
             DataKind::Table(table) => table.rows.len(),
+            DataKind::Grouped(groups) => groups.iter().map(|(_, t)| t.rows.len() + 2).sum(),
             _ => 0,
         }
     }
@@ -637,8 +638,22 @@ impl Tui {
     /// Draw whatever the session has rendered into the main panel.
     fn draw_main(&self, frame: &mut Frame, area: Rect, content: &Data) {
         match &content.kind {
-            DataKind::Table(table) if !table.rows.is_empty() => {
-                self.draw_table(frame, area, &content.headers, table)
+            DataKind::Table(table) if !table.rows.is_empty() => self.draw_table(
+                frame,
+                area,
+                &content.headers,
+                &table_lines(table).collect::<Vec<_>>(),
+            ),
+            DataKind::Grouped(groups) if !groups.is_empty() => {
+                let lines: Vec<TableLine> = groups
+                    .iter()
+                    .flat_map(|(description, table)| {
+                        std::iter::once(TableLine::Heading(description.join(", ")))
+                            .chain(table_lines(table))
+                            .chain([TableLine::Blank])
+                    })
+                    .collect();
+                self.draw_table(frame, area, &content.headers, &lines)
             }
             DataKind::Tree(tree) if !tree.is_empty() => {
                 self.draw_tree(frame, area, &content.headers, tree)
@@ -663,13 +678,7 @@ impl Tui {
 
     /// Draw a table, with its header held still above the rows the scroll has
     /// reached, and both marks of where in it those rows are.
-    fn draw_table(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        headers: &[String],
-        table: &display::Table,
-    ) {
+    fn draw_table(&self, frame: &mut Frame, area: Rect, headers: &[String], lines: &[TableLine]) {
         let block = self.main_block();
         let inner = block.inner(area);
         // One row of the panel goes to the header, which is drawn in place of
@@ -686,7 +695,7 @@ impl Tui {
         // leaves a table which now fits showing its last row alone under a
         // panel of blanks, so a filter which leaves eight events reads as one
         // event found.
-        let total = table.rows.len();
+        let total = lines.len();
         // At least one row of panel, so that a panel with no room for any
         // still shows the row the scroll is at rather than nothing.
         let page = usize::from(visible).max(1);
@@ -699,15 +708,22 @@ impl Tui {
             return;
         }
 
-        let widths = column_widths(headers, &table.rows, inner.width).map(Constraint::Length);
+        let cells = lines.iter().filter_map(|line| match line {
+            TableLine::Row(row, _) => Some(*row),
+            _ => None,
+        });
+        let widths = column_widths(headers, cells, inner.width).map(Constraint::Length);
         let header = Row::new(headers.iter().map(String::as_str)).bold();
-        let rows = table.rows.iter().enumerate().map(|(i, row)| {
-            let found = table.found.get(i).map_or(&[][..], Vec::as_slice);
-            Row::new(
+        // A heading's row is left empty here and its text drawn over it
+        // afterwards, so that it runs across the columns rather than being cut
+        // to the first one.
+        let rows = lines.iter().map(|line| match line {
+            TableLine::Row(row, found) => Row::new(
                 row.iter()
                     .enumerate()
                     .map(|(column, cell)| found_cell(cell, column, found)),
-            )
+            ),
+            _ => Row::default().height(1),
         });
 
         let mut state = TableState::new().with_offset(offset);
@@ -718,6 +734,12 @@ impl Tui {
             inner,
             &mut state,
         );
+        for (y, line) in (inner.y + 1..inner.bottom()).zip(&lines[offset..]) {
+            if let TableLine::Heading(heading) = line {
+                let row = Rect::new(inner.x, y, inner.width, 1);
+                frame.render_widget(Span::raw(heading.as_str()).bold(), row);
+            }
+        }
         draw_scrollbar(frame, area, offset, visible, total);
     }
 
@@ -1109,6 +1131,23 @@ fn message_line(status: &Status, width: u16) -> String {
     // alone at a width of nothing, and the pointer is kept whatever it costs.
     let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
     format!("{}{continued}", truncate(&line, room))
+}
+
+/// A line of the main panel's table: a row of cells with where the search
+/// term was found in them, or a grouped table's heading over a group, or the
+/// blank line after one.
+enum TableLine<'a> {
+    Row(&'a Vec<String>, &'a [(usize, Range<usize>)]),
+    Heading(String),
+    Blank,
+}
+
+fn table_lines(table: &display::Table) -> impl Iterator<Item = TableLine<'_>> {
+    table
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| TableLine::Row(row, table.found.get(i).map_or(&[][..], Vec::as_slice)))
 }
 
 /// The main panel's block with the cursor's row along its bottom: the
@@ -3404,6 +3443,51 @@ mod tests {
                 "",
                 "",
                 "",
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_are_drawn_under_one_header_each_with_a_bold_heading_and_a_blank_after() {
+        let (tui, session) = bound();
+        let group = |description: &[&str], rows: &[&str]| {
+            (
+                description.iter().map(|d| (*d).to_owned()).collect(),
+                Arc::new(display::Table {
+                    rows: rows.iter().map(|r| vec![(*r).to_owned()]).collect(),
+                    found: Vec::new(),
+                }),
+            )
+        };
+        let content = Data {
+            headers: vec!["message".to_owned()],
+            kind: DataKind::Grouped(vec![
+                group(&["level = info", "target = a"], &["one", "two"]),
+                group(&["level = warn", "target = b"], &["three"]),
+            ]),
+        };
+        show_content(&tui, &session, content);
+
+        // The heading is wider than the one column, and is drawn across the
+        // panel rather than cut to it.
+        assert_eq!(
+            main_panel(&tui, 40, 30)[..8],
+            [
+                "message",
+                "level = info, target = a",
+                "one",
+                "two",
+                "",
+                "level = warn, target = b",
+                "three",
+                "",
+            ]
+        );
+        assert_eq!(
+            bold_runs(&tui, 40, 30)[1..],
+            [
+                vec!["level = info, target = a"],
+                vec!["level = warn, target = b"]
             ]
         );
     }

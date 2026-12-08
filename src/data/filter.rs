@@ -527,7 +527,6 @@ mod tests {
             sort_filters: required.to_vec(),
             search: search.map(str::to_owned),
             highlight: None,
-            group: Vec::new(),
             view: ViewMode::Events,
         }
     }
@@ -769,7 +768,6 @@ mod tests {
             sort_filters: Vec::new(),
             search: None,
             highlight: None,
-            group: Vec::new(),
             view: ViewMode::Events,
         };
         let data = Cache::new().render(&model, &state);

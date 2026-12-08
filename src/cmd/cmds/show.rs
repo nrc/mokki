@@ -139,7 +139,6 @@ mod tests {
             sort_filters: vec![Column::Span],
             search: Some("it's".to_owned()),
             highlight: Some("fail".to_owned()),
-            group: vec![Column::Target],
             view: ViewMode::Spans,
         }
     }
@@ -217,7 +216,7 @@ mod tests {
              Sort order: -level, span!\n\
              Columns: message, level\n\
              Highlight: \"fail\"\n\
-             Group: target\n\
+             Ungrouped\n\
              View: spans"
         );
     }

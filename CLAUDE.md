@@ -106,7 +106,7 @@ Worth knowing before touching the side panel:
 ## Current state
 
 The line is read, parsed, dispatched and drawn: `filter`, `search`, `highlight`, `sort`,
-`columns`, `fields`, `history`, `navigate`, `clear`, `show`, `reset`, `open`, `close`,
+`columns`, `fields`, `history`, `navigate`, `clear`, `show`, `reset`, `view`, `open`, `close`,
 `refresh`, `run`, `stdout`, `help` and `exit` all do something.
 
 `cargo build` prints two `unexpected cfg` warnings, which come from the `errare` derive

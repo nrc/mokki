@@ -8,7 +8,7 @@ use crate::{
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session},
+    session::{Completion, Session, ViewMode},
 };
 
 impl Command {
@@ -17,22 +17,22 @@ impl Command {
             name: "group",
             aliases: &[],
             help: concat!(
-                "Group events by a column, or by the fields of a group of events.
+                "Group events by columns, or by the fields of a group of events.
 
-`COL`: the name of a column, or `group(ID)`.
+`COL`: the name of a column, `field(NAME)`, or `group(ID)`.
 
 With no argument, resets grouping.
 ",
                 available_columns!()
             ),
-            signature: "group [COL]?",
+            signature: "group [COL]*",
             historic: true,
             state: Some(CmdState {
-                show: |state| match state.group.as_slice() {
-                    [] => "Group: none".to_owned(),
-                    columns => format!("Group: {}", column_list(columns)),
+                show: |state| match &state.view {
+                    ViewMode::Grouped(columns) => format!("Grouped by: {}", column_list(columns)),
+                    _ => "Ungrouped".to_owned(),
                 },
-                reset: |state| state.group = Vec::new(),
+                reset: |state| state.view = ViewMode::Events,
             }),
             shorthand: crate::cmd::Shorthand::Abbrev,
             exec: group,
@@ -42,20 +42,19 @@ With no argument, resets grouping.
 }
 
 fn group(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let columns = match &args[..] {
-        [] => Vec::new(),
-        [arg] => parse_column(&session.model, arg)?,
-        [_, extra, ..] => {
-            return Err(extra.error(format!(
-                "Unexpected argument: `{extra}`, `group` takes a single column"
-            )));
-        }
+    let mut columns = Vec::new();
+    for arg in &args {
+        columns.extend(parse_column(&session.model, arg)?);
+    }
+    session.state.view = if columns.is_empty() {
+        ViewMode::Events
+    } else {
+        ViewMode::Grouped(columns)
     };
-    session.state.group = columns;
     Ok(())
 }
 
-/// The columns a line groups by: one column, named by a prefix -- `lev` is
+/// The columns an argument groups by: one column, named by a prefix -- `lev` is
 /// `level` -- or a call, which is a field or the fields of a `group(ID)`.
 fn parse_column(model: &Model, arg: &ParsedArg) -> Result<Vec<Column>, UserError> {
     if let ParsedArgKind::Atom(Atom { text, .. }) = &arg.kind {
@@ -77,13 +76,9 @@ fn complete_arg(
     model: &Model,
     _input: &InputSource,
     _before: &[ParsedArg],
-    index: usize,
+    _index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    if index > 0 {
-        return Completion::None;
-    }
-
     let typed = match arg.map(|a| &a.kind) {
         Some(ParsedArgKind::Atom(a)) if !a.quoted => a.text.as_str(),
         // A field name or a group's id being typed: `group f(co`.
@@ -112,10 +107,13 @@ mod tests {
 
     /// The columns a line leaves the events grouped by.
     fn grouped(args: &str) -> Vec<Column> {
-        exec_args(&Command::group(), args)
+        let state = exec_args(&Command::group(), args)
             .unwrap_or_else(|e| panic!("`group {args}` failed: {e}"))
-            .state
-            .group
+            .state;
+        let ViewMode::Grouped(columns) = state.view else {
+            panic!("`group {args}` did not group");
+        };
+        columns
     }
 
     #[test]
@@ -129,10 +127,27 @@ mod tests {
     }
 
     #[test]
+    fn group_sets_every_column_the_line_names_in_order() {
+        // A group's fields are added where it is named.
+        let mut session = crate::cmd::cmds::session();
+        session.model = grouped_model();
+        exec(&mut session, &Command::group(), "level g(foo.2) target").unwrap();
+        assert_eq!(
+            session.state.view,
+            ViewMode::Grouped(vec![
+                Column::Level,
+                Column::Field("a".to_owned()),
+                Column::Field("y".to_owned()),
+                Column::Target,
+            ])
+        );
+    }
+
+    #[test]
     fn group_on_its_own_drops_the_grouping() {
         let mut session = exec_args(&Command::group(), "level").unwrap();
         exec(&mut session, &Command::group(), "").unwrap();
-        assert!(session.state.group.is_empty());
+        assert_eq!(session.state.view, ViewMode::Events);
     }
 
     #[test]
@@ -143,8 +158,11 @@ mod tests {
         session.model = grouped_model();
         exec(&mut session, &Command::group(), "g(foo.2)").unwrap();
         assert_eq!(
-            session.state.group,
-            [Column::Field("a".to_owned()), Column::Field("y".to_owned())]
+            session.state.view,
+            ViewMode::Grouped(vec![
+                Column::Field("a".to_owned()),
+                Column::Field("y".to_owned())
+            ])
         );
 
         session.handle_input("show group", &Blind::default());
@@ -182,8 +200,8 @@ mod tests {
     }
 
     #[test]
-    fn anything_but_one_column_is_an_error() {
-        for args in ["nonesuch", "level target", "(level)", "-level", "t"] {
+    fn anything_but_columns_is_an_error() {
+        for args in ["nonesuch", "level nonesuch", "(level)", "-level", "t"] {
             assert!(
                 exec_args(&Command::group(), args).is_err(),
                 "`group {args}`"
@@ -195,12 +213,12 @@ mod tests {
     fn show_and_reset_read_the_grouping() {
         let mut session = exec_args(&Command::group(), "level").unwrap();
         session.handle_input("show group", &Blind::default());
-        assert_eq!(session.view_state.status.message(), "Group: level");
+        assert_eq!(session.view_state.status.message(), "Grouped by: level");
 
         session.handle_input("reset group", &Blind::default());
-        assert!(session.state.group.is_empty());
+        assert_eq!(session.state.view, ViewMode::Events);
         session.handle_input("show group", &Blind::default());
-        assert_eq!(session.view_state.status.message(), "Group: none");
+        assert_eq!(session.view_state.status.message(), "Ungrouped");
     }
 
     #[test]
@@ -210,7 +228,7 @@ mod tests {
         assert_eq!(session.history().entry_count(), 1);
 
         session.history_prev(&Blind::default());
-        assert!(session.state.group.is_empty());
+        assert_eq!(session.state.view, ViewMode::Events);
     }
 
     #[test]

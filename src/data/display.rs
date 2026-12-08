@@ -40,7 +40,8 @@ impl Data {
         match &self.kind {
             DataKind::Table(table) => table.rows.is_empty(),
             DataKind::Tree(tree) => tree.is_empty(),
-            _ => false,
+            DataKind::Grouped(groups) => groups.is_empty(),
+            DataKind::None => false,
         }
     }
 }
@@ -53,7 +54,9 @@ pub enum DataKind {
     /// [`session::reload`](crate::session).
     Table(Arc<Table>),
     Tree(Arc<Tree>),
-    Grouped(Vec<(String, Vec<String>, DataKind)>),
+    /// Each element in the outer Vec is `(group description, group data)`. Where the group description
+    /// has an entry for each column the data is being grouped by.
+    Grouped(Vec<(Vec<String>, Arc<Table>)>),
     #[default]
     None,
 }
@@ -240,7 +243,7 @@ pub struct Table {
 /// than a table with no rows, since there is nothing yet to put headings over.
 fn render(model: &Model, state: &State) -> Data {
     let columns = shown_columns(state);
-    let kind = match state.view {
+    let kind = match &state.view {
         ViewMode::Events => DataKind::Table(Arc::new(table(
             model,
             state,
@@ -249,6 +252,7 @@ fn render(model: &Model, state: &State) -> Data {
             model.events(),
         ))),
         ViewMode::Spans => DataKind::Tree(Arc::new(span_tree(model, state, &columns))),
+        ViewMode::Grouped(group_by) => DataKind::Grouped(groups(model, state, &columns, group_by)),
     };
 
     Data {
@@ -260,9 +264,10 @@ fn render(model: &Model, state: &State) -> Data {
 /// The columns drawn in the main panel's table, or under its tree. The spans
 /// view leaves out the `span` column wherever it is in the list: the tree
 /// down the left is that column, and every event under a span would have
-/// the one name in it.
+/// the one name in it. The grouped view leaves out the columns it groups by
+/// for the same reason.
 fn shown_columns(state: &State) -> Vec<Column> {
-    match state.view {
+    match &state.view {
         ViewMode::Events => state.columns.clone(),
         ViewMode::Spans => state
             .columns
@@ -270,6 +275,233 @@ fn shown_columns(state: &State) -> Vec<Column> {
             .filter(|c| **c != Column::Span)
             .cloned()
             .collect(),
+        ViewMode::Grouped(group_by) => state
+            .columns
+            .iter()
+            .filter(|c| !group_by.contains(c))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// The events the state leaves, in groups which share a value for each of
+/// `group_by`, or a range of values; see [`Ranges`]. A group is described by
+/// a `column = value` for each column, and its events sorted as the state
+/// says.
+///
+/// The groups are in the order of their values, ascending unless a grouping
+/// column is sorted by descending. An event with no value for a column is in
+/// a group of its own, first, as a missing value sorts.
+fn groups(
+    model: &Model,
+    state: &State,
+    columns: &[Column],
+    group_by: &[Column],
+) -> Vec<(Vec<String>, Arc<Table>)> {
+    let mut events: Vec<(GroupKey, &Event, Vec<Found>)> = model
+        .events()
+        .iter()
+        .filter_map(|e| {
+            let found = shown(model, e, false, state)?;
+            Some((
+                group_by.iter().map(|c| c.value(e, model)).collect(),
+                e,
+                found,
+            ))
+        })
+        .collect();
+
+    let mut ranges = Vec::new();
+    for (i, column) in group_by.iter().enumerate() {
+        let column_ranges = Ranges::new(column, events.iter().map(|(keys, ..)| &keys[i]));
+        if let Some(r) = &column_ranges {
+            for (keys, ..) in &mut events {
+                keys[i] = keys[i].take().map(|v| r.bucket(v));
+            }
+        }
+        ranges.push(column_ranges);
+    }
+
+    let order: Vec<(usize, Order)> = group_by
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let order = state.sort.iter().find(|(s, _)| s == c).map(|(_, o)| *o);
+            (i, order.unwrap_or_default())
+        })
+        .collect();
+    events.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &order));
+
+    let mut groups: Vec<(GroupKey, Vec<_>)> = Vec::new();
+    for (keys, event, found) in events {
+        match groups.last_mut() {
+            Some((last, members)) if compare_rows(last, &keys, &order).is_eq() => {
+                members.push((event, found))
+            }
+            _ => groups.push((keys, vec![(event, found)])),
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(keys, members)| {
+            let description = group_by
+                .iter()
+                .zip(keys)
+                .zip(&ranges)
+                .map(|((column, key), ranges)| {
+                    let value = match (key, ranges) {
+                        (None, _) => String::new(),
+                        (Some(ColumnValue::Number(i)), Some(r)) => r.describe(column, i),
+                        (Some(v), _) => column.stringify(v),
+                    };
+                    format!("{column} = {value}")
+                })
+                .collect();
+            (
+                description,
+                Arc::new(sorted_table(model, state, columns, members)),
+            )
+        })
+        .collect()
+}
+
+/// An event's value for each grouping column, or the index of the range it is
+/// in for a column grouped by range.
+type GroupKey = Vec<Option<ColumnValue>>;
+
+/// The most events a range is meant to hold.
+const MAX_RANGE: usize = 10;
+
+/// Ranges of equal size, from the smallest value up, which a column's events
+/// are grouped by in place of its values when at least 90% of the values are
+/// held by a single event each.
+///
+/// The size is the smallest which puts between 2 and [`MAX_RANGE`] events in
+/// every range, or if none does, the largest which puts no more than
+/// [`MAX_RANGE`] in any. Sizes are tried in steps of 1, 2 and 5 times a power
+/// of ten, which keeps the bounds round.
+#[derive(Debug)]
+struct Ranges {
+    min: f64,
+    size: f64,
+    /// Whether the values are times, counted in microseconds.
+    is_time: bool,
+}
+
+impl Ranges {
+    /// The ranges for a column's values, or `None` where it is grouped by
+    /// value: where more than 10% of the groups by value -- the missing value
+    /// one of them -- hold more than one event, or the column is not a number or a
+    /// time. `date` is a time, but grouping it by range would give ranges of
+    /// times which are drawn as dates.
+    fn new<'a>(
+        column: &Column,
+        values: impl Iterator<Item = &'a Option<ColumnValue>>,
+    ) -> Option<Ranges> {
+        if *column == Column::Date {
+            return None;
+        }
+        let mut missing = 0;
+        let mut time = false;
+        let mut numbers = Vec::new();
+        for value in values {
+            match value {
+                None => missing += 1,
+                Some(ColumnValue::Number(n)) => numbers.push(*n),
+                Some(ColumnValue::Timestamp(t)) => {
+                    time = true;
+                    numbers.push(t.as_microsecond() as f64);
+                }
+                Some(_) => return None,
+            }
+        }
+        numbers.sort_by(f64::total_cmp);
+        let by_value = numbers.chunk_by(|a, b| a == b).map(<[f64]>::len);
+        let (groups, singles) = by_value
+            .chain((missing > 0).then_some(missing))
+            .fold((0, 0), |(groups, singles), n| {
+                (groups + 1, singles + usize::from(n == 1))
+            });
+        if singles * 10 < groups * 9 {
+            return None;
+        }
+        let min_gap = numbers
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&gap| gap > 0.0)
+            .min_by(f64::total_cmp)?;
+
+        let min = numbers[0];
+        let span = numbers[numbers.len() - 1] - min;
+        let range_sizes = |size: f64| -> Vec<usize> {
+            numbers
+                .chunk_by(|a, b| ((a - min) / size).floor() == ((b - min) / size).floor())
+                .map(<[f64]>::len)
+                .collect()
+        };
+        let sizes = sizes(min_gap, span);
+        let size = sizes
+            .iter()
+            .find(|&&s| range_sizes(s).iter().all(|n| (2..=MAX_RANGE).contains(n)))
+            .or_else(|| {
+                sizes
+                    .iter()
+                    .rev()
+                    .find(|&&s| range_sizes(s).iter().all(|&n| n <= MAX_RANGE))
+            })
+            .copied()
+            .unwrap_or(sizes[0]);
+        Some(Ranges { min, size, is_time: time })
+    }
+
+    /// Which range a value is in, counted from the first.
+    fn bucket(&self, value: ColumnValue) -> ColumnValue {
+        let n = match value {
+            ColumnValue::Timestamp(t) => t.as_microsecond() as f64,
+            ColumnValue::Number(n) => n,
+            _ => unreachable!("only numbers and times are grouped by range"),
+        };
+        ColumnValue::Number(((n - self.min) / self.size).floor())
+    }
+
+    /// A range, by its index, as the filter writes one: `start..end`, the end
+    /// left out. A bound is cut to four decimal places, since adding up
+    /// fractional sizes leaves noise in the last digits.
+    fn describe(&self, column: &Column, index: f64) -> String {
+        let start = self.min + index * self.size;
+        let value = |n: f64| {
+            if self.is_time {
+                ColumnValue::Timestamp(
+                    Timestamp::from_microsecond(n as i64).unwrap_or(Timestamp::MAX),
+                )
+            } else {
+                ColumnValue::Number((n * 10_000.0).trunc() / 10_000.0)
+            }
+        };
+        format!(
+            "{}..{}",
+            column.stringify(value(start)),
+            column.stringify(value(start + self.size))
+        )
+    }
+}
+
+/// Range sizes in steps of 1, 2 and 5 times a power of ten, from one no
+/// bigger than `smallest` up to the first which is bigger than `span`, and so
+/// holds every value in one range.
+fn sizes(smallest: f64, span: f64) -> Vec<f64> {
+    let mut sizes = Vec::new();
+    let mut exponent = smallest.log10().floor() as i32;
+    loop {
+        for step in [1.0, 2.0, 5.0] {
+            let size = step * 10f64.powi(exponent);
+            sizes.push(size);
+            if size > span {
+                return sizes;
+            }
+        }
+        exponent += 1;
     }
 }
 
@@ -465,13 +697,24 @@ fn table<'a>(
     nested: bool,
     events: impl IntoIterator<Item = &'a Event>,
 ) -> Table {
+    let events = events
+        .into_iter()
+        .filter_map(|e| Some((e, shown(model, e, nested, state)?)));
+    sorted_table(model, state, columns, events)
+}
+
+/// A table of `events`, each with where the search and highlighted terms are
+/// in it, in the order the state sorts by.
+fn sorted_table<'a>(
+    model: &Model,
+    state: &State,
+    columns: &[Column],
+    events: impl IntoIterator<Item = (&'a Event, Vec<Found>)>,
+) -> Table {
     let (to_read, sort) = columns_to_read(columns, &state.sort);
     let mut rows: Vec<(Vec<Option<ColumnValue>>, Vec<Found>)> = events
         .into_iter()
-        .filter_map(|e| {
-            let found = shown(model, e, nested, state)?;
-            Some((to_read.iter().map(|c| c.value(e, model)).collect(), found))
-        })
+        .map(|(e, found)| (to_read.iter().map(|c| c.value(e, model)).collect(), found))
         .collect();
     rows.sort_by(|(a, _), (b, _)| compare_rows(a, b, &sort));
 
@@ -752,7 +995,6 @@ mod tests {
             sort_filters: Vec::new(),
             search: None,
             highlight: None,
-            group: Vec::new(),
             view: ViewMode::Events,
         };
         Cache::new().render(model, &state)
@@ -1232,7 +1474,6 @@ mod tests {
             filter: None,
             sort_filters: Vec::new(),
             highlight: None,
-            group: Vec::new(),
             view: ViewMode::Events,
             search: Some(term.to_owned()),
         };
@@ -1800,5 +2041,326 @@ mod tests {
 
         let data = searched(&model, &[Column::Message], "plain");
         assert_eq!(data.table().found, [vec![(0, 0..5)]]);
+    }
+
+    /// A group's description and its rows.
+    type Group = (Vec<String>, Vec<Vec<String>>);
+
+    /// The groups the grouped view renders `model` to, each as its description
+    /// and its rows.
+    fn grouped_view(
+        model: &Model,
+        group_by: &[Column],
+        columns: &[Column],
+        sort: &[(Column, Order)],
+    ) -> (Vec<String>, Vec<Group>) {
+        let state = State {
+            columns: columns.to_vec(),
+            sort: sort.to_vec(),
+            view: ViewMode::Grouped(group_by.to_vec()),
+            ..State::default()
+        };
+        let data = Cache::new().render(model, &state);
+        let DataKind::Grouped(groups) = data.kind else {
+            panic!("not grouped: {:?}", data.kind);
+        };
+        let groups = groups
+            .into_iter()
+            .map(|(description, table)| (description, table.rows.clone()))
+            .collect();
+        (data.headers, groups)
+    }
+
+    /// An event with a message and, where there is one, a `count` field.
+    fn counted(message: &str, count: Option<f64>) -> String {
+        match count {
+            Some(count) => {
+                format!(r#"{{"level":"INFO","fields":{{"message":"{message}","count":{count}}}}}"#)
+            }
+            None => format!(r#"{{"level":"INFO","fields":{{"message":"{message}"}}}}"#),
+        }
+    }
+
+    /// One group's description and its messages, for the tests which show
+    /// only the message.
+    fn messages(groups: Vec<Group>) -> Vec<(Vec<String>, Vec<String>)> {
+        groups
+            .into_iter()
+            .map(|(d, rows)| (d, rows.into_iter().map(|r| r[0].clone()).collect()))
+            .collect()
+    }
+
+    fn group(description: &[&str], messages: &[&str]) -> (Vec<String>, Vec<String>) {
+        (
+            description.iter().map(|s| s.to_string()).collect(),
+            messages.iter().map(|s| s.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn events_are_grouped_by_value_and_sorted_within_each_group() {
+        const WARN: &str = r#"{"level":"WARN","fields":{"message":"d"}}"#;
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ, WARN, MINIMAL]);
+        let (headers, groups) = grouped_view(
+            &model,
+            &[Column::Level],
+            &[Column::Level, Column::Message],
+            &[(Column::Message, Order::Ascending)],
+        );
+
+        // The column grouped by is the same in every row, so is left out.
+        assert_eq!(headers, ["message ▲"]);
+        assert_eq!(
+            messages(groups),
+            [
+                group(&["level = debug"], &["b"]),
+                group(&["level = info"], &["c", "minimal"]),
+                group(&["level = warn"], &["d"]),
+                group(&["level = error"], &["a"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn events_are_grouped_by_every_column_at_once() {
+        let model = Model::from_lines([
+            counted("a", Some(1.0)),
+            counted("b", Some(2.0)),
+            counted("c", Some(1.0)),
+            r#"{"level":"WARN","fields":{"message":"e","count":1}}"#.to_owned(),
+        ]);
+        let (_, groups) = grouped_view(
+            &model,
+            &[Column::Level, Column::Field("count".to_owned())],
+            &[Column::Message],
+            &[],
+        );
+        assert_eq!(
+            messages(groups),
+            [
+                group(&["level = info", "field(count) = 1"], &["a", "c"]),
+                group(&["level = info", "field(count) = 2"], &["b"]),
+                group(&["level = warn", "field(count) = 1"], &["e"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_filter_is_applied_before_grouping() {
+        // A group the filter leaves nothing in is not there at all.
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
+        let state = State {
+            columns: vec![Column::Message],
+            filter: Some(
+                Predicate::parse(
+                    &crate::cmd::args::parse_args("level >= info").unwrap(),
+                    &model,
+                )
+                .unwrap(),
+            ),
+            view: ViewMode::Grouped(vec![Column::Level]),
+            ..State::default()
+        };
+        let DataKind::Grouped(groups) = Cache::new().render(&model, &state).kind else {
+            panic!("not grouped");
+        };
+        let descriptions: Vec<_> = groups.iter().map(|(d, _)| d[0].as_str()).collect();
+        assert_eq!(descriptions, ["level = info", "level = error"]);
+    }
+
+    #[test]
+    fn groups_follow_a_descending_sort_of_the_grouping_column() {
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
+        let (_, groups) = grouped_view(
+            &model,
+            &[Column::Level],
+            &[Column::Message],
+            &[(Column::Level, Order::Descending)],
+        );
+        let descriptions: Vec<_> = groups.iter().map(|(d, _)| d[0].as_str()).collect();
+        assert_eq!(
+            descriptions,
+            ["level = error", "level = info", "level = debug"]
+        );
+    }
+
+    #[test]
+    fn events_without_a_value_are_a_group_of_their_own_first() {
+        let model = Model::from_lines([
+            counted("a", Some(1.0)),
+            counted("b", None),
+            counted("c", Some(1.0)),
+            counted("d", None),
+        ]);
+        let (_, groups) = grouped_view(
+            &model,
+            &[Column::Field("count".to_owned())],
+            &[Column::Message],
+            &[],
+        );
+        assert_eq!(
+            messages(groups),
+            [
+                group(&["field(count) = "], &["b", "d"]),
+                group(&["field(count) = 1"], &["a", "c"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn distinct_numbers_are_grouped_by_the_smallest_range_holding_two_to_ten() {
+        // A size of 2 leaves 25 alone in the last range, so it is 5.
+        let lines: Vec<String> = (1..=25)
+            .map(|n| counted(&n.to_string(), Some(n as f64)))
+            .collect();
+        let model = Model::from_lines(lines);
+        let (_, groups) = grouped_view(
+            &model,
+            &[Column::Field("count".to_owned())],
+            &[Column::Message],
+            &[],
+        );
+        let descriptions: Vec<_> = groups.iter().map(|(d, _)| d[0].as_str()).collect();
+        assert_eq!(
+            descriptions,
+            [
+                "field(count) = 1..6",
+                "field(count) = 6..11",
+                "field(count) = 11..16",
+                "field(count) = 16..21",
+                "field(count) = 21..26",
+            ]
+        );
+        assert_eq!(groups[0].1.len(), 5);
+    }
+
+    #[test]
+    fn without_a_size_holding_two_to_ten_the_largest_holding_at_most_ten_is_used() {
+        // The outlier is alone in its range at any size which does not put
+        // more than ten in the first.
+        let lines: Vec<String> = (0..=10)
+            .chain([1000])
+            .map(|n| counted(&n.to_string(), Some(n as f64)))
+            .collect();
+        let model = Model::from_lines(lines);
+        let (_, groups) = grouped_view(
+            &model,
+            &[Column::Field("count".to_owned())],
+            &[Column::Message],
+            &[],
+        );
+        let sizes: Vec<_> = groups
+            .iter()
+            .map(|(d, rows)| (d[0].as_str(), rows.len()))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                ("field(count) = 0..10", 10),
+                ("field(count) = 10..20", 1),
+                ("field(count) = 1000..1010", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fractional_range_is_described_to_four_decimal_places() {
+        // `0.1 + 0.05` is `0.15000000000000002` as a float.
+        let lines: Vec<String> = [0.1, 0.15, 0.4, 0.45]
+            .into_iter()
+            .map(|n| counted(&n.to_string(), Some(n)))
+            .collect();
+        let model = Model::from_lines(lines);
+        let (_, groups) = grouped_view(
+            &model,
+            &[Column::Field("count".to_owned())],
+            &[Column::Message],
+            &[],
+        );
+        let descriptions: Vec<_> = groups.iter().map(|(d, _)| d[0].as_str()).collect();
+        assert_eq!(
+            descriptions,
+            ["field(count) = 0.1..0.15", "field(count) = 0.4..0.45"]
+        );
+    }
+
+    #[test]
+    fn numbers_are_grouped_by_range_when_nine_in_ten_values_are_held_by_one_event() {
+        // Ten values, one of them shared: exactly nine in ten are alone.
+        let lines: Vec<String> = (1..=10)
+            .chain([1])
+            .map(|n| counted(&n.to_string(), Some(n as f64)))
+            .collect();
+        let model = Model::from_lines(lines);
+        let (_, groups) = grouped_view(
+            &model,
+            &[Column::Field("count".to_owned())],
+            &[Column::Message],
+            &[],
+        );
+        let descriptions: Vec<_> = groups.iter().map(|(d, _)| d[0].as_str()).collect();
+        assert_eq!(
+            descriptions,
+            [
+                "field(count) = 1..3",
+                "field(count) = 3..5",
+                "field(count) = 5..7",
+                "field(count) = 7..9",
+                "field(count) = 9..11",
+            ]
+        );
+    }
+
+    #[test]
+    fn numbers_are_grouped_by_value_when_more_than_one_in_ten_values_are_shared() {
+        // Two of nine values are shared -- the missing value one of them.
+        let lines: Vec<String> = (1..=8)
+            .map(|n| counted(&n.to_string(), Some(n as f64)))
+            .chain([
+                counted("a", Some(1.0)),
+                counted("b", None),
+                counted("c", None),
+            ])
+            .collect();
+        let model = Model::from_lines(lines);
+        let (_, groups) = grouped_view(
+            &model,
+            &[Column::Field("count".to_owned())],
+            &[Column::Message],
+            &[],
+        );
+        assert_eq!(groups.len(), 9);
+    }
+
+    #[test]
+    fn distinct_times_are_grouped_by_range() {
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ]);
+        let (_, groups) = grouped_view(&model, &[Column::Time], &[Column::Message], &[]);
+        assert_eq!(
+            messages(groups),
+            [group(
+                &["time = 07:04:38.000001..07:04:38.000006"],
+                &["c", "a", "b"]
+            )]
+        );
+    }
+
+    #[test]
+    fn distinct_values_which_are_not_numbers_are_not_grouped_by_range() {
+        let model = Model::from_lines([FIRST_READ, SECOND_READ]);
+        let (_, groups) = grouped_view(&model, &[Column::Message], &[Column::Level], &[]);
+        assert_eq!(
+            groups,
+            [
+                (
+                    vec!["message = a".to_owned()],
+                    vec![vec!["error".to_owned()]]
+                ),
+                (
+                    vec!["message = c".to_owned()],
+                    vec![vec!["info".to_owned()]]
+                ),
+            ]
+        );
     }
 }
