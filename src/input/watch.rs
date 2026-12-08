@@ -124,12 +124,19 @@ mod tests {
     /// [`PATIENCE`] on purpose: every such test spends the whole of it.
     const IMPATIENCE: Duration = Duration::from_millis(500);
 
+    /// Wait until nothing more arrives, so a test's own change is not mistaken
+    /// for one made before the watch began: macOS can deliver those after it.
+    fn settle(changes: &Receiver<()>) {
+        while changes.recv_timeout(IMPATIENCE).is_ok() {}
+    }
+
     #[test]
     fn a_file_which_is_written_to_is_reported() {
         let dir = TempDir::new();
         let path = dir.write("a.log", "one\n");
 
         let (_watcher, changes) = Watcher::new(std::slice::from_ref(&path)).unwrap();
+        settle(&changes);
         fs::write(&path, "one\ntwo\n").unwrap();
 
         assert!(changes.recv_timeout(PATIENCE).is_ok());
@@ -141,8 +148,11 @@ mod tests {
         // which is rotated, or written by an editor, is a new file by the time
         // it is there to read, and a watch on the old one would have nothing
         // left to report.
+        //
+        // Nothing is at the path until the rename, so there is nothing from
+        // before the watch began to be reported.
         let dir = TempDir::new();
-        let path = dir.write("a.log", "one\n");
+        let path = dir.path("a.log");
 
         let (_watcher, changes) = Watcher::new(std::slice::from_ref(&path)).unwrap();
         let other = dir.write("a.log.new", "two\n");
@@ -156,8 +166,12 @@ mod tests {
         // The directory is what is watched, so everything else in it arrives
         // here too and has to be sifted out -- a session started on one log in
         // a busy directory must not reread itself every time a neighbour moves.
+        //
+        // The watched file is never made: macOS can deliver the events of a
+        // file written just before the watch began after it has begun, which
+        // would look like a report about the neighbour.
         let dir = TempDir::new();
-        let watched = dir.write("a.log", "one\n");
+        let watched = dir.path("a.log");
 
         let (_watcher, changes) = Watcher::new(std::slice::from_ref(&watched)).unwrap();
         dir.write("b.log", "two\n");
@@ -168,13 +182,13 @@ mod tests {
     #[test]
     fn several_files_in_one_directory_are_watched_through_one_watch() {
         let dir = TempDir::new();
-        let a = dir.write("a.log", "one\n");
-        let b = dir.write("b.log", "two\n");
+        let a = dir.path("a.log");
+        let b = dir.path("b.log");
 
         assert_eq!(directories(&[a.clone(), b.clone()]).len(), 1);
 
-        let (_watcher, changes) = Watcher::new(&[a, b.clone()]).unwrap();
-        fs::write(&b, "two\nthree\n").unwrap();
+        let (_watcher, changes) = Watcher::new(&[a, b]).unwrap();
+        dir.write("b.log", "two\n");
 
         assert!(changes.recv_timeout(PATIENCE).is_ok());
     }
