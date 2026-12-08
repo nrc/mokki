@@ -5,7 +5,8 @@ use std::sync::Arc;
 use super::prompt::Action;
 use super::{Tui, scrolled};
 use crate::data::display::{self, DataKind};
-use crate::session::{Key, KeyPress, Scroll, View};
+use crate::session::{CurrentSelection, Key, KeyPress, Scroll, View};
+use std::mem::take;
 
 /// The scroll `key` asks for in the main panel: read as a side bar's keys are,
 /// so that the same keys move both panels the same way.
@@ -151,7 +152,7 @@ impl Tui {
     /// up from the top. Tab is right for every span on show with the same
     /// name, and shift-tab is shift-right for them. `f` lists the fields of
     /// what is selected.
-    fn tree_key(&mut self, key: KeyEvent, tree: &display::Tree) {
+    fn tree_key(&mut self, key: KeyEvent, tree: &display::Tree, unsquashed: Vec<CurrentSelection>) {
         let all = key.modifiers.contains(KeyModifiers::SHIFT);
         self.spans_moved = Some(SpansMoved::Tree);
         let page = self.body_height.get();
@@ -168,6 +169,17 @@ impl Tui {
                 let mut session = self.session();
                 session.handle_input("fields by current", self);
                 session.take_sidebar_opened();
+                return;
+            }
+            KeyCode::Char('s') => {
+                if !unsquashed.is_empty() {
+                    return self.session().unsquash(&unsquashed, false, self);
+                }
+                let rows = self.span_nav.squashed(tree);
+                if !rows.is_empty() {
+                    self.session().unsquash(&rows, true, self);
+                    self.unsquashed = rows;
+                }
                 return;
             }
             _ => {
@@ -311,6 +323,7 @@ impl Tui {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        let unsquashed = take(&mut self.unsquashed);
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             // Ending goes through the session rather than straight to a flag
             // here, so that ctrl-c ends the program the same way the `exit`
@@ -409,8 +422,17 @@ impl Tui {
         match self.focus {
             Focus::Input => self.handle_prompt_key(key),
             Focus::Main => {
+                match key.code {
+                    KeyCode::Char('h') => return self.session().handle_input("help", self),
+                    KeyCode::Char('q') => return self.session().exit(),
+                    KeyCode::Char('`') => {
+                        self.focus = Focus::Input;
+                        return self.prompt.restart("`");
+                    }
+                    _ => {}
+                }
                 if let Some(tree) = self.shown_tree() {
-                    self.tree_key(key, &tree)
+                    self.tree_key(key, &tree, unsquashed)
                 } else if let Some(by) = scroll_of(key) {
                     self.scroll_main(by)
                 }
@@ -1146,6 +1168,110 @@ mod tests {
         // Typed, the line moves the focus to the side bar as any list does.
         run_lines(&mut tui, &["fields by current"]);
         assert_eq!(tui.focus, Focus::Side);
+    }
+    #[test]
+    fn h_in_the_main_panel_opens_the_help() {
+        let (mut tui, session) = bound();
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Char('h')));
+        assert!(session.lock().unwrap().sidebar_text().contains("`help`"));
+    }
+    #[test]
+    fn q_in_the_main_panel_quits() {
+        let (mut tui, session) = bound();
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Char('q')));
+        assert!(session.lock().unwrap().terminated());
+    }
+    #[test]
+    fn backtick_in_the_main_panel_starts_a_fresh_line_with_it() {
+        let mut tui = tui();
+        run_lines(&mut tui, &["filter a"]);
+        type_str(&mut tui, "sea");
+        tui.handle_event(press(KeyCode::Tab));
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Char('`')));
+        assert_eq!(tui.focus, Focus::Input);
+        assert_eq!(tui.prompt.input, "`");
+        assert_eq!(tui.prompt.cursor, 1);
+        // Whatever was half done in the prompt is given up, but not the lines
+        // already run.
+        assert!(tui.prompt.cycle.is_none());
+        assert_eq!(tui.prompt.placeholder, 0);
+        assert_eq!(tui.prompt.history, ["filter a"]);
+    }
+    /// A tui in the squashed spans view of `paths`, its main panel focused.
+    fn squashed_spans(paths: &[&[&str]]) -> (Tui, Arc<Mutex<Session>>) {
+        let model = Model::from_lines(span_lines(paths));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans", "squash"]);
+        tui.focus = Focus::Main;
+        (tui, session)
+    }
+    #[test]
+    fn s_unsquashes_the_selected_span_and_again_squashes_it() {
+        let (mut tui, session) = squashed_spans(&[&["request-1"], &["request-2"]]);
+        let tops = |tui: &Tui| tui.shown_tree().unwrap().root.children.len();
+        assert_eq!(tops(&tui), 1);
+        let frames = session.lock().unwrap().history().frames().len();
+
+        tui.handle_event(press(KeyCode::Char('s')));
+        assert_eq!(tops(&tui), 2);
+        // A key, not a line: nothing to walk back through.
+        assert_eq!(session.lock().unwrap().history().frames().len(), frames);
+        tui.handle_event(press(KeyCode::Char('s')));
+        assert_eq!(tops(&tui), 1);
+    }
+    #[test]
+    fn s_unsquashes_spans_squashed_within_each_span_and_again_together() {
+        // The first two jobs are squashed under `request-1` before both are
+        // squashed with the third under the squashed requests: un-squashing
+        // has to undo both passes.
+        let (mut tui, _) = squashed_spans(&[
+            &["request-1", "job-number-1"],
+            &["request-1", "job-number-2"],
+            &["request-2", "job-number-3"],
+        ]);
+        let jobs = |tui: &Tui| tui.shown_tree().unwrap().root.children[0].children.len();
+        assert_eq!(jobs(&tui), 1);
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Char('s')));
+        assert_eq!(jobs(&tui), 3);
+    }
+    #[test]
+    fn s_after_another_key_leaves_the_unsquashed_span_alone() {
+        let (mut tui, _) = squashed_spans(&[&["request-1"], &["request-2"]]);
+        tui.handle_event(press(KeyCode::Char('s')));
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Char('s')));
+        assert_eq!(tui.shown_tree().unwrap().root.children.len(), 2);
+    }
+    #[test]
+    fn s_unsquashes_the_selected_event() {
+        let (mut tui, session) = squashed_spans(&[&["a"], &["a"]]);
+        tui.handle_event(press(KeyCode::Right));
+        tui.handle_event(press(KeyCode::Down));
+        let rows = |tui: &Tui| tui.shown_tree().unwrap().root.children[0].events.rows.len();
+        assert_eq!(rows(&tui), 1);
+        tui.handle_event(press(KeyCode::Char('s')));
+        assert_eq!(rows(&tui), 2);
+        tui.handle_event(press(KeyCode::Char('s')));
+        assert_eq!(rows(&tui), 1);
+        // The events view does not un-squash, so what it shows is left alone.
+        tui.handle_event(press(KeyCode::Char('s')));
+        run_lines(&mut tui, &["view events"]);
+        let content = session.lock().unwrap().view_state().content.clone();
+        let DataKind::Table(table) = content.kind else {
+            panic!("not a table");
+        };
+        assert_eq!(table.rows.len(), 1);
+    }
+    #[test]
+    fn s_on_a_span_which_is_not_squashed_does_nothing() {
+        let (mut tui, session) = squashed_spans(&[&["a"], &["b"]]);
+        tui.handle_event(press(KeyCode::Char('s')));
+        assert!(session.lock().unwrap().state.squash.unsquashed.is_empty());
     }
     #[test]
     fn right_opens_a_span_to_its_events_under_its_row() {

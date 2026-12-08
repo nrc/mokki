@@ -19,7 +19,7 @@ use crate::{
         json::Level,
         model::{Event, EventId, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
     },
-    session::{Order, State, ViewMode},
+    session::{CurrentSelection, Order, State, ViewMode},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -138,6 +138,11 @@ pub struct SpanNode {
 }
 
 impl SpanNode {
+    /// The spans `squash` folded into this node, `id` first.
+    pub fn spans(&self) -> &[SpanId] {
+        &self.spans
+    }
+
     /// What [`SpanNode::count`] is, from the rest.
     fn counted(mut self) -> SpanNode {
         self.count =
@@ -931,10 +936,19 @@ fn squash_nodes(
             _ => runs.push(vec![node]),
         }
     }
+    let unsquashed = |run: &[SpanNode]| {
+        run.iter().flat_map(|n| &n.spans).any(|&id| {
+            state
+                .squash
+                .unsquashed
+                .contains(&CurrentSelection::Span(id))
+        })
+    };
     runs.into_iter()
-        .map(|mut run| match run.len() {
-            1 => run.remove(0),
-            _ => squashed_node(model, state, filter, columns, bins, run),
+        .flat_map(|run| match run.len() {
+            1 => run,
+            _ if unsquashed(&run) => run,
+            _ => vec![squashed_node(model, state, filter, columns, bins, run)],
         })
         .collect()
 }
@@ -1266,6 +1280,19 @@ fn sorted_table<'a>(
     let (rows, found) = rows
         .chunk_by(|(.., a), (.., b)| {
             state.squash.events && squash_key(model.event(*a)) == squash_key(model.event(*b))
+        })
+        // Only the spans view un-squashes, so only there are its rows left
+        // apart.
+        .flat_map(|run| {
+            match !prefix
+                && state
+                    .squash
+                    .unsquashed
+                    .contains(&CurrentSelection::Event(run[0].2))
+            {
+                true => run.chunks(1),
+                false => run.chunks(run.len()),
+            }
         })
         .map(|run| {
             let (values, found, id) = &run[0];
@@ -3284,7 +3311,11 @@ mod tests {
                 Column::Field("count".to_owned()),
             ],
             view,
-            squash: crate::session::Squash { events, spans },
+            squash: crate::session::Squash {
+                events,
+                spans,
+                unsquashed: Vec::new(),
+            },
             ..State::default()
         }
     }
@@ -3372,7 +3403,11 @@ mod tests {
             spanned(5, "o1", &[("other", 1)]),
         ]);
         let squash = |events, spans| State {
-            squash: crate::session::Squash { events, spans },
+            squash: crate::session::Squash {
+                events,
+                spans,
+                unsquashed: Vec::new(),
+            },
             ..State::default()
         };
 

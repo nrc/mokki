@@ -215,6 +215,17 @@ impl Prompt {
         self.cursor = self.input.len();
     }
 
+    /// Start the prompt again from `text`, giving up on any cycle, walk or
+    /// placeholder, but keeping the lines already run.
+    pub(super) fn restart(&mut self, text: &str) {
+        *self = Prompt {
+            previous: std::mem::take(&mut self.previous),
+            history: std::mem::take(&mut self.history),
+            ..Prompt::default()
+        };
+        self.set_input(text.to_owned());
+    }
+
     /// Take the typed line, leaving a fresh prompt behind it.
     ///
     /// The prompt is cleared before the line is run rather than after: the

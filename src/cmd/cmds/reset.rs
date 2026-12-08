@@ -118,6 +118,7 @@ mod tests {
             squash: crate::session::Squash {
                 events: true,
                 spans: true,
+                unsquashed: Vec::new(),
             },
         }
     }

@@ -13,7 +13,7 @@ use crate::{
         model::{SPAN_SEPARATOR, SpanId},
     },
     session::{
-        Current, Scroll,
+        CurrentSelection, Scroll,
         tree::{self, Fold, and_above},
     },
 };
@@ -227,12 +227,40 @@ impl SpanNav {
 
     /// The span or event selected: neither on the root, which is no span of
     /// the model's, nor on a histogram's row, which is no event.
-    pub(super) fn current(&self, tree: &Tree) -> Option<Current> {
+    pub(super) fn current(&self, tree: &Tree) -> Option<CurrentSelection> {
         let lines = self.lines(tree);
         let line = lines.get(self.selected(&lines))?;
         match line.event {
-            Some(i) => line.node.events.ids.get(i).copied().map(Current::Event),
-            None => line.node.id.map(Current::Span),
+            Some(i) => line
+                .node
+                .events
+                .ids
+                .get(i)
+                .copied()
+                .map(CurrentSelection::Event),
+            None => line.node.id.map(CurrentSelection::Span),
+        }
+    }
+
+    /// What un-squashing the selected line would leave apart, as
+    /// [`Squash::unsquashed`](crate::session::Squash::unsquashed) keeps it:
+    /// nothing where the line is not squashed.
+    pub(super) fn squashed(&self, tree: &Tree) -> Vec<CurrentSelection> {
+        let lines = self.lines(tree);
+        let Some(line) = lines.get(self.selected(&lines)) else {
+            return Vec::new();
+        };
+        match line.event {
+            Some(i) if line.node.events.counts.get(i).is_some_and(|&n| n > 1) => {
+                vec![CurrentSelection::Event(line.node.events.ids[i])]
+            }
+            None if line.node.spans().len() > 1 => line
+                .node
+                .spans()
+                .iter()
+                .map(|&id| CurrentSelection::Span(id))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -783,7 +811,7 @@ mod tests {
         let mut nav = SpanNav::default();
         assert_eq!(
             nav.current(&tree),
-            Some(Current::Span(SpanId::from_index(0)))
+            Some(CurrentSelection::Span(SpanId::from_index(0)))
         );
         nav.expand(&tree, false, false);
         let mut events = Vec::new();
@@ -793,7 +821,7 @@ mod tests {
         }
         assert_eq!(
             events,
-            [0, 1].map(|i| Some(Current::Event(EventId::from_index(i))))
+            [0, 1].map(|i| Some(CurrentSelection::Event(EventId::from_index(i))))
         );
     }
 
@@ -1365,6 +1393,7 @@ mod tests {
             squash: crate::session::Squash {
                 events: true,
                 spans: false,
+                unsquashed: Vec::new(),
             },
             ..State::default()
         };

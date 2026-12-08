@@ -400,9 +400,26 @@ impl Session {
         }
     }
 
+    /// Un-squash `rows`, or squash them again, from a key rather than a line:
+    /// it puts no frame in the history.
+    pub fn unsquash(&mut self, rows: &[CurrentSelection], unsquash: bool, view: &dyn View) {
+        let unsquashed = &mut self.state.squash.unsquashed;
+        match unsquash {
+            true => unsquashed.extend_from_slice(rows),
+            false => unsquashed.retain(|c| !rows.contains(c)),
+        }
+        let content = self.render_cache.render(&self.model, &self.state);
+        self.view_state.set_content(content);
+        self.changed(view);
+    }
+
     /// Have the side bar follow what the spans view has selected; see
     /// [`SidebarController::set_current`]. Whether its text changed.
-    pub fn set_sidebar_current(&mut self, current: Option<Current>, view: &dyn View) -> bool {
+    pub fn set_sidebar_current(
+        &mut self,
+        current: Option<CurrentSelection>,
+        view: &dyn View,
+    ) -> bool {
         let changed = self
             .view_state
             .side_bar
@@ -1213,10 +1230,18 @@ pub struct State {
 }
 
 /// What `squash` folds together: events, spans, both or neither.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Squash {
     pub events: bool,
     pub spans: bool,
+    /// What `s` in the spans view has un-squashed: a squashed event by the
+    /// first event of its row, and a squashed span by every span in it -- a
+    /// node's children are squashed once in each span and again together, so
+    /// every one of those passes has to know to leave them be.
+    ///
+    /// Not saved: the ids are only good for the model they were read from.
+    #[serde(skip)]
+    pub unsquashed: Vec<CurrentSelection>,
 }
 
 impl State {
@@ -1366,8 +1391,8 @@ const DEFAULT_SORT_COLUMNS: [(Column, Order); 2] = [
 ];
 
 /// What the spans view has selected, for a side bar which follows it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Current {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CurrentSelection {
     Span(SpanId),
     Event(EventId),
 }
@@ -1479,7 +1504,7 @@ pub trait SidebarController: Send {
     /// Follow what the spans view has selected, and say whether that changes
     /// what the side bar shows; nothing for a side bar which does not follow
     /// it.
-    fn set_current(&mut self, _current: Option<Current>) -> bool {
+    fn set_current(&mut self, _current: Option<CurrentSelection>) -> bool {
         false
     }
 

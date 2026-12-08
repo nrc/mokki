@@ -43,7 +43,8 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::data::display::{self, DataKind};
 use crate::session::{
-    Scroll, Selection, Session, SidebarOverflow, Status, View, ViewState, ViewWaker,
+    CurrentSelection, Scroll, Selection, Session, SidebarOverflow, Status, View, ViewState,
+    ViewWaker,
 };
 
 mod events;
@@ -138,6 +139,9 @@ pub struct Tui {
     /// history moves under commands as well as under the arrows -- running a
     /// line ends the walk -- and this is only what to draw.
     history: Option<(String, usize, usize)>,
+    /// What `s` in the spans view last un-squashed, which a second `s` squashes
+    /// again -- but only straight after: any other key leaves it un-squashed.
+    unsquashed: Vec<CurrentSelection>,
 }
 
 /// What the main panel's columns were measured under: the [`Shown::layout`],
@@ -276,6 +280,7 @@ impl Tui {
             widths: RefCell::new(None),
             woken: Arc::new(Woken::default()),
             history: None,
+            unsquashed: Vec::new(),
         }
     }
 

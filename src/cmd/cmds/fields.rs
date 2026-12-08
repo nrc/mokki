@@ -15,8 +15,8 @@ use crate::{
     data::model::Model,
     input::InputSource,
     session::{
-        Completion, Current, History, Key, KeyPress, Scroll, Selection, Session, SidebarController,
-        SidebarOverflow, State, View, joined, tree,
+        Completion, CurrentSelection, History, Key, KeyPress, Scroll, Selection, Session,
+        SidebarController, SidebarOverflow, State, View, joined, tree,
     },
 };
 
@@ -235,7 +235,7 @@ struct FieldsSidebar {
     by: By,
     filter: Filter,
     /// By current, what the spans view has selected.
-    current: Option<Current>,
+    current: Option<CurrentSelection>,
     listing: Listing,
     /// The fields in the filter on the screen, as of the last refresh; see
     /// [`filtered`].
@@ -435,7 +435,7 @@ impl SidebarController for FieldsSidebar {
         self.settle(view);
     }
 
-    fn set_current(&mut self, current: Option<Current>) -> bool {
+    fn set_current(&mut self, current: Option<CurrentSelection>) -> bool {
         let changed = self.by == By::Current && self.current != current;
         self.current = current;
         changed
@@ -916,13 +916,13 @@ impl Pickable {
     }
 }
 
-fn listing(model: &Model, by: By, filter: &Filter, current: Option<Current>) -> Listing {
+fn listing(model: &Model, by: By, filter: &Filter, current: Option<CurrentSelection>) -> Listing {
     match (by, current) {
         (By::All, _) => flat(model, filter),
         (By::Event, _) => grouped(groups(model), filter),
         (By::Span, _) => spanned(model, filter),
         (By::Current, None) => Listing::default(),
-        (By::Current, Some(Current::Event(id))) => {
+        (By::Current, Some(CurrentSelection::Event(id))) => {
             let names = model.event_field_names(id);
             let message = model.event_message(id);
             let group = groups(model)
@@ -934,7 +934,7 @@ fn listing(model: &Model, by: By, filter: &Filter, current: Option<Current>) -> 
                 });
             grouped(group, filter)
         }
-        (By::Current, Some(Current::Span(id))) => span_alone(model, filter, id.index()),
+        (By::Current, Some(CurrentSelection::Span(id))) => span_alone(model, filter, id.index()),
     }
 }
 
@@ -2505,17 +2505,26 @@ mod tests {
     #[test]
     fn by_current_lists_the_group_of_the_selected_event_under_its_message_alone() {
         let (mut session, view) = opened(kinds(), "fields by current");
-        assert!(session.set_sidebar_current(Some(Current::Event(EventId::from_index(0))), &view));
+        assert!(
+            session
+                .set_sidebar_current(Some(CurrentSelection::Event(EventId::from_index(0))), &view)
+        );
         // Not `b`, which shares the fields: a group of events carrying only
         // a message would otherwise list every message of the kind.
         assert_eq!(session.sidebar_text(), "a [a.1]\n  count\n  route");
         // An event whose message is no string shares the group of `a` with
         // other fields, under its own label.
-        assert!(session.set_sidebar_current(Some(Current::Event(EventId::from_index(5))), &view));
+        assert!(
+            session
+                .set_sidebar_current(Some(CurrentSelection::Event(EventId::from_index(5))), &view)
+        );
         assert_eq!(session.sidebar_text(), "<no message> [.1]\n  elapsed_ms");
         // The same selection again changes nothing, so the view need not be
         // told.
-        assert!(!session.set_sidebar_current(Some(Current::Event(EventId::from_index(5))), &view));
+        assert!(
+            !session
+                .set_sidebar_current(Some(CurrentSelection::Event(EventId::from_index(5))), &view)
+        );
         assert!(session.set_sidebar_current(None, &view));
         assert!(session.sidebar_text().starts_with("Nothing selected"));
     }
@@ -2526,22 +2535,25 @@ mod tests {
         // its group is drawn as by span draws it, with its id, but without
         // the group it is inside.
         let (mut session, view) = opened(spans(), "fields by current");
-        session.set_sidebar_current(Some(Current::Span(SpanId::from_index(1))), &view);
+        session.set_sidebar_current(Some(CurrentSelection::Span(SpanId::from_index(1))), &view);
         assert_eq!(session.sidebar_text(), "handler [hand.1]\n   route");
         // `startup` and `boot` carry no fields, so they are one
         // group, but only the name of the one selected is shown.
-        session.set_sidebar_current(Some(Current::Span(SpanId::from_index(5))), &view);
+        session.set_sidebar_current(Some(CurrentSelection::Span(SpanId::from_index(5))), &view);
         assert_eq!(session.sidebar_text(), "startup");
         // A filter still applies.
         let (mut session, view) = opened(spans(), "fields by current nonesuch");
-        session.set_sidebar_current(Some(Current::Span(SpanId::from_index(1))), &view);
+        session.set_sidebar_current(Some(CurrentSelection::Span(SpanId::from_index(1))), &view);
         assert_eq!(session.sidebar_text(), "No fields containing `nonesuch`.");
     }
 
     #[test]
     fn only_by_current_follows_the_selection() {
         let (mut session, view) = opened(spans(), "fields by span");
-        assert!(!session.set_sidebar_current(Some(Current::Span(SpanId::from_index(1))), &view));
+        assert!(
+            !session
+                .set_sidebar_current(Some(CurrentSelection::Span(SpanId::from_index(1))), &view)
+        );
         assert_eq!(session.sidebar_text(), SPANS.join("\n"));
     }
 }

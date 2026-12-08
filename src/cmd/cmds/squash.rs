@@ -30,6 +30,7 @@ Use `reset squash` to turn off squashing.
                     Squash {
                         events: true,
                         spans: true,
+                        ..
                     } => "Squash: events and spans".to_owned(),
                     Squash { events: true, .. } => "Squash: events".to_owned(),
                     Squash { spans: true, .. } => "Squash: spans".to_owned(),
@@ -50,6 +51,7 @@ const KINDS: [(&str, Squash); 2] = [
         Squash {
             events: false,
             spans: true,
+            unsquashed: Vec::new(),
         },
     ),
     (
@@ -57,6 +59,7 @@ const KINDS: [(&str, Squash); 2] = [
         Squash {
             events: true,
             spans: false,
+            unsquashed: Vec::new(),
         },
     ),
 ];
@@ -66,6 +69,7 @@ fn squash(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> 
         [] => Squash {
             events: true,
             spans: true,
+            unsquashed: Vec::new(),
         },
         [arg] => {
             let ParsedArgKind::Atom(Atom { text, .. }) = &arg.kind else {
@@ -108,7 +112,8 @@ mod tests {
             squashed(""),
             Squash {
                 events: true,
-                spans: true
+                spans: true,
+                unsquashed: Vec::new(),
             }
         );
         assert_eq!(squashed("s"), KINDS[0].1);

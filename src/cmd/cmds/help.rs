@@ -145,6 +145,14 @@ In the navigation side panel, `left` and `right` are used to collapse or open su
 
 In the fields side panel, `left` and `right` are used to step out or in to a group.
 
+Main panel short cuts:
+
+- `q`: quit,
+- `h`: show help,
+- ```: search,
+- `f`: show fields of selected span or event (span view only),
+- `s`: un-squash or re-squash a squashed span or event (span view only).
+
 Commands:\n\n".to_owned();
     for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
         if let Some(p) = shortest_prefix(c, c.name) {
