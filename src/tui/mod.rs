@@ -306,8 +306,11 @@ impl Tui {
             if self.woken.take() {
                 // Read here rather than drawn: everything a reload changed is
                 // in the session, and this is the view's own thread -- the one
-                // place `invalidate` can be called from.
-                self.invalidate(self.session().view_state());
+                // place `invalidate` can be called from. A command's events
+                // are not read by a thread of their own, but taken in here.
+                let mut session = self.session();
+                session.read_command();
+                self.invalidate(session.view_state());
                 return Ok(false);
             }
         }

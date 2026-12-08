@@ -29,14 +29,14 @@ fn refresh(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
         InputSource::None => return Ok(()),
         // A command's output is gone once it has been read, so it is run
         // again from the start, as `run` would run it.
-        InputSource::CommandLine(line) => {
-            let line = line.clone();
+        InputSource::CommandLine(line, dir) => {
+            let (line, dir) = (line.clone(), dir.clone());
             // Killed before the new one is started rather than when it is
             // replaced, so the two are never running at once to fight over
             // a port or a file. A line which then cannot be started leaves
             // nothing running, but that is `sh` itself failing to start.
             session.stop_command();
-            return start_command(session, line, |line, pid| {
+            return start_command(session, line, dir, |line, pid| {
                 format!("Restarted `{line}` (pid {pid})")
             });
         }
@@ -131,7 +131,10 @@ mod tests {
         wait_for(1);
 
         exec(&mut session, &Command::refresh(), "").unwrap();
-        assert_eq!(session.input(), &InputSource::CommandLine(line.clone()));
+        assert_eq!(
+            session.input(),
+            &InputSource::CommandLine(line.clone(), None)
+        );
         wait_for(2);
         // The pid said is the new command's, not the one it replaced.
         let pids = pids();
@@ -180,7 +183,7 @@ mod tests {
         // Built again from what the new command prints, as the files are
         // built again from what they hold now.
         let mut session = Session::new(
-            InputSource::CommandLine("true".to_owned()),
+            InputSource::CommandLine("true".to_owned(), None),
             Model::new(),
             None,
         );

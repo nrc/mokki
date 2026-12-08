@@ -44,7 +44,7 @@ fn stdout(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> 
     // Said rather than shown as an empty panel, which would read as a command
     // which has printed nothing.
     let message = match session.input() {
-        InputSource::CommandLine(_) => None,
+        InputSource::CommandLine(..) => None,
         InputSource::Files(_) => Some("The input is files, which have no output to show"),
         InputSource::None => Some("No command is being run, so there is no output to show"),
     };
@@ -168,8 +168,9 @@ mod tests {
     /// printed `lines` lines which are not events.
     fn running(line: &str, lines: usize) -> Session {
         let mut session = session();
-        let input = CommandInput::with_output(line, session.command_output().clone()).unwrap();
-        session.run_command(line.to_owned(), input);
+        let input =
+            CommandInput::with_output(line, None, session.command_output().clone()).unwrap();
+        session.run_command(line.to_owned(), None, input);
         let deadline = Instant::now() + Duration::from_secs(10);
         while session.command_output().lock().lines().count() < lines {
             assert!(Instant::now() < deadline, "timed out waiting for output");
@@ -237,10 +238,10 @@ mod tests {
         let mut session = running("echo old; sleep 5", 1);
         exec(&mut session, &Command::stdout(), "").unwrap();
         let input =
-            CommandInput::with_output("echo new; sleep 5", session.command_output().clone())
+            CommandInput::with_output("echo new; sleep 5", None, session.command_output().clone())
                 .unwrap();
         let pid = input.pid();
-        session.run_command("echo new; sleep 5".to_owned(), input);
+        session.run_command("echo new; sleep 5".to_owned(), None, input);
 
         let side_bar = session.view_state.side_bar.as_ref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -52,7 +52,7 @@ fn close(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let mut files = match session.input() {
         InputSource::Files(files) => files.clone(),
         InputSource::None => return Err(UserError::Other("No files are open".to_owned())),
-        InputSource::CommandLine(line) => {
+        InputSource::CommandLine(line, _) => {
             return Err(UserError::Other(format!(
                 "The input is the output of `{line}`, not files, so there is nothing to close"
             )));
@@ -233,9 +233,17 @@ mod tests {
 
     #[test]
     fn a_command_line_has_no_files_to_close() {
-        let e = close(InputSource::CommandLine("cargo run".to_owned()), "all").unwrap_err();
+        let e = close(
+            InputSource::CommandLine("cargo run".to_owned(), None),
+            "all",
+        )
+        .unwrap_err();
         assert!(e.message().contains("`cargo run`"), "{e}");
-        let e = close(InputSource::CommandLine("cargo run".to_owned()), "a.log").unwrap_err();
+        let e = close(
+            InputSource::CommandLine("cargo run".to_owned(), None),
+            "a.log",
+        )
+        .unwrap_err();
         assert!(e.message().contains("nothing to close"), "{e}");
     }
 
@@ -283,7 +291,7 @@ mod tests {
     fn nothing_is_offered_when_no_files_are_open() {
         assert_eq!(completed(&InputSource::None, ""), Completion::None);
         assert_eq!(
-            completed(&InputSource::CommandLine("cargo run".to_owned()), ""),
+            completed(&InputSource::CommandLine("cargo run".to_owned(), None), ""),
             Completion::None
         );
     }

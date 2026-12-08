@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::session::joined;
 use crate::{
     UserError,
@@ -22,9 +24,11 @@ COMMAND: the command line to run, passed to `sh -c`. Quote anything which is not
 as `-`, `.`, `/` or `$`: `run cargo run '--bin server'`. The quotes are taken off before the line
 is run, so quote the whole line to give the shell quotes of its own: `run \"echo 'a b'\"`.
 
+DIR: the working directory for the command in, defaults to the current directory.
+
 Stops reading the files or command currently being read, and opens the `stdout` side bar to show
 what the command prints.",
-            signature: "run COMMAND",
+            signature: "run [dir: DIR] COMMAND",
             // Which input is read is not something to walk back through, as
             // for `open`.
             historic: false,
@@ -37,22 +41,32 @@ what the command prints.",
 }
 
 fn run(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let line = command_line(&args)?;
+    let (dir, args) = match args.split_first() {
+        Some((
+            ParsedArg {
+                kind: ParsedArgKind::Pair(pair),
+                ..
+            },
+            rest,
+        )) if pair.name() == "dir" => (Some(PathBuf::from(pair.value())), rest),
+        _ => (None, &args[..]),
+    };
+    let line = command_line(args)?;
     let replaced = match session.input() {
         InputSource::None => String::new(),
         InputSource::Files(files) => format!(
             " in place of {}",
             joined(files.iter().map(|p| p.display()), ", ")
         ),
-        InputSource::CommandLine(old) => format!(" in place of `{old}`"),
+        InputSource::CommandLine(old, _) => format!(" in place of `{old}`"),
     };
-    start_command(session, line, |line, pid| {
+    start_command(session, line, dir, |line, pid| {
         format!("Running `{line}` (pid {pid}){replaced}")
     })
 }
 
-/// Start `line` and read it in place of the session's input, for `run` and
-/// `refresh`, opening the side bar which shows what it prints and saying
+/// Start `line`, in `dir` if one is given, and read it in place of the
+/// session's input, for `run` and `refresh`, opening the side bar which shows what it prints and saying
 /// `message` -- given the line and its pid -- in the status bar.
 ///
 /// Started before anything else is touched, since this is where the line can
@@ -61,10 +75,21 @@ fn run(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
 pub(super) fn start_command(
     session: &mut Session,
     line: String,
+    dir: Option<PathBuf>,
     message: impl FnOnce(&str, u32) -> String,
 ) -> Result<(), UserError> {
-    let input = CommandInput::with_output(line.clone(), session.command_output().clone())
-        .map_err(|e| UserError::Other(format!("`{line}` could not be run: {e}")))?;
+    let input = CommandInput::with_output(
+        line.clone(),
+        dir.as_deref(),
+        session.command_output().clone(),
+    )
+    .map_err(|e| match &dir {
+        Some(dir) => UserError::Other(format!(
+            "`{line}` could not be run in `{}`: {e}",
+            dir.display()
+        )),
+        None => UserError::Other(format!("`{line}` could not be run: {e}")),
+    })?;
 
     // Before the message is set, since the first side bar opened puts a hint
     // in the status bar which would be said over it.
@@ -73,7 +98,7 @@ pub(super) fn start_command(
         .view_state
         .status
         .set_message(message(&line, input.pid()));
-    session.run_command(line, input);
+    session.run_command(line, dir, input);
 
     Ok(())
 }
@@ -235,14 +260,17 @@ mod tests {
     #[test]
     fn run_reads_the_command_in_place_of_the_input() {
         let (input, message) = run(InputSource::None, "true").unwrap();
-        assert_eq!(input, InputSource::CommandLine("true".to_owned()));
+        assert_eq!(input, InputSource::CommandLine("true".to_owned(), None));
         assert_eq!(message, "Running `true` (pid N)");
 
         // What was read before is named, since the user did not ask for it to
         // go by name.
-        let (input, message) =
-            run(InputSource::CommandLine("cargo run".to_owned()), "true").unwrap();
-        assert_eq!(input, InputSource::CommandLine("true".to_owned()));
+        let (input, message) = run(
+            InputSource::CommandLine("cargo run".to_owned(), None),
+            "true",
+        )
+        .unwrap();
+        assert_eq!(input, InputSource::CommandLine("true".to_owned(), None));
         assert_eq!(message, "Running `true` (pid N) in place of `cargo run`");
 
         let (_, message) = run(InputSource::Files(vec!["a.log".into()]), "true").unwrap();
@@ -281,16 +309,50 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_dir_pair_is_where_the_command_runs() {
+        let dir = crate::TempDir::new();
+        let path = dir.0.canonicalize().unwrap();
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        let args = format!("dir: '{}' pwd", path.display());
+        exec(&mut session, &Command::run(), &args).unwrap();
+        assert_eq!(
+            session.input(),
+            &InputSource::CommandLine("pwd".to_owned(), Some(path.clone()))
+        );
+
+        let output = session.command_output().clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while output.lock().lines().next().is_none() {
+            assert!(std::time::Instant::now() < deadline, "nothing printed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let printed: Vec<_> = output.lock().lines().map(|(_, l)| l.to_owned()).collect();
+        assert_eq!(printed, [path.display().to_string()]);
+    }
+
+    #[test]
+    fn a_dir_which_is_not_there_is_said() {
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        let e = exec(&mut session, &Command::run(), "dir: '/no/such/dir' true").unwrap_err();
+        assert!(
+            e.message()
+                .starts_with("`true` could not be run in `/no/such/dir`"),
+            "{e}"
+        );
+        assert_eq!(session.input(), &InputSource::None);
+    }
+
+    #[test]
     fn a_line_which_does_not_run_leaves_the_input_alone() {
         let mut session = Session::new(
-            InputSource::CommandLine("cargo run".to_owned()),
+            InputSource::CommandLine("cargo run".to_owned(), None),
             Model::new(),
             None,
         );
         assert!(exec(&mut session, &Command::run(), "").is_err());
         assert_eq!(
             session.input(),
-            &InputSource::CommandLine("cargo run".to_owned())
+            &InputSource::CommandLine("cargo run".to_owned(), None)
         );
         assert!(session.view_state.side_bar.is_none());
     }

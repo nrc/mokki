@@ -136,9 +136,12 @@ values, for each column grouped by.
 rather than from this crate.
 
 Some of `Model` is built but not yet read outside its tests -- the directory tree,
-`by_thread`, and the event lists of files --
-and a command's output is only read into the model once, as it starts. These are for
-parts not yet reached. **Do not delete them as unused.**
+`by_thread`, and the event lists of files. These are for parts not yet reached.
+
+A command's events after the first look are not read by a thread: its reader threads
+wake the view as each arrives, and the TUI calls `Session::read_command` as it wakes.
+A command runs in the directory given by `-C`/`--dir`, or `run dir: DIR ...`, kept in
+`InputSource::CommandLine` so `refresh` reruns it there. **Do not delete them as unused.**
 
 ## Conventions
 

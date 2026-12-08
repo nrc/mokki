@@ -64,7 +64,8 @@ pub enum InputSource {
     #[default]
     None,
     Files(Vec<PathBuf>),
-    CommandLine(String),
+    /// A command line, and the directory to run it in if not the current one.
+    CommandLine(String, Option<PathBuf>),
 }
 
 impl InputSource {
@@ -78,7 +79,11 @@ impl InputSource {
             // todo carry on with `FileInput::new_lossy` and show the problems
             // in the status bar, once the status bar shows anything
             InputSource::Files(paths) => Ok(Box::new(FileInput::new(paths)?)),
-            InputSource::CommandLine(l) => Ok(Box::new(CommandInput::new(l)?)),
+            InputSource::CommandLine(l, dir) => Ok(Box::new(CommandInput::with_output(
+                l,
+                dir.as_deref(),
+                Output::default(),
+            )?)),
         }
     }
 }
@@ -96,7 +101,10 @@ impl fmt::Display for InputSource {
                 }
                 Ok(())
             }
-            InputSource::CommandLine(cmd_line) => f.write_str(cmd_line),
+            InputSource::CommandLine(cmd_line, None) => f.write_str(cmd_line),
+            InputSource::CommandLine(cmd_line, Some(dir)) => {
+                write!(f, "{cmd_line} (in {})", dir.display())
+            }
         }
     }
 }
@@ -219,7 +227,7 @@ mod tests {
     fn a_command_line_is_named_and_run() {
         // `true` produces no events, which is enough: the source names the
         // command line it was given, and opening it runs that line.
-        let source = InputSource::CommandLine("true".to_owned());
+        let source = InputSource::CommandLine("true".to_owned(), None);
         assert_eq!(source.to_string(), "true");
         assert!(source.open().is_ok(), "`true` should run");
     }

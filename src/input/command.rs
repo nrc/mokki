@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -90,7 +91,7 @@ impl OutputLines {
         self.lines.iter().map(|(pipe, line)| (*pipe, line.as_str()))
     }
 
-    /// Be told as each line arrives, from then on.
+    /// Be told as each line or event arrives, from then on.
     pub fn set_notify(&mut self, notify: Notify) {
         self.notify = Some(notify);
     }
@@ -122,25 +123,35 @@ impl OutputLines {
 impl CommandInput {
     /// Spawns `cmd_line` under `sh -c` and starts reading its output, into an
     /// [`Output`] of its own.
+    #[cfg(test)]
     pub fn new(cmd_line: impl Into<String>) -> Result<CommandInput, Error> {
-        CommandInput::with_output(cmd_line, Output::default())
+        CommandInput::with_output(cmd_line, None, Output::default())
     }
 
-    /// Spawns `cmd_line` as [`new`](CommandInput::new) does, keeping its
-    /// ordinary output in `output` in place of whatever was there.
+    /// Spawns `cmd_line` as [`new`](CommandInput::new) does, in `dir` if one
+    /// is given, keeping its ordinary output in `output` in place of whatever
+    /// was there.
     ///
     /// `output` is only emptied once the command has started, so one which
     /// cannot be leaves it as it was.
-    pub fn with_output(cmd_line: impl Into<String>, output: Output) -> Result<CommandInput, Error> {
+    pub fn with_output(
+        cmd_line: impl Into<String>,
+        dir: Option<&Path>,
+        output: Output,
+    ) -> Result<CommandInput, Error> {
         let cmd_line = cmd_line.into();
 
-        let mut child = Command::new("sh")
+        let mut command = Command::new("sh");
+        command
             .arg("-c")
             .arg(&cmd_line)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        if let Some(dir) = dir {
+            command.current_dir(dir);
+        }
+        let mut child = command.spawn()?;
 
         let (sender, receiver) = mpsc::channel();
 
@@ -224,6 +235,11 @@ fn spawn_reader(pipe: impl Read + Send + 'static, reader: Reader) {
                     // The receiver is gone, so nobody is left to read the rest.
                     if sender.send(event).is_err() {
                         return;
+                    }
+                    // Taken out before it is called, as in `push`.
+                    let notify = output.lock().notify.clone();
+                    if let Some(notify) = notify {
+                        notify();
                     }
                 }
                 // Not every line is a log line, so non-events are kept as
@@ -509,8 +525,8 @@ mod tests {
 
     #[test]
     fn output_is_kept_without_the_events_being_read() {
-        // The session stops reading a command's events after the first read,
-        // and what it prints after that must still be kept.
+        // Output is kept by the reader threads themselves, whether or not
+        // anything reads the events.
         let input = CommandInput::new("echo out").unwrap();
         wait_for_output(&input, 1);
         assert_eq!(output(&input), [out("out")]);
@@ -534,7 +550,8 @@ mod tests {
         let first = CommandInput::new("echo first; sleep 5").unwrap();
         wait_for_output(&first, 1);
 
-        let second = CommandInput::with_output("echo second", first.output().clone()).unwrap();
+        let second =
+            CommandInput::with_output("echo second", None, first.output().clone()).unwrap();
         wait_for_output(&second, 1);
         assert_eq!(output(&second), [out("second")]);
         assert_eq!(second.output().lock().pid(), Some(second.pid()));
@@ -546,7 +563,7 @@ mod tests {
         // its output, and its reader goes on reading until it is killed.
         let first = CommandInput::new("while true; do echo first; sleep 0.01; done").unwrap();
         wait_for_output(&first, 1);
-        let second = CommandInput::with_output("sleep 5", first.output().clone()).unwrap();
+        let second = CommandInput::with_output("sleep 5", None, first.output().clone()).unwrap();
         thread::sleep(Duration::from_millis(100));
         assert!(output(&second).is_empty(), "{:?}", output(&second));
     }
@@ -556,7 +573,7 @@ mod tests {
         let first = CommandInput::new("echo first").unwrap();
         wait_for_output(&first, 1);
         // An interior nul cannot be passed as an argument, so `sh` never runs.
-        assert!(CommandInput::with_output("a\0b", first.output().clone()).is_err());
+        assert!(CommandInput::with_output("a\0b", None, first.output().clone()).is_err());
         assert_eq!(output(&first), [out("first")]);
     }
 
@@ -568,7 +585,7 @@ mod tests {
         output
             .lock()
             .set_notify(Arc::new(move || *counter.lock().unwrap() += 1));
-        let input = CommandInput::with_output("echo a; echo b", output).unwrap();
+        let input = CommandInput::with_output("echo a; echo b", None, output).unwrap();
         wait_for_output(&input, 2);
         // Told after the line is kept, so the count can trail it for a moment.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -576,6 +593,35 @@ mod tests {
             assert!(Instant::now() < deadline, "not told of the output");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn an_event_is_told_of() {
+        // What brings the view round to read the events the session has not
+        // yet taken in -- which, unlike output, wait in the channel for it.
+        let output = Output::default();
+        let told = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&told);
+        output
+            .lock()
+            .set_notify(Arc::new(move || *counter.lock().unwrap() += 1));
+        let mut input =
+            CommandInput::with_output(format!("printf '%s\\n' '{ONE}'"), None, output).unwrap();
+        wait_for_event(&mut input);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while *told.lock().unwrap() < 1 {
+            assert!(Instant::now() < deadline, "not told of the event");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_command_runs_in_the_directory_given() {
+        let dir = crate::TempDir::new();
+        let path = dir.0.canonicalize().unwrap();
+        let input = CommandInput::with_output("pwd", Some(&path), Output::default()).unwrap();
+        wait_for_output(&input, 1);
+        assert_eq!(output(&input), [out(&path.display().to_string())]);
     }
 
     #[test]

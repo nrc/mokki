@@ -15,6 +15,10 @@ struct Args {
     #[arg(short = 's', value_name = "filename")]
     session_file: Option<PathBuf>,
 
+    /// Directory to run the command line in.
+    #[arg(short = 'C', long = "dir", value_name = "dir")]
+    dir: Option<PathBuf>,
+
     /// Do not persist the session to a session file.
     #[arg(long)]
     no_persist: bool,
@@ -33,6 +37,7 @@ impl From<Args> for Options {
         let Args {
             files,
             session_file,
+            dir,
             no_persist,
             no_watch,
             text,
@@ -49,6 +54,7 @@ impl From<Args> for Options {
         Options {
             input_files,
             cmd_line,
+            working_dir: dir,
             session_file,
             persist: !no_persist,
             watch: !no_watch,
@@ -118,6 +124,14 @@ mod tests {
         let opts = options(&["-f", "-s", "session.json", "a.log"]);
         assert_eq!(opts.session_file, Some(PathBuf::from("session.json")));
         assert_eq!(opts.input_files, [PathBuf::from("a.log")]);
+    }
+
+    #[test]
+    fn the_directory_is_kept_with_the_command_line() {
+        let opts = options(&["-C", "../app", "cargo", "run"]);
+        assert_eq!(opts.working_dir, Some(PathBuf::from("../app")));
+        assert_eq!(opts.cmd_line.as_deref(), Some("cargo run"));
+        assert_eq!(options(&["cargo", "run"]).working_dir, None);
     }
 
     #[test]

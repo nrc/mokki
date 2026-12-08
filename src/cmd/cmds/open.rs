@@ -45,7 +45,7 @@ fn open(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let (mut files, replaced) = match session.input() {
         InputSource::Files(files) => (files.clone(), None),
         InputSource::None => (Vec::new(), None),
-        InputSource::CommandLine(line) => (Vec::new(), Some(line.clone())),
+        InputSource::CommandLine(line, _) => (Vec::new(), Some(line.clone())),
     };
 
     // Every problem with the line rather than the first, so that a line
@@ -147,7 +147,7 @@ mod tests {
         let a = dir.write("a.log", "");
 
         let (input, message) = open(
-            InputSource::CommandLine("cargo run".to_owned()),
+            InputSource::CommandLine("cargo run".to_owned(), None),
             &line(&[&a]),
         )
         .unwrap();

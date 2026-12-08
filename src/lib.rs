@@ -34,6 +34,8 @@ pub fn run_tui(opts: Options) -> Result<(), Error> {
 pub struct Options {
     pub input_files: Vec<PathBuf>,
     pub cmd_line: Option<String>,
+    /// Where to run `cmd_line`, if not in the current directory.
+    pub working_dir: Option<PathBuf>,
     pub session_file: Option<PathBuf>,
     pub persist: bool,
     pub watch: bool,
@@ -57,7 +59,7 @@ impl Options {
     /// precondition: `self.validate().is_ok()`
     fn input(&self) -> InputSource {
         if let Some(cmd_line) = &self.cmd_line {
-            InputSource::CommandLine(cmd_line.clone())
+            InputSource::CommandLine(cmd_line.clone(), self.working_dir.clone())
         } else if self.input_files.is_empty() {
             InputSource::None
         } else {
@@ -136,6 +138,7 @@ mod tests {
         Options {
             input_files: files(input_files),
             cmd_line: cmd_line.map(str::to_owned),
+            working_dir: None,
             session_file: None,
             persist: false,
             watch: false,
@@ -176,7 +179,7 @@ mod tests {
         ));
         assert!(matches!(
             options(&[], Some("cargo run")).input(),
-            InputSource::CommandLine(line) if line == "cargo run"
+            InputSource::CommandLine(line, None) if line == "cargo run"
         ));
         // Neither named is a source of its own rather than a missing one.
         assert!(matches!(options(&[], None).input(), InputSource::None));

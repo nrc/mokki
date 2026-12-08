@@ -153,12 +153,9 @@ pub struct Session {
     /// being read; see `reload::reload`.
     input_generation: usize,
     /// The command being read, whether it was named at startup or started by
-    /// `run`, kept only so that it keeps running: its child is killed when
-    /// this is dropped, which is what happens when the input is switched
-    /// again.
-    ///
-    /// Nothing reads it after the first look yet, so the events it prints
-    /// later are not shown.
+    /// `run`: its child is killed when this is dropped, which is what happens
+    /// when the input is switched again. Read from by
+    /// [`Session::read_command`].
     command: Option<CommandInput>,
     /// What the commands the session runs print which is not an event.
     ///
@@ -296,8 +293,9 @@ impl Session {
         // A command is opened as itself rather than as any input, since the
         // session keeps it running, as `run` does, and says its pid.
         let (model, input, command) = match &source {
-            InputSource::CommandLine(line) => {
-                let mut command = CommandInput::new(line.clone())?;
+            InputSource::CommandLine(line, dir) => {
+                let mut command =
+                    CommandInput::with_output(line.clone(), dir.as_deref(), Output::default())?;
                 (
                     parse_input(&mut command),
                     None,
@@ -564,7 +562,7 @@ impl Session {
             // `open` switches to files, and `close` leaves files or nothing;
             // a command line is switched to by `run_command` instead, since
             // it has to be started before the line is sure to run.
-            InputSource::None | InputSource::CommandLine(_) => Vec::new(),
+            InputSource::None | InputSource::CommandLine(..) => Vec::new(),
         };
 
         let mut errors = Vec::new();
@@ -604,8 +602,13 @@ impl Session {
     /// place of whatever the session was reading, for `run`.
     ///
     /// The model is what the command has printed by now, which is usually
-    /// nothing: its output is not read again after this.
-    pub(crate) fn run_command(&mut self, line: String, mut input: CommandInput) {
+    /// nothing; the rest is read by [`Session::read_command`].
+    pub(crate) fn run_command(
+        &mut self,
+        line: String,
+        dir: Option<PathBuf>,
+        mut input: CommandInput,
+    ) {
         // As in `switch_input`: a reread of the files being left must not
         // land on the model built here, and they are no longer watched.
         self.input_generation += 1;
@@ -617,10 +620,29 @@ impl Session {
         // Replacing a command which is still running kills it.
         self.command = Some(input);
 
-        let source = InputSource::CommandLine(line);
+        let source = InputSource::CommandLine(line, dir);
         self.history.input = source.clone();
         self.view_state.status.set_source(source);
         self.view_state.status.watching = self.is_watching();
+    }
+
+    /// Take in the events the command being read has printed since the last
+    /// look, for the view to call as it is woken -- which the command's
+    /// reader threads do as each event arrives.
+    ///
+    /// Returns whether anything on the screen moved, as
+    /// [`Session::input_changed`] does.
+    pub fn read_command(&mut self) -> bool {
+        let Some(command) = &mut self.command else {
+            return false;
+        };
+        let errors = match command.refresh() {
+            Ok(()) => Vec::new(),
+            Err(Error::Multiple(errors)) => errors,
+            Err(e) => vec![e],
+        };
+        let events = std::iter::from_fn(|| command.next_event()).collect();
+        self.input_changed(Reloaded::Added(events), errors)
     }
 
     /// Kill the command the session is reading, if it is reading one, for
@@ -1073,7 +1095,8 @@ pub(crate) fn joined<T: fmt::Display>(
 /// Neither input blocks: files have been read whole by the time they get here,
 /// while a command which has only just started often has nothing to give yet.
 /// Either way this is only the model as it stands at startup -- events which
-/// arrive later come in through [`Input::refresh`].
+/// arrive later come in through the reload thread for files, and
+/// [`Session::read_command`] for a command.
 fn parse_input(input: &mut dyn Input) -> Model {
     input.events().collect()
 }
@@ -2403,6 +2426,7 @@ mod tests {
         Options {
             input_files,
             cmd_line: None,
+            working_dir: None,
             session_file,
             persist: false,
             watch: false,
@@ -2819,7 +2843,7 @@ mod tests {
         let a = dir.path("a.log");
         fs::write(&a, log(&["one"])).unwrap();
         let mut session = Session::new(
-            InputSource::CommandLine("cargo run".to_owned()),
+            InputSource::CommandLine("cargo run".to_owned(), None),
             model_of(&["from the command"]),
             None,
         );
@@ -2850,6 +2874,33 @@ mod tests {
     }
 
     #[test]
+    fn events_a_command_prints_after_it_starts_are_read_in() {
+        // The first look is made as the command starts, before it has printed
+        // anything; the rest come in as the view is woken.
+        let mut session = Session::new(InputSource::None, Model::new(), None);
+        let view = Recorder::default();
+        let dir = crate::TempDir::new();
+        let log = dir.write("a.log", &log(&["late"]));
+        session.handle_input(
+            &format!("run \"sleep 0.2; cat '{}'\"", log.display()),
+            &view,
+        );
+        assert_eq!(session.model.event_count(), 0);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.read_command() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the event was not read"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(session.model.event_count(), 1);
+        // Nothing more to take in, so nothing moved.
+        assert!(!session.read_command());
+    }
+
+    #[test]
     fn a_command_run_is_kept_until_the_input_is_switched_again() {
         // Dropping the input is what kills the command, so it has to be held
         // for as long as it is the input -- and let go of once it is not.
@@ -2863,7 +2914,7 @@ mod tests {
         assert!(session.command.is_some());
         assert_eq!(
             session.history.input,
-            InputSource::CommandLine("sleep 5".to_owned())
+            InputSource::CommandLine("sleep 5".to_owned(), None)
         );
 
         session.handle_input(&format!("open {}", quoted(&a)), &view);
@@ -2942,7 +2993,7 @@ mod tests {
         // Started on a command line, which is not watched, as `run_tui`
         // would start it with the watch on.
         let session = Arc::new(Mutex::new(Session::new(
-            InputSource::CommandLine("cargo run".to_owned()),
+            InputSource::CommandLine("cargo run".to_owned(), None),
             Model::new(),
             None,
         )));
