@@ -61,6 +61,7 @@ mod tests {
                 spans: true,
                 unsquashed: Vec::new(),
             },
+            equivalences: Default::default(),
         };
         exec(&mut session, &Command::clear(), args)?;
         Ok(session)

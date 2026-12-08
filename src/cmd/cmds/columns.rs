@@ -7,7 +7,7 @@ use crate::{
         cmds::{Named, column_candidates, parse_columns, parse_signed_columns, split_sign},
         column_text,
     },
-    data::model::Model,
+    data::{equivalence::Equivalences, model::Model},
     input::InputSource,
     session::{Completion, Session, State},
 };
@@ -25,17 +25,22 @@ impl Command {
 `+COL`: shows a column,
 `-COL`: hides a column,
 `(COL,*)`: sets the displayed columns.
+`eq FIELD1 == FIELD2`: treats two field names as equivalent.
+`pr STRUCT`: treat fields `STRUCT.f` and `f` as equivalent for any `f`.
 
-If used with no arguments, shows the displayed columns.
+If used with no arguments, resets the displayed columns. If used with `eq` or `pr` with nothing after it, clears the equivalences or projections.
 
 ",
                 available_columns!()
             ),
-            signature: "columns [+COL | -COL | (COL,*)]",
+            signature: "columns [+COL | -COL | (COL,*) | eq FIELD == FIELD | pr STRUCT ]",
             historic: true,
             state: Some(CmdState {
                 show: show_state,
-                reset: |state| state.columns = State::default().columns,
+                reset: |state| {
+                    state.columns = State::default().columns;
+                    state.equivalences = Equivalences::default();
+                },
             }),
             shorthand: Shorthand::Abbrev,
             exec: columns,
@@ -80,7 +85,13 @@ fn complete_arg(
     // for one is the start of each of them: a sign or a paren, which the rest
     // of the argument follows without a space.
     match split_sign(arg) {
-        ("", _) => Completion::Suggestions(vec!["+".to_owned(), "-".to_owned(), "(".to_owned()]),
+        ("", _) => Completion::Suggestions(
+            ["+", "-", "("]
+                .into_iter()
+                .chain(["eq ", "pr "].into_iter().filter(|s| s.starts_with(arg)))
+                .map(str::to_owned)
+                .collect(),
+        ),
         _ => column_candidates(arg).into(),
     }
 }
@@ -88,17 +99,18 @@ fn complete_arg(
 // todo non-fatal errors should still render
 fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let state = &mut session.state;
-    let view = &mut session.view_state;
+    if let Some(first) = args.first()
+        && let ParsedArgKind::Atom(a) = &first.kind
+        && !a.quoted
+        && (a.text == "eq" || a.text == "pr")
+    {
+        return equivalence(&mut state.equivalences, first, &a.text, &args[1..]);
+    }
     if let Some(extra) = args.get(1) {
         return Err(extra.error(format!("Unexpected argument: {extra}")));
     }
     match args.first() {
-        None => {
-            view.status.set_message(format!(
-                "Currently displayed columns: {}.",
-                joined(&state.columns, ", ")
-            ));
-        }
+        None => state.columns = State::default().columns,
         Some(arg) => match &arg.kind {
             // A call names a column too -- `field(count)` -- and names it with
             // the same text `Column` reads, sign and all; see `column_text`.
@@ -113,9 +125,15 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
                         .error(format!("Unexpected argument: {}", shown(&name)))
                         .suggesting(
                             "expected one of",
-                            ["`+COL`", "`-COL`", "`(COL,*)`"]
-                                .map(str::to_owned)
-                                .to_vec(),
+                            [
+                                "`+COL`",
+                                "`-COL`",
+                                "`(COL,*)`",
+                                "`eq FIELD == FIELD`",
+                                "`pr STRUCT`",
+                            ]
+                            .map(str::to_owned)
+                            .to_vec(),
                         ));
                 }
                 match parse_signed_columns(&session.model, &name, pos, width)? {
@@ -185,11 +203,47 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
     Ok(())
 }
 
-/// The displayed columns, for `show`.
+/// `columns eq A == B` and `columns pr STRUCT`; `keyword` is the `eq` or
+/// `pr`, and on its own clears what it declares.
+fn equivalence(
+    equivalences: &mut Equivalences,
+    keyword: &ParsedArg,
+    word: &str,
+    rest: &[ParsedArg],
+) -> Result<(), UserError> {
+    let name = |arg: &ParsedArg| match &arg.kind {
+        ParsedArgKind::Atom(a) => Ok(a.text.clone()),
+        _ => Err(arg.error(format!("Expected a field name, found {arg}"))),
+    };
+    let is_eq = |arg: &ParsedArg| matches!(&arg.kind, ParsedArgKind::Atom(a) if !a.quoted && a.text == "==");
+    match (word, rest) {
+        ("eq", []) => equivalences.clear_pairs(),
+        (_, []) => equivalences.clear_projections(),
+        ("eq", [a, eq, b]) if is_eq(eq) => {
+            equivalences
+                .add_pair(name(a)?, name(b)?)
+                .map_err(UserError::Other)?;
+        }
+        ("eq", _) => return Err(keyword.error("Expected `eq FIELD == FIELD`".to_owned())),
+        (_, [s]) => equivalences
+            .add_projection(name(s)?)
+            .map_err(UserError::Other)?,
+        (_, [_, extra, ..]) => {
+            return Err(extra.error(format!("Unexpected argument: {extra}")));
+        }
+    }
+    Ok(())
+}
+
+/// The displayed columns and the equivalences, for `show`.
 fn show_state(state: &State) -> String {
-    match state.columns.is_empty() {
+    let columns = match state.columns.is_empty() {
         true => "Columns: none".to_owned(),
         false => format!("Columns: {}", joined(&state.columns, ", ")),
+    };
+    match state.equivalences.is_empty() {
+        true => columns,
+        false => format!("{columns}; {}", state.equivalences),
     }
 }
 
@@ -198,15 +252,6 @@ mod tests {
     use super::*;
     use crate::cmd::cmds::{exec, exec_args};
     use crate::input::InputSource;
-
-    /// The message a line puts in the status bar.
-    fn message(command: &Command, args: &str) -> String {
-        exec_args(command, args)
-            .unwrap()
-            .view_state
-            .status
-            .message()
-    }
 
     /// The span an error points at, for the errors which point at one.
     fn error_span(args: &str) -> Option<(usize, usize)> {
@@ -263,7 +308,10 @@ mod tests {
         };
         assert_eq!(
             error.suggestion_line(),
-            Some("- expected one of: `+COL`, `-COL`, `(COL,*)`".to_owned())
+            Some(
+                "- expected one of: `+COL`, `-COL`, `(COL,*)`, `eq FIELD == FIELD`, `pr STRUCT`"
+                    .to_owned()
+            )
         );
     }
 
@@ -313,15 +361,51 @@ mod tests {
     }
 
     #[test]
-    fn columns_on_its_own_still_reports_its_own_set() {
-        // `sort` reports the columns it holds in the same shape, from a list
-        // helper of its own, so this is the check that this command reports
-        // the displayed set rather than the sort order.
-        assert!(
-            message(&Command::columns(), "").contains("Currently displayed columns: time, message"),
-            "{}",
-            message(&Command::columns(), "")
+    fn columns_on_its_own_resets_the_displayed_columns_but_not_the_equivalences() {
+        let mut session = exec_args(&Command::columns(), "eq a == b").unwrap();
+        exec(&mut session, &Command::columns(), "pr s").unwrap();
+        session.state.columns = vec![Column::Level];
+        exec(&mut session, &Command::columns(), "").unwrap();
+        assert_eq!(session.state.columns, State::default().columns);
+        assert!(!session.state.equivalences.is_empty());
+    }
+
+    #[test]
+    fn equivalences_and_projections_are_added_shown_and_cleared() {
+        let mut session = exec_args(&Command::columns(), "(time message)").unwrap();
+        exec(&mut session, &Command::columns(), "eq a == b").unwrap();
+        exec(&mut session, &Command::columns(), "eq 'c d'==b").unwrap();
+        exec(&mut session, &Command::columns(), "pr s.t").unwrap();
+        assert_eq!(
+            show_state(&session.state),
+            "Columns: time, message; equivalent: a == b, c d == b; projected: s.t"
         );
+
+        // Each of `eq` and `pr` on its own clears only what it declares.
+        exec(&mut session, &Command::columns(), "pr").unwrap();
+        assert_eq!(
+            show_state(&session.state),
+            "Columns: time, message; equivalent: a == b, c d == b"
+        );
+        exec(&mut session, &Command::columns(), "eq").unwrap();
+        assert_eq!(show_state(&session.state), "Columns: time, message");
+    }
+
+    #[test]
+    fn an_equivalence_must_be_written_as_two_names_and_an_eqeq() {
+        for args in ["eq a", "eq a b", "eq a != b", "eq a == b c"] {
+            assert_eq!(error_span(args), Some((0, 2)), "{args}");
+        }
+        assert_eq!(error_span("pr a b"), Some((5, 1)));
+        assert_eq!(error_span("eq a == (b)"), None);
+    }
+
+    #[test]
+    fn reset_columns_clears_the_equivalences_too() {
+        let mut session = exec_args(&Command::columns(), "eq a == b").unwrap();
+        exec(&mut session, &Command::columns(), "pr s").unwrap();
+        (Command::columns().state.unwrap().reset)(&mut session.state);
+        assert_eq!(session.state.equivalences, Equivalences::default());
     }
 
     /// Run `columns` with each of `lines` in turn, in a session which has

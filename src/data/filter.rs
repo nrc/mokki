@@ -8,6 +8,7 @@ use crate::{
     },
     data::{
         display::{ColumnValue, field_value},
+        equivalence::Equivalences,
         json::Level,
         model::{Event, Model, SPAN_SEPARATOR, Span, Value, parse_timestamp},
     },
@@ -67,12 +68,14 @@ pub(super) fn filtered(
     if state
         .sort_filters
         .iter()
-        .any(|c| c.value(event, model).is_none())
+        .any(|c| c.value(event, model, &state.equivalences).is_none())
     {
         return None;
     }
 
-    Some(found(state, |term| find_text(model, event, term)))
+    Some(found(state, |term| {
+        find_text(model, event, term, &state.equivalences)
+    }))
 }
 
 /// Whether a span is kept by the search term, and where the search and
@@ -85,7 +88,11 @@ pub(super) fn filtered(
 /// spans of their own.
 pub(super) fn span_found(span: &Span, state: &State) -> (bool, Vec<Found>) {
     found(state, |term| {
-        find_in(term, |c| c.span_value(span), &span.fields)
+        find_in(
+            term,
+            |c| c.span_value(span, &state.equivalences),
+            &span.fields,
+        )
     })
 }
 
@@ -138,8 +145,8 @@ pub(super) struct Found {
 ///
 /// In order: the columns as they are listed, then the fields as the log line
 /// wrote them, and each of those left to right.
-fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
-    find_in(term, |c| c.value(event, model), &event.fields)
+fn find_text(model: &Model, event: &Event, term: &str, equivalences: &Equivalences) -> Vec<Found> {
+    find_in(term, |c| c.value(event, model, equivalences), &event.fields)
 }
 
 /// Every place `term` is found in anything with columns and fields, an event
@@ -239,7 +246,7 @@ enum Subject<'a> {
 pub(super) enum Filter<'p> {
     /// A column on its own asks whether the event has one: `span` is the
     /// events inside a span, and `!span` the events outside every span.
-    Has(&'p Column),
+    Has(&'p Column, &'p Equivalences),
     /// A literal on its own, which is always there; or a comparison the
     /// parser never builds, which nothing passes.
     Const(bool),
@@ -259,7 +266,7 @@ pub(super) enum Filter<'p> {
 /// One side of a comparison.
 #[derive(Debug)]
 pub(super) enum Operand<'p> {
-    Column(&'p Column),
+    Column(&'p Column, &'p Equivalences),
     /// A literal: the value it compares as, and the text it reads as for
     /// `>>`, `>>>` and `>><`.
     Literal(ColumnValue<'p>, Cow<'p, str>),
@@ -268,10 +275,11 @@ pub(super) enum Operand<'p> {
 }
 
 impl<'p> Filter<'p> {
-    pub(super) fn new(predicate: &'p Predicate) -> Filter<'p> {
-        let new = |p| Box::new(Filter::new(p));
+    /// `equivalences` say which fields a field column also reads.
+    pub(super) fn new(predicate: &'p Predicate, equivalences: &'p Equivalences) -> Filter<'p> {
+        let new = |p| Box::new(Filter::new(p, equivalences));
         match predicate {
-            Predicate::Atom(Atom::Column(column)) => Filter::Has(column),
+            Predicate::Atom(Atom::Column(column)) => Filter::Has(column, equivalences),
             Predicate::Atom(_) => Filter::Const(true),
             Predicate::Not(p) => Filter::Not(new(p)),
             Predicate::Binary(lhs, Symbol::And, rhs) => Filter::And(new(lhs), new(rhs)),
@@ -284,7 +292,7 @@ impl<'p> Filter<'p> {
                         Atom::Column(column) => Some(column),
                         _ => None,
                     });
-                    let operand = |atom| Operand::new(atom, column, op);
+                    let operand = |atom| Operand::new(atom, column, op, equivalences);
                     match (op, rhs) {
                         (Symbol::Within, Atom::Range(range)) => Filter::Within {
                             value: operand(lhs),
@@ -317,10 +325,15 @@ impl<'p> Operand<'p> {
     /// path; anywhere else `|>` is only two characters. In a span's path, a
     /// level with a `|>` after it is a whole id, but for `>>` the last may be
     /// the start of one: `span >> 'request |> q'`.
-    fn new(atom: &'p Atom, column: Option<&Column>, op: &Symbol) -> Operand<'p> {
+    fn new(
+        atom: &'p Atom,
+        column: Option<&Column>,
+        op: &Symbol,
+        equivalences: &'p Equivalences,
+    ) -> Operand<'p> {
         let text = |s: &'p String| ColumnValue::String(Cow::Borrowed(s));
         match atom {
-            Atom::Column(column) => Operand::Column(column),
+            Atom::Column(column) => Operand::Column(column, equivalences),
             Atom::Number(number) => {
                 Operand::Literal(ColumnValue::Number(*number), Cow::Owned(number.to_string()))
             }
@@ -352,7 +365,7 @@ impl<'p> Operand<'p> {
     /// what the literal says.
     fn value<'a>(&'a self, model: &'a Model, subject: Subject<'a>) -> Option<ColumnValue<'a>> {
         match self {
-            Operand::Column(column) => compared_value(model, column, subject),
+            Operand::Column(column, eqs) => compared_value(model, column, eqs, subject),
             Operand::Literal(value, _) => Some(value.reborrow()),
             Operand::Range => None,
         }
@@ -364,8 +377,8 @@ impl<'p> Operand<'p> {
     /// is the exception, and reads as its path; see [`compared_value`].
     fn text<'a>(&'a self, model: &'a Model, subject: Subject<'a>) -> Option<Cow<'a, str>> {
         match self {
-            Operand::Column(column) => {
-                compared_value(model, column, subject).map(|v| column.text(v))
+            Operand::Column(column, eqs) => {
+                compared_value(model, column, eqs, subject).map(|v| column.text(v))
             }
             Operand::Literal(_, text) => Some(Cow::Borrowed(text)),
             Operand::Range => None,
@@ -382,7 +395,7 @@ impl<'p> Operand<'p> {
 /// leaves out, since it turns those failures into passes.
 fn passes(model: &Model, subject: Subject, filter: &Filter) -> bool {
     match filter {
-        Filter::Has(column) => compared_value(model, column, subject).is_some(),
+        Filter::Has(column, eqs) => compared_value(model, column, eqs, subject).is_some(),
         Filter::Const(passes) => *passes,
         Filter::Not(filter) => !passes(model, subject, filter),
         Filter::And(lhs, rhs) => passes(model, subject, lhs) && passes(model, subject, rhs),
@@ -428,7 +441,7 @@ fn compare(model: &Model, subject: Subject, op: &Symbol, lhs: &Operand, rhs: &Op
         // everything inside it, and not `a |> bc` beside it, which is what
         // the spans view's window takes it to be.
         Symbol::StartsWith => texts().is_some_and(|(text, sought)| match lhs {
-            Operand::Column(Column::Span) => text
+            Operand::Column(Column::Span, _) => text
                 .strip_prefix(&*sought)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(SPAN_SEPARATOR)),
             _ => text.starts_with(&*sought),
@@ -466,20 +479,29 @@ fn compare(model: &Model, subject: Subject, op: &Symbol, lhs: &Operand, rhs: &Op
 fn compared_value<'a>(
     model: &'a Model,
     column: &Column,
+    equivalences: &Equivalences,
     subject: Subject<'a>,
 ) -> Option<ColumnValue<'a>> {
     match (subject, column) {
         (Subject::Span(span), Column::Span) => Some(ColumnValue::String(Cow::Borrowed(&span.path))),
-        (Subject::Span(span), Column::Field(name)) => inherited(model, Some(span), name),
-        (Subject::Span(span), column) => column.span_value(span),
+        (Subject::Span(span), Column::Field(name)) => {
+            inherited(model, Some(span), name, equivalences)
+        }
+        (Subject::Span(span), column) => column.span_value(span, equivalences),
         (Subject::Event(event) | Subject::Nested(event), Column::Span) => event
             .span
             .map(|s| ColumnValue::String(Cow::Borrowed(&model.span(s).path))),
-        (Subject::Nested(event), Column::Field(name)) => match event.field(name) {
-            Some(value) => Some(field_value(value)),
-            None => inherited(model, event.span.map(|s| model.span(s)), name),
-        },
-        (Subject::Event(event) | Subject::Nested(event), column) => column.value(event, model),
+        // An equivalent field of the event's own is nearer than the strict
+        // name in a span it is inside.
+        (Subject::Nested(event), Column::Field(name)) => {
+            match equivalences.field(&event.fields, name) {
+                Some(value) => Some(field_value(value)),
+                None => inherited(model, event.span.map(|s| model.span(s)), name, equivalences),
+            }
+        }
+        (Subject::Event(event) | Subject::Nested(event), column) => {
+            column.value(event, model, equivalences)
+        }
     }
 }
 
@@ -489,9 +511,10 @@ fn inherited<'a>(
     model: &'a Model,
     mut span: Option<&'a Span>,
     name: &str,
+    equivalences: &Equivalences,
 ) -> Option<ColumnValue<'a>> {
     while let Some(s) = span {
-        if let Some(value) = s.field(name) {
+        if let Some(value) = equivalences.field(&s.fields, name) {
             return Some(field_value(value));
         }
         span = s.parent().map(|p| model.span(p));
@@ -626,6 +649,7 @@ mod tests {
             view: ViewMode::Events,
             histogram: false,
             squash: crate::session::Squash::default(),
+            equivalences: Default::default(),
         }
     }
 
@@ -870,6 +894,7 @@ mod tests {
             view: ViewMode::Events,
             histogram: false,
             squash: crate::session::Squash::default(),
+            equivalences: Default::default(),
         };
         let data = Cache::new().render(&model, &state);
         let DataKind::Table(table) = data.kind else {
@@ -927,6 +952,17 @@ mod tests {
         assert_eq!(filtered(&model, "!field(count)"), ["slow query"]);
         // And a field nothing carries is a column nothing has.
         assert!(filtered(&model, "field(nonesuch)").is_empty());
+    }
+
+    #[test]
+    fn a_field_column_is_filtered_by_an_equivalent_field_too() {
+        let model = Model::from_lines([COUNTED_3, COUNTED_10]);
+        let mut state = narrowed(Some("field(n) > 5"), None, &[]);
+        state
+            .equivalences
+            .add_pair("n".to_owned(), "count".to_owned())
+            .unwrap();
+        assert_eq!(messages(&model, &state), ["ten"]);
     }
 
     #[test]
@@ -1091,7 +1127,7 @@ mod tests {
     /// Where a search term is found in one event, as `(column, position)`.
     fn found(line: &str, term: &str) -> Vec<(Column, usize)> {
         let model = Model::from_lines([line]);
-        find_text(&model, &model.events()[0], term)
+        find_text(&model, &model.events()[0], term, &Equivalences::default())
             .into_iter()
             .map(|f| (f.column, f.position))
             .collect()

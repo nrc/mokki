@@ -15,6 +15,7 @@ use crate::{
         predicate::{Atom, Predicate},
     },
     data::{
+        equivalence::Equivalences,
         filter::{Filter, Found, filtered, shown, span_found, span_matches},
         json::Level,
         model::{Event, EventId, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
@@ -305,13 +306,21 @@ pub fn widest<'a>(rows: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<usize>
 /// than a table with no rows, since there is nothing yet to put headings over.
 fn render(model: &Model, state: &State) -> Data {
     let columns = shown_columns(state);
-    let filter = state.filter.as_ref().map(Filter::new);
+    let filter = state
+        .filter
+        .as_ref()
+        .map(|p| Filter::new(p, &state.equivalences));
     let filter = filter.as_ref();
     let kind = match &state.view {
         ViewMode::Events if state.histogram => {
             let events = shown_events(model, state, filter, false, model.events());
             let bins = bins(model, state, &columns, &events);
-            DataKind::Table(Arc::new(histogram(model, &bins, &events)))
+            DataKind::Table(Arc::new(histogram(
+                model,
+                &state.equivalences,
+                &bins,
+                &events,
+            )))
         }
         ViewMode::Events => DataKind::Table(Arc::new(table(
             model,
@@ -401,7 +410,10 @@ fn groups(
         .filter_map(|e| {
             let (searched, found) = filtered(model, e, false, state, filter)?;
             Some((
-                group_by.iter().map(|c| c.value(e, model)).collect(),
+                group_by
+                    .iter()
+                    .map(|c| c.value(e, model, &state.equivalences))
+                    .collect(),
                 e,
                 searched,
                 found,
@@ -465,7 +477,7 @@ fn groups(
                         .filter(|(_, searched, _)| *searched)
                         .map(|(e, ..)| *e)
                         .collect();
-                    histogram(model, bins, &members)
+                    histogram(model, &state.equivalences, bins, &members)
                 }
                 None => sorted_table(model, state, columns, members),
             };
@@ -636,14 +648,19 @@ impl Bins {
     /// it, in the order `group` puts groups in.
     ///
     /// Nothing for `time`, which is only shown for a span's time range.
-    fn count(&self, model: &Model, events: &[&Event]) -> Vec<(String, usize)> {
+    fn count(
+        &self,
+        model: &Model,
+        equivalences: &Equivalences,
+        events: &[&Event],
+    ) -> Vec<(String, usize)> {
         if self.column == Column::Time {
             return Vec::new();
         }
         let mut values: Vec<Option<ColumnValue>> = events
             .iter()
             .map(|e| {
-                let value = self.column.value(e, model);
+                let value = self.column.value(e, model, equivalences);
                 match &self.ranges {
                     Some(r) => value.map(|v| r.bucket(v)),
                     None => value,
@@ -668,14 +685,17 @@ fn bins(model: &Model, state: &State, columns: &[Column], events: &[&Event]) -> 
     columns
         .iter()
         .map(|column| {
-            let values: Vec<_> = events.iter().map(|e| column.value(e, model)).collect();
+            let values: Vec<_> = events
+                .iter()
+                .map(|e| column.value(e, model, &state.equivalences))
+                .collect();
             let mut bins = Bins {
                 column: column.clone(),
                 ranges: Ranges::new(column, values.iter()),
                 order: sort_order(state, column),
                 widths: (0, 0),
             };
-            for (value, count) in bins.count(model, events) {
+            for (value, count) in bins.count(model, &state.equivalences, events) {
                 bins.widths.0 = bins.widths.0.max(value.chars().count() + 1);
                 bins.widths.1 = bins.widths.1.max(count.to_string().len());
             }
@@ -687,12 +707,17 @@ fn bins(model: &Model, state: &State, columns: &[Column], events: &[&Event]) -> 
 /// `events` counted by each column's values: a column of `value: count`
 /// cells, the value to the left and the count to the right. Columns hold
 /// different numbers of values, so the shorter ones are blank at the foot.
-fn histogram(model: &Model, bins: &[Bins], events: &[&Event]) -> Table {
+fn histogram(
+    model: &Model,
+    equivalences: &Equivalences,
+    bins: &[Bins],
+    events: &[&Event],
+) -> Table {
     let columns: Vec<Vec<String>> = bins
         .iter()
         .map(|b| {
             let (value_width, count_width) = b.widths;
-            b.count(model, events)
+            b.count(model, equivalences, events)
                 .into_iter()
                 .map(|(value, count)| {
                     format!(
@@ -781,7 +806,7 @@ fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[C
         found: Vec::new(),
         name_found: Vec::new(),
         events: match (bins, &all) {
-            (Some(bins), Some(all)) => histogram(model, bins, all),
+            (Some(bins), Some(all)) => histogram(model, &state.equivalences, bins, all),
             _ => table(model, state, filter, columns, true, unspanned),
         },
         children,
@@ -846,7 +871,13 @@ fn span_nodes(
         .iter()
         .map(|&id| {
             let span = model.span(id);
-            (id, to_read.iter().map(|c| c.span_value(span)).collect())
+            (
+                id,
+                to_read
+                    .iter()
+                    .map(|c| c.span_value(span, &state.equivalences))
+                    .collect(),
+            )
         })
         .collect();
     spans.sort_by(|(_, a), (_, b)| compare_rows(a, b, &sort));
@@ -859,7 +890,7 @@ fn span_nodes(
                 Some(bins) => {
                     let events =
                         shown_events(model, state, filter, true, events_under(model, span));
-                    histogram(model, bins, &events)
+                    histogram(model, &state.equivalences, bins, &events)
                 }
                 None => table(
                     model,
@@ -974,7 +1005,10 @@ fn squashed_node(
     let (to_read, sort) = columns_to_read(columns, &state.sort);
     let sort_values = |node: &SpanNode| -> Vec<Option<ColumnValue>> {
         let span = model.span(node.spans[0]);
-        to_read.iter().map(|c| c.span_value(span)).collect()
+        to_read
+            .iter()
+            .map(|c| c.span_value(span, &state.equivalences))
+            .collect()
     };
     children.sort_by(|a, b| compare_rows(&sort_values(a), &sort_values(b), &sort));
     let children = squash_nodes(model, state, filter, columns, bins, children);
@@ -991,7 +1025,10 @@ fn squashed_node(
     let cells: Vec<(String, bool)> = columns
         .iter()
         .map(|c| {
-            let values: Vec<_> = spans.iter().map(|s| c.span_value(s)).collect();
+            let values: Vec<_> = spans
+                .iter()
+                .map(|s| c.span_value(s, &state.equivalences))
+                .collect();
             squashed_cell(c, &values.iter().collect::<Vec<_>>())
         })
         .collect();
@@ -1025,6 +1062,7 @@ fn squashed_node(
             let under = spans.iter().flat_map(|s| events_under(model, s));
             histogram(
                 model,
+                &state.equivalences,
                 bins,
                 &shown_events(model, state, filter, true, under),
             )
@@ -1258,7 +1296,10 @@ fn sorted_table<'a>(
     let mut rows: Vec<_> = events
         .into_iter()
         .map(|(e, searched, found)| {
-            let values: Vec<_> = to_read.iter().map(|c| c.value(e, model)).collect();
+            let values: Vec<_> = to_read
+                .iter()
+                .map(|c| c.value(e, model, &state.equivalences))
+                .collect();
             (values, searched, found, model.event_id(e))
         })
         .collect();
@@ -1482,7 +1523,12 @@ fn stringify_row(values: &[Option<ColumnValue>], columns: &[Column]) -> Vec<Stri
 ///
 /// [`filter`]: crate::data::filter
 impl Column {
-    pub(super) fn value<'a>(&self, event: &'a Event, model: &'a Model) -> Option<ColumnValue<'a>> {
+    pub(super) fn value<'a>(
+        &self,
+        event: &'a Event,
+        model: &'a Model,
+        equivalences: &Equivalences,
+    ) -> Option<ColumnValue<'a>> {
         match self {
             Column::Date | Column::Time => event.time.map(ColumnValue::Timestamp),
             Column::Message => event
@@ -1541,18 +1587,22 @@ impl Column {
             // Whatever the log line put under that name, as whichever kind of
             // value it turned out to be: a number compares and orders as one,
             // and everything else is read as the text it is drawn with.
-            Column::Field(name) => event.field(name).map(field_value),
+            Column::Field(name) => equivalences.field(&event.fields, name).map(field_value),
         }
     }
 
     /// A span's value for a column, where it has one of its own: its name,
     /// its fields, and the time of its first event for when it started --
     /// tracing's JSON records no opening, so that is as near as there is.
-    pub(super) fn span_value<'a>(&self, span: &'a Span) -> Option<ColumnValue<'a>> {
+    pub(super) fn span_value<'a>(
+        &self,
+        span: &'a Span,
+        equivalences: &Equivalences,
+    ) -> Option<ColumnValue<'a>> {
         match self {
             Column::Date | Column::Time => span.first_time().map(ColumnValue::Timestamp),
             Column::Span => Some(ColumnValue::String(Cow::Borrowed(&span.name))),
-            Column::Field(name) => span.field(name).map(field_value),
+            Column::Field(name) => equivalences.field(&span.fields, name).map(field_value),
             _ => None,
         }
     }
@@ -1665,6 +1715,7 @@ mod tests {
             view: ViewMode::Events,
             histogram: false,
             squash: crate::session::Squash::default(),
+            equivalences: Default::default(),
         };
         Cache::new().render(model, &state)
     }
@@ -1916,6 +1967,31 @@ mod tests {
     }
 
     #[test]
+    fn a_field_column_reads_and_sorts_by_an_equivalent_field() {
+        let model = Model::from_lines([
+            r#"{"fields":{"message":"a","user":"x","user_id":"y"}}"#,
+            r#"{"fields":{"message":"b","user_id":"w"}}"#,
+            r#"{"fields":{"message":"c","req.user":"z"}}"#,
+        ]);
+        let user = Column::Field("user".to_owned());
+        let mut state = State {
+            columns: vec![Column::Message, user.clone()],
+            sort: vec![(user, Order::Ascending)],
+            view: ViewMode::Events,
+            ..State::default()
+        };
+        state
+            .equivalences
+            .add_pair("user".to_owned(), "user_id".to_owned())
+            .unwrap();
+        state.equivalences.add_projection("req".to_owned()).unwrap();
+
+        // `a` has both spellings, and shows the strict one.
+        let data = Cache::new().render(&model, &state);
+        assert_eq!(data.table().rows, [["b", "w"], ["a", "x"], ["c", "z"]]);
+    }
+
+    #[test]
     fn a_field_is_drawn_as_whichever_kind_of_value_it_holds() {
         let model = Model::from_lines([FIELDS]);
         let data = rendered(
@@ -2146,6 +2222,7 @@ mod tests {
             squash: crate::session::Squash::default(),
             search: Some(term.to_owned()),
             search_context: 0,
+            equivalences: Default::default(),
         };
         Cache::new().render(model, &state)
     }

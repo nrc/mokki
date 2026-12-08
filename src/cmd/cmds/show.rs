@@ -147,6 +147,7 @@ mod tests {
                 spans: true,
                 unsquashed: Vec::new(),
             },
+            equivalences: Default::default(),
         }
     }
 

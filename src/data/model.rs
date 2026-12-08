@@ -247,12 +247,6 @@ impl Span {
         self.parent
     }
 
-    /// One of the span's own fields, by name; none at all where the
-    /// subscriber failed to render them.
-    pub(super) fn field(&self, name: &str) -> Option<&Value> {
-        field(&self.fields, name)
-    }
-
     /// The time of the earliest event in this span or in any span inside it,
     /// which is as near to when it opened as tracing's JSON records.
     pub(super) fn first_time(&self) -> Option<Timestamp> {

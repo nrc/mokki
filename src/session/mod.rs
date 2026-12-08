@@ -19,6 +19,7 @@ use crate::{
     },
     data::{
         display::Cache,
+        equivalence::Equivalences,
         json,
         model::{EventId, Model, SpanId},
     },
@@ -1227,6 +1228,8 @@ pub struct State {
     /// Which rows `squash` folds together where they are alike and next to
     /// each other.
     pub squash: Squash,
+    /// The field names `columns eq` and `columns pr` read as one field.
+    pub equivalences: Equivalences,
 }
 
 /// What `squash` folds together: events, spans, both or neither.
@@ -1317,6 +1320,7 @@ impl Default for State {
             view: ViewMode::default(),
             histogram: false,
             squash: Squash::default(),
+            equivalences: Equivalences::default(),
         }
     }
 }

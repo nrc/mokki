@@ -2,6 +2,7 @@
 //! screen draws: what the tool holds, as opposed to how it is asked about it.
 
 pub mod display;
+pub mod equivalence;
 pub mod filter;
 pub mod json;
 pub mod model;

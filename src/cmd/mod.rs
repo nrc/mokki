@@ -1150,7 +1150,10 @@ mod tests {
         // The alias once it is no longer a prefix of the name is finished as
         // itself, as `quit` is, and the finished alias moves on to arguments
         // rather than being spelled out as the name.
-        assert_eq!(completions("cols"), ["cols", "cols +", "cols -", "cols ("]);
+        assert_eq!(
+            completions("cols"),
+            ["cols", "cols +", "cols -", "cols (", "cols eq ", "cols pr "]
+        );
     }
 
     #[test]
