@@ -36,7 +36,7 @@ With no arguments, this command lists the names of all available fields. Using a
 
 `FILTER`: list only the fields whose names contain this text. If there is a `by` clause then a group whose span or event contains the filter is shown with all its fields. A group id can be used as a filter to show that specific group of fields. It must be unquoted and contain a dot, use `.0` for ids without a dot.
 
-Within the field listing panel, use up and down cursor keys to move through the list, and right or left to move into or out of a group. Use space or enter to add or remove a field or group to the main filter.
+Within the field listing panel, use up and down cursor keys to move through the list, and right or left to move into or out of a group. Use `space` or `enter` to add or remove a field or group to the main filter, and `+` (or `=`) or `-` to show or hide a field as a column.
 ",
             signature: "fields [by event|span]? [FILTER]?",
             historic: false,
@@ -322,6 +322,21 @@ impl FieldsSidebar {
         let line = filter_line(toggle(session.state.filter.clone(), &entry.fields));
         session.handle_input(&line, view);
     }
+
+    /// Show or hide, by `sign`, the field the keys are on as a column, run as
+    /// `columns` for the same reasons [`pick`](Self::pick) runs `filter`.
+    ///
+    /// Only an entry with a single field: a group's id is not kept here, and `columns`
+    /// cannot name a group of spans at all.
+    fn show_column(&self, sign: char, session: &mut Session, view: &dyn View) {
+        let Some(entry) = self.entry(self.place) else {
+            return;
+        };
+        if let [field] = &entry.fields[..] {
+            let line = format!("columns {sign}{}", Column::Field(field.clone()));
+            session.handle_input(&line, view);
+        }
+    }
 }
 
 impl SidebarController for FieldsSidebar {
@@ -439,6 +454,9 @@ impl SidebarController for FieldsSidebar {
                 inside: None,
             },
             (Key::Enter | Key::Char(' '), _) => return self.pick(session, view),
+            // `=` is `+` without the shift.
+            (Key::Char('+' | '='), _) => return self.show_column('+', session, view),
+            (Key::Char('-'), _) => return self.show_column('-', session, view),
             // Inside a group, within its fields, but stopping at either end
             // rather than wrapping round as up and down do. Otherwise from
             // entry to entry, as a tree does: by event, that is from group to
@@ -1804,6 +1822,37 @@ mod tests {
         press(&mut session, &view, &[Key::Down, Key::Enter]);
         assert_eq!(filter(&session), "");
         assert!(marked(&session).is_empty());
+    }
+
+    #[test]
+    fn plus_and_minus_show_and_hide_the_selected_field_as_a_column() {
+        let (mut session, view) = opened(model(), "fields");
+        let columns = State::default().columns;
+        press(&mut session, &view, &[Key::Char('+')]);
+        let count = Column::Field("count".to_owned());
+        assert_eq!(session.state.columns, [&columns[..], &[count]].concat());
+        let history = session.history();
+        assert_eq!(
+            history.input_into(history.entry_count()),
+            "columns +field(count)"
+        );
+        // Hiding one which is not shown is the same mistake as typing it,
+        // and leaves the columns alone.
+        press(&mut session, &view, &[Key::Down, Key::Char('-')]);
+        assert_eq!(session.state.columns.len(), columns.len() + 1);
+        press(&mut session, &view, &[Key::Up, Key::Char('-')]);
+        assert_eq!(session.state.columns, columns);
+        press(&mut session, &view, &[Key::Char('=')]);
+        assert_eq!(session.state.columns.len(), columns.len() + 1);
+    }
+
+    #[test]
+    fn plus_on_a_group_of_several_fields_does_nothing() {
+        // `columns` has no way to name a group of spans, and by event the
+        // group's id is not kept with the entry.
+        let (mut session, view) = opened(model(), "fields by event");
+        press(&mut session, &view, &[Key::Char('+')]);
+        assert_eq!(session.state.columns, State::default().columns);
     }
 
     #[test]

@@ -1033,9 +1033,13 @@ fn found_cells(found: Vec<Found>, columns: &[Column]) -> Vec<(usize, Range<usize
 /// order set by a column off to the side of the table -- or one which is not
 /// in it at all -- can still be read off the screen.
 fn heading(column: &Column, state: &State) -> String {
+    let name = match column {
+        Column::Field(name) => name.clone(),
+        column => column.to_string(),
+    };
     match state.sort.iter().find(|(c, _)| c == column) {
-        Some((_, order)) => format!("{column} {}", order.indicator()),
-        None => column.to_string(),
+        Some((_, order)) => format!("{name} {}", order.indicator()),
+        None => name,
     }
 }
 
@@ -1537,7 +1541,7 @@ mod tests {
     const FIELDS: &str = r#"{"level":"INFO","fields":{"message":"a","count":3,"ratio":1.5,"route":"/api","ok":null,"tags":["x","y"],"peer":{"host":"h","port":80}}}"#;
 
     #[test]
-    fn a_field_column_is_headed_and_drawn_as_it_was_asked_for() {
+    fn a_field_column_is_headed_by_the_field_s_name() {
         let model = Model::from_lines([FIELDS, MINIMAL]);
         let data = rendered(
             &model,
@@ -1549,12 +1553,7 @@ mod tests {
             &[],
         );
 
-        // The heading is the column as it was typed, since that is the only
-        // name it has.
-        assert_eq!(
-            data.headers,
-            ["field(count)", "field(route)", "field(nonesuch)"]
-        );
+        assert_eq!(data.headers, ["count", "route", "nonesuch"]);
         // A field no event carries is an empty cell, the way any other
         // column with nothing in it is.
         assert_eq!(data.table().rows, [["3", "/api", ""], ["", "", ""]]);

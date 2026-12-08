@@ -454,7 +454,7 @@ mod tests {
         let message = " ".repeat("message".len());
         assert_eq!(
             panel[0],
-            format!("span ▲{}{gap}message{gap}field(n)", blank("span ▲"))
+            format!("span ▲{}{gap}message{gap}n", blank("span ▲"))
         );
         assert_eq!(
             panel[1],
