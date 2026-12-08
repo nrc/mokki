@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(session.history().entry_count(), 1);
 
         session.history_prev(&Blind::default());
-        assert_eq!(session.state.view, ViewMode::Events);
+        assert_eq!(session.state.view, ViewMode::Spans);
     }
 
     #[test]

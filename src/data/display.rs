@@ -17,7 +17,7 @@ use crate::{
     data::{
         filter::{Filter, Found, filtered, shown, span_found, span_matches},
         json::Level,
-        model::{Event, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
+        model::{Event, EventId, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
     },
     session::{Order, State, ViewMode},
 };
@@ -245,6 +245,9 @@ pub struct Table {
     /// The widest cell in each column, in characters, so that the view can
     /// size its columns without measuring every cell on every frame.
     pub widths: Vec<usize>,
+    /// The event each row is, for a side bar which follows the selection.
+    /// None at all for a histogram, whose rows are no events.
+    pub ids: Vec<EventId>,
 }
 
 impl Table {
@@ -253,6 +256,7 @@ impl Table {
             widths: widest(&rows),
             rows,
             found,
+            ids: Vec::new(),
         }
     }
 }
@@ -979,26 +983,31 @@ fn sorted_table<'a>(
     events: impl IntoIterator<Item = (&'a Event, bool, Vec<Found>)>,
 ) -> Table {
     let (to_read, sort) = columns_to_read(columns, &state.sort);
-    let mut rows: Vec<(Vec<Option<ColumnValue>>, bool, Vec<Found>)> = events
+    let mut rows: Vec<_> = events
         .into_iter()
         .map(|(e, searched, found)| {
-            let values = to_read.iter().map(|c| c.value(e, model)).collect();
-            (values, searched, found)
+            let values: Vec<_> = to_read.iter().map(|c| c.value(e, model)).collect();
+            (values, searched, found, model.event_id(e))
         })
         .collect();
     rows.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &sort));
 
-    let searched: Vec<bool> = rows.iter().map(|(_, searched, _)| *searched).collect();
+    let searched: Vec<bool> = rows.iter().map(|(_, searched, ..)| *searched).collect();
+    let mut ids = Vec::new();
     let (rows, found) = rows
         .into_iter()
         .zip(in_context(&searched, state.search_context))
         .filter(|(_, kept)| *kept)
-        .map(|((values, _, found), _)| {
+        .map(|((values, _, found, id), _)| {
+            ids.push(id);
             (stringify_row(values, columns), found_cells(found, columns))
         })
         .unzip();
 
-    Table::new(rows, found)
+    Table {
+        ids,
+        ..Table::new(rows, found)
+    }
 }
 
 /// Which rows are kept: those the search keeps, and those within `context`
@@ -1716,7 +1725,10 @@ mod tests {
     #[test]
     fn a_rendering_is_kept_under_the_hash_of_what_it_was_made_from() {
         let model = Model::from_lines([FIRST_READ, SECOND_READ]);
-        let state = State::default();
+        let state = State {
+            view: ViewMode::Events,
+            ..State::default()
+        };
         let mut cache = Cache::new();
         let rendered = cache.render(&model, &state);
 
@@ -1830,6 +1842,7 @@ mod tests {
                 sort: vec![(Column::Message, Order::Ascending)],
                 highlight: Some("cde".to_owned()),
                 search: search.map(str::to_owned),
+                view: ViewMode::Events,
                 ..State::default()
             };
             Cache::new().render(&model, &state)
@@ -1863,6 +1876,7 @@ mod tests {
             sort: vec![(Column::Message, Order::Ascending)],
             search: Some(term.to_owned()),
             search_context: context,
+            view: ViewMode::Events,
             ..State::default()
         };
         column(&Cache::new().render(&Model::from_lines(lines), &state))
@@ -2406,6 +2420,7 @@ mod tests {
         let state = State {
             columns: vec![Column::Message],
             filter: Some(Predicate::parse(&args, &Model::new()).unwrap()),
+            view: ViewMode::Events,
             ..State::default()
         };
         let data = Cache::new().render(&fielded(), &state);
@@ -2828,6 +2843,7 @@ mod tests {
             &model,
             State {
                 columns: vec![Column::Time, Column::Level, Column::Message],
+                view: ViewMode::Events,
                 ..State::default()
             },
         );
@@ -2853,6 +2869,7 @@ mod tests {
             &Model::from_lines(lines),
             State {
                 columns: vec![Column::Field("count".to_owned())],
+                view: ViewMode::Events,
                 ..State::default()
             },
         );

@@ -13,7 +13,7 @@ use crate::{
         model::{SPAN_SEPARATOR, SpanId},
     },
     session::{
-        Scroll,
+        Current, Scroll,
         tree::{self, Fold, and_above},
     },
 };
@@ -199,6 +199,17 @@ impl SpanNav {
     /// Whether the root is at the top of the tree; see [`SpanNav::rooted`].
     fn shows_root(&self, tree: &Tree) -> bool {
         self.rooted && tree.window.is_none()
+    }
+
+    /// The span or event selected: neither on the root, which is no span of
+    /// the model's, nor on a histogram's row, which is no event.
+    pub(super) fn current(&self, tree: &Tree) -> Option<Current> {
+        let lines = self.lines(tree);
+        let line = lines.get(self.selected(&lines))?;
+        match line.event {
+            Some(i) => line.node.events.ids.get(i).copied().map(Current::Event),
+            None => line.node.id.map(Current::Span),
+        }
     }
 
     /// The index into `lines` of the selected one.
@@ -638,7 +649,7 @@ mod tests {
         cmd::{Column, args::parse_args},
         data::{
             display::{Cache, DataKind},
-            model::Model,
+            model::{EventId, Model},
         },
         session::{State, ViewMode},
     };
@@ -696,6 +707,26 @@ mod tests {
     fn selected(nav: &SpanNav, tree: &Tree) -> String {
         let lines = nav.lines(tree);
         lines[nav.selected(&lines)].node.name.clone()
+    }
+
+    #[test]
+    fn the_current_span_or_event_is_the_selected_line() {
+        let tree = filtered(&[&["a"], &["a"]], None);
+        let mut nav = SpanNav::default();
+        assert_eq!(
+            nav.current(&tree),
+            Some(Current::Span(SpanId::from_index(0)))
+        );
+        nav.expand(&tree, false, false);
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            nav.step(&tree, Scroll::Down, 1);
+            events.push(nav.current(&tree));
+        }
+        assert_eq!(
+            events,
+            [0, 1].map(|i| Some(Current::Event(EventId::from_index(i))))
+        );
     }
 
     /// Move the selection down to the span named `name`.

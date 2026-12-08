@@ -1129,8 +1129,11 @@ serve |> request [request.1]
             let (mut session, view) = opened("navigate spans");
             down(&mut session, &view, 2);
             session.press_key(Key::Enter, &view);
-            let DataKind::Table(table) = Cache::new().render(&session.model, &session.state).kind
-            else {
+            let state = crate::session::State {
+                view: crate::session::ViewMode::Events,
+                ..session.state.clone()
+            };
+            let DataKind::Table(table) = Cache::new().render(&session.model, &state).kind else {
                 panic!("not a table");
             };
             assert_eq!(table.rows.len(), 2);
@@ -1185,7 +1188,11 @@ serve |> request [request.1]
         /// The messages of the events the filter keeps.
         fn shown(session: &Session) -> Vec<String> {
             use crate::data::display::{Cache, DataKind};
-            let data = Cache::new().render(&session.model, &session.state);
+            let state = crate::session::State {
+                view: crate::session::ViewMode::Events,
+                ..session.state.clone()
+            };
+            let data = Cache::new().render(&session.model, &state);
             let DataKind::Table(table) = data.kind else {
                 panic!("not a table");
             };

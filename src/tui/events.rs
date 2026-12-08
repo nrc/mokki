@@ -149,7 +149,8 @@ impl Tui {
     /// and its events, and left steps it back, with shift the spans inside
     /// it as well -- and they move the window, past the deepest level or back
     /// up from the top. Tab is right for every span on show with the same
-    /// name, and shift-tab is shift-right for them.
+    /// name, and shift-tab is shift-right for them. `f` lists the fields of
+    /// what is selected.
     fn tree_key(&mut self, key: KeyEvent, tree: &display::Tree) {
         let all = key.modifiers.contains(KeyModifiers::SHIFT);
         self.spans_moved = Some(SpansMoved::Tree);
@@ -160,6 +161,15 @@ impl Tui {
             KeyCode::Right => shift = self.span_nav.expand(tree, all, false),
             KeyCode::Tab => shift = self.span_nav.expand(tree, false, true),
             KeyCode::BackTab => shift = self.span_nav.expand(tree, true, true),
+            // The focus stays here, so the arrows keep moving the selection
+            // the side bar follows: the opening is taken before the view sees
+            // it, which typing the line does not do.
+            KeyCode::Char('f') => {
+                let mut session = self.session();
+                session.handle_input("fields by current", self);
+                session.take_sidebar_opened();
+                return;
+            }
             _ => {
                 if let Some(by) = scroll_of(key) {
                     self.span_nav.step(tree, by, page)
@@ -250,6 +260,19 @@ impl Tui {
         }
 
         self.sync_spans(new_sidebar);
+        self.sync_current();
+    }
+
+    /// Hand a side bar which follows the spans view's selection what is
+    /// selected now: nothing, unless the main panel shows the spans view.
+    fn sync_current(&mut self) {
+        let current = self
+            .shown_tree()
+            .and_then(|tree| self.span_nav.current(&tree));
+        let mut session = self.session();
+        if session.set_sidebar_current(current, self) {
+            self.invalidate(session.view_state());
+        }
     }
 
     /// Keep the spans view's tree and a side bar of spans in step while both
@@ -1107,6 +1130,22 @@ mod tests {
         tui.handle_event(press(KeyCode::BackTab));
         assert_eq!(main_panel(&tui, 60, 30)[4], "└─ b (1) ▸  07:04:38.000001");
         assert_eq!(tui.focus, Focus::Main);
+    }
+    #[test]
+    fn f_in_the_spans_view_lists_the_fields_of_the_selected_span() {
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"m"},"spans":[{"name":"a","id":1}]}"#,
+        ]);
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view spans"]);
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Char('f')));
+        assert_eq!(session.lock().unwrap().sidebar_text(), "a\n   id");
+        assert_eq!(tui.focus, Focus::Main);
+        // Typed, the line moves the focus to the side bar as any list does.
+        run_lines(&mut tui, &["fields by current"]);
+        assert_eq!(tui.focus, Focus::Side);
     }
     #[test]
     fn right_opens_a_span_to_its_events_under_its_row() {

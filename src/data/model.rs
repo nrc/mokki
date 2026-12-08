@@ -367,11 +367,11 @@ impl Value {
 macro_rules! id_index {
     ($($ty:ident),*) => {$(
         impl $ty {
-            fn from_index(index: usize) -> $ty {
+            pub(crate) fn from_index(index: usize) -> $ty {
                 $ty(NonZeroUsize::new(index + 1).expect("index + 1 is never zero"))
             }
 
-            fn index(self) -> usize {
+            pub(crate) fn index(self) -> usize {
                 self.0.get() - 1
             }
         }
@@ -422,6 +422,29 @@ impl Model {
 
     pub(super) fn event(&self, id: EventId) -> &Event {
         &self.events[id.index()]
+    }
+
+    /// The id of an event borrowed from [`Model::events`].
+    pub(super) fn event_id(&self, event: &Event) -> EventId {
+        let index = self.events.element_offset(event);
+        EventId::from_index(index.expect("an event of this model"))
+    }
+
+    /// The names of the fields an event carries, message and all, in
+    /// alphabetical order, as its [`EventKind`] has them.
+    pub fn event_field_names(&self, id: EventId) -> Vec<&str> {
+        let mut names: Vec<&str> = match &self.event(id).fields {
+            Ok(fields) => fields.iter().map(|(name, _)| name.as_str()).collect(),
+            Err(_) => Vec::new(),
+        };
+        names.sort_unstable();
+        names
+    }
+
+    /// An event's message, if it has one which is a string, as its
+    /// [`EventKind`] has it.
+    pub fn event_message(&self, id: EventId) -> Option<&str> {
+        self.event(id).message()
     }
 
     /// The spans no other span encloses, in the order they started; see

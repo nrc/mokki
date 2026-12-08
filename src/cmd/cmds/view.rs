@@ -166,7 +166,8 @@ mod tests {
         // Context is counted in rows of the view's tables, so what suits the
         // events view is far too much for a span's. Grouping, in and out, is
         // the events view throughout.
-        let mut session = exec_args(&Command::search(), "x w 3").unwrap();
+        let mut session = exec_args(&Command::view(), "events").unwrap();
+        exec(&mut session, &Command::search(), "x w 3").unwrap();
         exec(&mut session, &Command::view(), "events").unwrap();
         exec(&mut session, &Command::group(), "level").unwrap();
         exec(&mut session, &Command::view(), "events").unwrap();
@@ -252,22 +253,22 @@ mod tests {
 
     #[test]
     fn show_and_reset_read_the_mode() {
-        let mut session = exec_args(&Command::view(), "spans").unwrap();
+        let mut session = exec_args(&Command::view(), "events").unwrap();
         session.handle_input("show view", &Blind::default());
-        assert_eq!(session.view_state.status.message(), "View: spans");
+        assert_eq!(session.view_state.status.message(), "View: events");
 
         session.handle_input("reset view", &Blind::default());
-        assert_eq!(session.state.view, ViewMode::Events);
+        assert_eq!(session.state.view, ViewMode::Spans);
     }
 
     #[test]
     fn view_is_a_frame_in_the_history() {
         let mut session = crate::cmd::cmds::session();
-        session.handle_input("view spans", &Blind::default());
+        session.handle_input("view events", &Blind::default());
         assert_eq!(session.history().entry_count(), 1);
 
         session.history_prev(&Blind::default());
-        assert_eq!(session.state.view, ViewMode::Events);
+        assert_eq!(session.state.view, ViewMode::Spans);
     }
 
     #[test]

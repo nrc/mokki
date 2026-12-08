@@ -15,8 +15,8 @@ use crate::{
     data::model::Model,
     input::InputSource,
     session::{
-        Completion, History, Key, KeyPress, Scroll, Selection, Session, SidebarController,
-        SidebarOverflow, State, View, tree,
+        Completion, Current, History, Key, KeyPress, Scroll, Selection, Session, SidebarController,
+        SidebarOverflow, State, View, joined, tree,
     },
 };
 
@@ -33,12 +33,13 @@ With no arguments, this command lists the names of all available fields. Using a
 
 `by event`: groups fields by the events which have those fields. The id of an event is highlighted.
 `by span`: groups fields by spans.
+`by current`: shows the fields of the currently selected span or event. Shortcut: `f` in the spans view.
 
 `FILTER`: list only the fields whose names contain this text. If there is a `by` clause then a group whose span or event contains the filter is shown with all its fields. A group id can be used as a filter to show that specific group of fields. It must be unquoted and contain a dot, use `.0` for ids without a dot.
 
-Within the field listing panel, use up and down cursor keys to move through the list, and right or left to move into or out of a group. Use `space` or `enter` to add or remove a field or group to the main filter, and `+` (or `=`) or `-` to show or hide a field as a column.
+Within the field listing panel, use up and down cursor keys to move through the list, and right or left to move into or out of a group. Use `space` or `enter` to add or remove a field or group to the main filter, and `+` (or `=`) or `-` to show or hide a field (or group of fields) as columns.
 ",
-            signature: "fields [by event|span]? [FILTER]?",
+            signature: "fields [by event|span|current] [FILTER]",
             historic: false,
             state: None,
             shorthand: Shorthand::Abbrev,
@@ -55,6 +56,8 @@ enum By {
     All,
     Event,
     Span,
+    /// The group of the span or event the spans view has selected.
+    Current,
 }
 
 /// The word which starts `by event` or `by span`, which has to be typed
@@ -64,6 +67,7 @@ const BY: &str = "by";
 /// The words after [`BY`], which any prefix of will do for.
 const EVENT: &str = "event";
 const SPAN: &str = "span";
+const CURRENT: &str = "current";
 
 /// Whether `word` is `whole` shortened, or in the plural: `by spans` reads
 /// as naturally as `by span`.
@@ -77,6 +81,7 @@ fn by_word(word: &str) -> Option<By> {
     match word {
         _ if spells(EVENT, word) => Some(By::Event),
         _ if spells(SPAN, word) => Some(By::Span),
+        _ if spells(CURRENT, word) => Some(By::Current),
         _ => None,
     }
 }
@@ -95,7 +100,8 @@ fn complete_arg(
     // `event` would take a letter away.
     if let Some(typed) = arg.and_then(ParsedArg::unquoted)
         && before.last().and_then(ParsedArg::unquoted) == Some(BY)
-        && let words @ Completion::Suggestions(_) = complete_word(Some(typed), [EVENT, SPAN])
+        && let words @ Completion::Suggestions(_) =
+            complete_word(Some(typed), [EVENT, SPAN, CURRENT])
     {
         return words;
     }
@@ -124,14 +130,14 @@ fn parse_args(args: &[ParsedArg]) -> Result<(By, Option<&ParsedArg>), UserError>
                 }
                 [other, ..] => {
                     return Err(other.error(format!(
-                        "Expected `{EVENT}` or `{SPAN}` after `{BY}`: found {other}"
+                        "Expected `{EVENT}`, `{SPAN}` or `{CURRENT}` after `{BY}`: found {other}"
                     )));
                 }
                 // Pointed at the `by`, since the word it wants was never
                 // typed.
                 [] => {
                     return Err(arg.error(format!(
-                        "Expected `{EVENT}` or `{SPAN}` after `{BY}`: found the end of the arguments"
+                        "Expected `{EVENT}`, `{SPAN}` or `{CURRENT}` after `{BY}`: found the end of the arguments"
                     )));
                 }
             }
@@ -228,6 +234,8 @@ impl std::fmt::Display for Filter {
 struct FieldsSidebar {
     by: By,
     filter: Filter,
+    /// By current, what the spans view has selected.
+    current: Option<Current>,
     listing: Listing,
     /// The fields in the filter on the screen, as of the last refresh; see
     /// [`filtered`].
@@ -255,6 +263,7 @@ impl FieldsSidebar {
             listing: Listing::default(),
             by,
             filter,
+            current: None,
             filtered: Vec::new(),
             place: Place::default(),
             placed: None,
@@ -326,16 +335,41 @@ impl FieldsSidebar {
     /// Show or hide, by `sign`, the field the keys are on as a column, run as
     /// `columns` for the same reasons [`pick`](Self::pick) runs `filter`.
     ///
-    /// Only an entry with a single field: a group's id is not kept here, and `columns`
-    /// cannot name a group of spans at all.
+    /// A group's fields are set as the whole of the columns, since a group's
+    /// id is not kept here and `columns` cannot name a group of spans at all.
+    /// A group which would change nothing runs nothing.
     fn show_column(&self, sign: char, session: &mut Session, view: &dyn View) {
         let Some(entry) = self.entry(self.place) else {
             return;
         };
-        if let [field] = &entry.fields[..] {
-            let line = format!("columns {sign}{}", Column::Field(field.clone()));
-            session.handle_input(&line, view);
-        }
+        let line = match &entry.fields[..] {
+            [] => return,
+            [field] => format!("columns {sign}{}", Column::Field(field.clone())),
+            fields => {
+                let shown = &session.state.columns;
+                let fields = fields.iter().map(|f| Column::Field(f.clone()));
+                let columns: Vec<Column> = match sign {
+                    '+' => shown
+                        .iter()
+                        .cloned()
+                        .chain(fields.filter(|f| !shown.contains(f)))
+                        .collect(),
+                    _ => {
+                        let fields: Vec<Column> = fields.collect();
+                        shown
+                            .iter()
+                            .filter(|c| !fields.contains(c))
+                            .cloned()
+                            .collect()
+                    }
+                };
+                if columns == *shown {
+                    return;
+                }
+                format!("columns ({})", joined(&columns, ", "))
+            }
+        };
+        session.handle_input(&line, view);
     }
 }
 
@@ -346,6 +380,10 @@ impl SidebarController for FieldsSidebar {
 
     fn title(&self) -> String {
         match (self.by, &self.filter) {
+            (By::Current, Filter::None) => "Fields of selected".to_owned(),
+            (By::Current, filter @ Filter::Text(_)) => {
+                format!("Fields of selected >> `{filter}`")
+            }
             (By::All, Filter::None) => "Fields".to_owned(),
             (By::Event, Filter::None) => "Fields by event".to_owned(),
             (By::Span, Filter::None) => "Fields by span".to_owned(),
@@ -360,9 +398,12 @@ impl SidebarController for FieldsSidebar {
         if !self.listing.lines.is_empty() {
             return self.listing.lines.join("\n");
         }
+        if self.by == By::Current && self.current.is_none() {
+            return "Nothing selected: select a span or an event in the spans view.".to_owned();
+        }
         match (self.by, &self.filter) {
             (_, Filter::None) => "No fields.".to_owned(),
-            (By::All, filter) => format!("No fields containing `{filter}`."),
+            (By::All | By::Current, filter) => format!("No fields containing `{filter}`."),
             (By::Event, filter @ Filter::Text(_)) => {
                 format!("No fields or messages containing `{filter}`.")
             }
@@ -389,9 +430,15 @@ impl SidebarController for FieldsSidebar {
         shown: &State,
         view: &dyn View,
     ) {
-        self.listing = listing(model, self.by, &self.filter);
+        self.listing = listing(model, self.by, &self.filter, self.current);
         self.filtered = shown.filter.as_ref().map(filtered).unwrap_or_default();
         self.settle(view);
+    }
+
+    fn set_current(&mut self, current: Option<Current>) -> bool {
+        let changed = self.by == By::Current && self.current != current;
+        self.current = current;
+        changed
     }
 
     /// One field or label to a line, so a long one is cut short rather than
@@ -869,11 +916,25 @@ impl Pickable {
     }
 }
 
-fn listing(model: &Model, by: By, filter: &Filter) -> Listing {
-    match by {
-        By::All => flat(model, filter),
-        By::Event => grouped(model, filter),
-        By::Span => spanned(model, filter),
+fn listing(model: &Model, by: By, filter: &Filter, current: Option<Current>) -> Listing {
+    match (by, current) {
+        (By::All, _) => flat(model, filter),
+        (By::Event, _) => grouped(groups(model), filter),
+        (By::Span, _) => spanned(model, filter),
+        (By::Current, None) => Listing::default(),
+        (By::Current, Some(Current::Event(id))) => {
+            let names = model.event_field_names(id);
+            let message = model.event_message(id);
+            let group = groups(model)
+                .into_iter()
+                .find(|g| g.fields.iter().eq(&names))
+                .map(|g| Group {
+                    aliases: alone(&g.aliases, message),
+                    ..g
+                });
+            grouped(group, filter)
+        }
+        (By::Current, Some(Current::Span(id))) => span_alone(model, filter, id.index()),
     }
 }
 
@@ -902,9 +963,9 @@ fn flat(model: &Model, filter: &Filter) -> Listing {
 /// A group is left out when none of its fields hold a filter of text and its
 /// label does not either; when its label does, all its fields are listed.
 /// Picking a group picks all its fields, whether or not the filter lists them.
-fn grouped(model: &Model, filter: &Filter) -> Listing {
+fn grouped<'a>(groups: impl IntoIterator<Item = Group<'a>>, filter: &Filter) -> Listing {
     let mut listing = Listing::default();
-    for group in groups(model) {
+    for group in groups {
         // A group whose events carry nothing but a message has no fields to
         // list, but is still listed when it is looked for, by its label.
         let names = group.fields.iter().map(String::as_str);
@@ -962,6 +1023,8 @@ struct SpanGroup<'a> {
     fields: Vec<&'a str>,
     aliases: Vec<Alias<'a>>,
     children: Vec<SpanGroup<'a>>,
+    /// The spans in it, by index.
+    members: Vec<usize>,
 }
 
 /// The groups of `fields by span`, as a tree: each level ordered by the first
@@ -1018,6 +1081,7 @@ fn gather<'a>(
                 fields: fields.to_vec(),
                 aliases: aliases(names.into_iter().map(Some)),
                 children: gather(spans, children, inside.collect()),
+                members,
             }
         })
         .collect()
@@ -1044,10 +1108,62 @@ fn every_alias<'b, 'a>(groups: &'b mut [SpanGroup<'a>]) -> Vec<&'b mut Alias<'a>
 /// them.
 fn spanned(model: &Model, filter: &Filter) -> Listing {
     let mut listing = Listing::default();
-    for group in span_groups(model).iter().filter_map(|g| drawn(g, filter)) {
+    let groups = span_groups(model);
+    for group in groups.iter().filter_map(|g| drawn(g, filter)) {
         draw(&mut listing, &group, "", "", false, &[]);
     }
     listing
+}
+
+/// The group of the span at `index` as `fields by span` draws it, but alone:
+/// none of the groups it is inside, nor those inside it, and labelled by the
+/// span's name only.
+fn span_alone(model: &Model, filter: &Filter, index: usize) -> Listing {
+    fn find<'g, 'a>(groups: &'g [SpanGroup<'a>], index: usize) -> Option<&'g SpanGroup<'a>> {
+        groups.iter().find_map(|g| {
+            if g.members.contains(&index) {
+                Some(g)
+            } else {
+                find(&g.children, index)
+            }
+        })
+    }
+
+    let mut listing = Listing::default();
+    let groups = span_groups(model);
+    let name = model.span_fields().nth(index).map(|(_, name, _)| name);
+    if let Some(found) = find(&groups, index) {
+        let group = SpanGroup {
+            fields: found.fields.clone(),
+            aliases: alone(&found.aliases, name),
+            children: Vec::new(),
+            members: Vec::new(),
+        };
+        if let Some(listed) = span_kept(&group, filter) {
+            let drawn = Drawn {
+                group: &group,
+                listed,
+                inside: Vec::new(),
+            };
+            draw(&mut listing, &drawn, "", "", false, &[]);
+        }
+    }
+    listing
+}
+
+/// The alias of `aliases` which `message`, or a span's name, gives its group,
+/// labelled by that message alone rather than by the others which share its
+/// fields: by current, only the one selected is of interest.
+fn alone<'a>(aliases: &[Alias<'a>], message: Option<&'a str>) -> Vec<Alias<'a>> {
+    aliases
+        .iter()
+        .filter(|a| a.messages.contains(&message))
+        .map(|a| Alias {
+            id: a.id,
+            number: a.number,
+            messages: vec![message],
+        })
+        .collect()
 }
 
 /// The fields of `group` the filter lists, if it lists the group for its own
@@ -1177,6 +1293,7 @@ mod tests {
     use super::*;
     use crate::{
         cmd::cmds::{exec, grouped_model},
+        data::model::{EventId, SpanId},
         input::InputSource,
         session::Blind,
     };
@@ -1565,7 +1682,7 @@ mod tests {
         };
         assert_eq!(
             error.message(),
-            "Expected `event` or `span` after `by`: found atomic argument: `event`"
+            "Expected `event`, `span` or `current` after `by`: found atomic argument: `event`"
         );
     }
 
@@ -1576,7 +1693,7 @@ mod tests {
         };
         assert_eq!(
             error.message(),
-            "Expected `event` or `span` after `by`: found atomic argument: `message`"
+            "Expected `event`, `span` or `current` after `by`: found atomic argument: `message`"
         );
         // Alone, too, before or after a filter: unquoted, it is only ever the
         // start of `by event`.
@@ -1586,7 +1703,7 @@ mod tests {
             };
             assert_eq!(
                 error.message(),
-                "Expected `event` or `span` after `by`: found the end of the arguments",
+                "Expected `event`, `span` or `current` after `by`: found the end of the arguments",
                 "{args}"
             );
         }
@@ -1847,12 +1964,37 @@ mod tests {
     }
 
     #[test]
-    fn plus_on_a_group_of_several_fields_does_nothing() {
-        // `columns` has no way to name a group of spans, and by event the
-        // group's id is not kept with the entry.
+    fn plus_and_minus_on_a_group_show_and_hide_all_its_fields_as_columns() {
         let (mut session, view) = opened(model(), "fields by event");
+        let columns = State::default().columns;
+        let field = |name: &str| Column::Field(name.to_owned());
+        // `count` already shown is left where it is rather than added twice.
+        session.handle_input("columns +field(count)", &view);
         press(&mut session, &view, &[Key::Char('+')]);
-        assert_eq!(session.state.columns, State::default().columns);
+        assert_eq!(
+            session.state.columns,
+            [&columns[..], &[field("count"), field("route")]].concat()
+        );
+        // One line, so one frame in the history.
+        let history = session.history();
+        assert!(
+            history
+                .input_into(history.entry_count())
+                .starts_with("columns (")
+        );
+        // A group none of whose fields are missing changes nothing, and runs
+        // nothing, rather than putting a frame in the history which does
+        // nothing.
+        let frames = session.history().entry_count();
+        press(&mut session, &view, &[Key::Char('+')]);
+        assert_eq!(session.history().entry_count(), frames);
+        // Minus hides only the fields shown, leaving the rest of the columns.
+        session.handle_input("columns +field(elapsed_ms)", &view);
+        press(&mut session, &view, &[Key::Char('-')]);
+        assert_eq!(
+            session.state.columns,
+            [&columns[..], &[field("elapsed_ms")]].concat()
+        );
     }
 
     #[test]
@@ -2160,7 +2302,7 @@ mod tests {
         };
         assert_eq!(
             error.message(),
-            "Expected `event` or `span` after `by`: found atomic argument: `spanss`"
+            "Expected `event`, `span` or `current` after `by`: found atomic argument: `spanss`"
         );
     }
 
@@ -2345,5 +2487,61 @@ mod tests {
             offered("by spans"),
             Completion::Suggestions(vec!["span ".to_owned()])
         );
+    }
+
+    #[test]
+    fn by_current_with_nothing_selected_says_where_to_select_something() {
+        // Which is what it shows outside the spans view, the only one with a
+        // selection.
+        assert_eq!(
+            listed(model(), "by current"),
+            (
+                "Fields of selected".to_owned(),
+                "Nothing selected: select a span or an event in the spans view.".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn by_current_lists_the_group_of_the_selected_event_under_its_message_alone() {
+        let (mut session, view) = opened(kinds(), "fields by current");
+        assert!(session.set_sidebar_current(Some(Current::Event(EventId::from_index(0))), &view));
+        // Not `b`, which shares the fields: a group of events carrying only
+        // a message would otherwise list every message of the kind.
+        assert_eq!(session.sidebar_text(), "a [a.1]\n  count\n  route");
+        // An event whose message is no string shares the group of `a` with
+        // other fields, under its own label.
+        assert!(session.set_sidebar_current(Some(Current::Event(EventId::from_index(5))), &view));
+        assert_eq!(session.sidebar_text(), "<no message> [.1]\n  elapsed_ms");
+        // The same selection again changes nothing, so the view need not be
+        // told.
+        assert!(!session.set_sidebar_current(Some(Current::Event(EventId::from_index(5))), &view));
+        assert!(session.set_sidebar_current(None, &view));
+        assert!(session.sidebar_text().starts_with("Nothing selected"));
+    }
+
+    #[test]
+    fn by_current_lists_the_group_of_the_selected_span_alone() {
+        // The second span read is the `handler` inside the first `request`:
+        // its group is drawn as by span draws it, with its id, but without
+        // the group it is inside.
+        let (mut session, view) = opened(spans(), "fields by current");
+        session.set_sidebar_current(Some(Current::Span(SpanId::from_index(1))), &view);
+        assert_eq!(session.sidebar_text(), "handler [hand.1]\n   route");
+        // `startup` and `boot` carry no fields, so they are one
+        // group, but only the name of the one selected is shown.
+        session.set_sidebar_current(Some(Current::Span(SpanId::from_index(5))), &view);
+        assert_eq!(session.sidebar_text(), "startup");
+        // A filter still applies.
+        let (mut session, view) = opened(spans(), "fields by current nonesuch");
+        session.set_sidebar_current(Some(Current::Span(SpanId::from_index(1))), &view);
+        assert_eq!(session.sidebar_text(), "No fields containing `nonesuch`.");
+    }
+
+    #[test]
+    fn only_by_current_follows_the_selection() {
+        let (mut session, view) = opened(spans(), "fields by span");
+        assert!(!session.set_sidebar_current(Some(Current::Span(SpanId::from_index(1))), &view));
+        assert_eq!(session.sidebar_text(), SPANS.join("\n"));
     }
 }

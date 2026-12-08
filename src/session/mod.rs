@@ -17,7 +17,11 @@ use crate::{
         predicate::Predicate,
         quote,
     },
-    data::{display::Cache, json, model::Model},
+    data::{
+        display::Cache,
+        json,
+        model::{EventId, Model, SpanId},
+    },
     input::{CommandInput, FileInput, Input, InputSource, Output, Watcher},
     session::{
         history::Snapshot,
@@ -394,6 +398,20 @@ impl Session {
         if let Some(side_bar) = self.view_state.side_bar.as_mut() {
             side_bar.set_span_fold(fold, view);
         }
+    }
+
+    /// Have the side bar follow what the spans view has selected; see
+    /// [`SidebarController::set_current`]. Whether its text changed.
+    pub fn set_sidebar_current(&mut self, current: Option<Current>, view: &dyn View) -> bool {
+        let changed = self
+            .view_state
+            .side_bar
+            .as_mut()
+            .is_some_and(|side_bar| side_bar.set_current(current));
+        if changed {
+            self.refresh_sidebar(view);
+        }
+        changed
     }
 
     /// Whether a side bar is shown, for tests in other modules.
@@ -1261,7 +1279,7 @@ impl Default for State {
             search: None,
             search_context: 0,
             highlight: None,
-            view: ViewMode::Events,
+            view: ViewMode::default(),
             histogram: false,
         }
     }
@@ -1271,8 +1289,8 @@ impl Default for State {
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum ViewMode {
-    #[default]
     Events,
+    #[default]
     Spans,
     /// The columns events are grouped by, set by `group`: one column, or the
     /// fields a `group(ID)` stands for. Never empty: ungrouped is `Events`.
@@ -1335,6 +1353,13 @@ const DEFAULT_SORT_COLUMNS: [(Column, Order); 2] = [
     (Column::Time, Order::Ascending),
     (Column::Span, Order::Ascending),
 ];
+
+/// What the spans view has selected, for a side bar which follows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Current {
+    Span(SpanId),
+    Event(EventId),
+}
 
 /// The contents of the side bar, and what typing does while it is shown.
 ///
@@ -1440,6 +1465,13 @@ pub trait SidebarController: Send {
     /// spans; nothing for any other.
     fn set_span_fold(&mut self, _fold: &tree::Fold, _view: &dyn View) {}
 
+    /// Follow what the spans view has selected, and say whether that changes
+    /// what the side bar shows; nothing for a side bar which does not follow
+    /// it.
+    fn set_current(&mut self, _current: Option<Current>) -> bool {
+        false
+    }
+
     fn title(&self) -> String;
     fn display(&self) -> String;
     /// Handle a key pressed while the side bar has the focus, which is every
@@ -1530,10 +1562,12 @@ mod tests {
         )
     }
 
-    /// The rows the main panel would draw for a session.
+    /// The rows the main panel would draw for a session: in the spans view,
+    /// everything under the root, whose own row is no event.
     fn rows(session: &Session) -> usize {
         match &session.view_state.content.kind {
             display::DataKind::Table(table) => table.rows.len(),
+            display::DataKind::Tree(tree) => tree.root.rows().count() - 1,
             _ => 0,
         }
     }
@@ -1974,11 +2008,7 @@ mod tests {
         // The events are still there, which is what the panel is drawn from:
         // clearing is about what the session was asked to show, not about what
         // it has read.
-        let rows = match &session.view_state.content.kind {
-            display::DataKind::Table(table) => table.rows.len(),
-            _ => 0,
-        };
-        assert_eq!(rows, 2);
+        assert_eq!(rows(&session), 2);
         assert_eq!(session.history.input.to_string(), input);
         // The status bar says what the session is showing again, which is
         // everything it has read.

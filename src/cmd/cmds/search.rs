@@ -233,10 +233,10 @@ mod tests {
     fn with_context_without_a_number_depends_on_the_view() {
         // A span's table is far shorter than the events view's, so it gets
         // less context.
-        assert_eq!(with_context("db w"), (Some("db".to_owned()), 5));
-        let mut session = exec_args(&Command::view(), "spans").unwrap();
+        assert_eq!(with_context("db w"), (Some("db".to_owned()), 1));
+        let mut session = exec_args(&Command::view(), "events").unwrap();
         exec(&mut session, &Command::search(), "db w").unwrap();
-        assert_eq!(session.state.search_context, 1);
+        assert_eq!(session.state.search_context, 5);
     }
 
     #[test]

@@ -19,7 +19,9 @@ cargo run -- -f test-data/mock.log   # a thousand events to play with
 The TUI needs a real terminal; run under a pipe it exits with `error: terminal: ...`.
 To drive it non-interactively, spawn it under a pty (Python's `pty.fork`), write the
 keys into it and read the screen back -- typing faster than it redraws interleaves the
-characters, so leave a beat between lines.
+characters, so leave a beat between lines. An escape sequence (F1, the arrows) has to
+go in a single write: written a character at a time, the ESC is read as a key of its own
+and the rest typed as letters.
 
 ## Architecture
 
@@ -52,7 +54,7 @@ line is sure to run.
 | `cmd/` | `Command` and `lookup_cmd`, which finds one, in `mod.rs`; a line into a `ParsedCmd` in `parse.rs`; its arguments in `args.rs`; `filter`'s grammar in `predicate.rs`. |
 | `cmd/cmds/` | One file per command, each an `impl Command` block and the function it runs. `COMMANDS` in `cmds/mod.rs` is the list, and the order the help prints them in; the helpers commands share are there too. `column_tree.rs` is behind `navigate`'s lists -- spans, files and targets as trees, threads flat (an `Axis` with no separator): each is an `Axis`, and picking a value toggles it in the filter, as the literal the `Axis` makes of it -- an unnamed thread's id is a number. |
 | `session/` | `Session`, `State` and the `SidebarController` trait in `mod.rs`; `ViewState`, the `View` trait and the status bar in `view.rs`; the frames a command can be walked back through in `history.rs`; the session file in `persist.rs`; the thread rereading watched input in `reload.rs`; a side bar of paths drawn as a tree in `tree.rs`, with the `branch` and `rail` every tree on the screen is drawn with. |
-| `tui/` | `Tui` state, the event loop and the frame's layout, in `mod.rs`; keys and the `Focus` in `events.rs`; drawing the main panel, the side panel and the status bar in `main_panel.rs`, `side_panel.rs` and `status_bar.rs`; the helpers their tests share in `test_utils.rs`; the command input in `prompt.rs`; `Screen` layout and the panel block in `screen.rs`; the spans view's tree and walking it in `span_tree.rs`; line fitting in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. One of the main panel, the side panel and the prompt has the `Focus`: F1, F3 and F2 go straight to each, ctrl-tab and ctrl-shift-tab step round the panels on the screen, and esc goes back to the prompt. In the spans view, right and left open and close the selected span, with shift the spans inside it too, and tab and shift-tab do the same for every span on show with its name. |
+| `tui/` | `Tui` state, the event loop and the frame's layout, in `mod.rs`; keys and the `Focus` in `events.rs`; drawing the main panel, the side panel and the status bar in `main_panel.rs`, `side_panel.rs` and `status_bar.rs`; the helpers their tests share in `test_utils.rs`; the command input in `prompt.rs`; `Screen` layout and the panel block in `screen.rs`; the spans view's tree and walking it in `span_tree.rs`; line fitting in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. One of the main panel, the side panel and the prompt has the `Focus`: F1, F3 and F2 go straight to each, ctrl-tab and ctrl-shift-tab step round the panels on the screen, and esc goes back to the prompt. In the spans view, right and left open and close the selected span, with shift the spans inside it too, and tab and shift-tab do the same for every span on show with its name; `f` runs `fields by current`. |
 
 Worth knowing before touching `model.rs`:
 
