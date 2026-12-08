@@ -930,6 +930,13 @@ pub(super) fn parse_args_and_positions(
                         start!(c.to_string(), false, narrow(i));
                     }
                     c if is_symbol(c) || is_word(c) => text.push(c),
+                    // Joins two words into one, as in `with-context`, rather
+                    // than starting a number as a sign would.
+                    '-' if text.ends_with(is_word)
+                        && chars.get(i + 1).is_some_and(|&c| is_word(c)) =>
+                    {
+                        text.push(c)
+                    }
                     // Two dots end whatever they touch, so `1..5` is the
                     // three arguments `1 .. 5` is -- which leaves `..`
                     // spelling nothing inside a bare word.
@@ -1449,10 +1456,10 @@ mod tests {
     #[test]
     fn a_character_an_atom_cannot_hold_is_reported_with_the_character() {
         // Alphanumerics, `_` and `.` make a word, and `! = < > @ & |` make a
-        // run of symbols; everything else has to be quoted -- the `-` of a
-        // flag included, since a leading one is a sign and so starts a word
-        // of its own, and the `\` which is an escape only inside quotes.
-        for input in ["a-b", "src/main.rs", "a;b", "a\\nb"] {
+        // run of symbols; everything else has to be quoted -- a `-` which
+        // does not join two words included, and the `\` which is an escape
+        // only inside quotes.
+        for input in ["a-", "src/main.rs", "a;b", "a\\nb"] {
             let Err(error) = parse_args(input) else {
                 panic!("`{input}` is not made of atom characters");
             };
@@ -1461,6 +1468,13 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn a_hyphen_between_two_words_joins_them() {
+        assert_eq!(args("with-context 3"), [atom("with-context"), atom("3")]);
+        // A sign after a symbol still starts a number of its own.
+        assert_eq!(args("a>-1"), [atom("a"), atom(">"), atom("-1")]);
     }
 
     #[test]

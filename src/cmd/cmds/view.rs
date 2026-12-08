@@ -78,6 +78,15 @@ fn view(session: &mut Session, mut args: Vec<ParsedArg>) -> Result<(), UserError
             )));
         }
     };
+    // Context is counted in rows of the view's tables, which are much shorter
+    // in the spans view; grouping is the events view still.
+    let events = |mode: &ViewMode| match mode {
+        ViewMode::Grouped(_) => ViewMode::Events,
+        m => m.clone(),
+    };
+    if events(&mode) != events(&session.state.view) {
+        session.state.search_context = 0;
+    }
     session.state.view = mode;
     session.state.histogram = histogram;
     if let Some(path) = path {
@@ -151,6 +160,23 @@ mod tests {
         },
         session::Blind,
     };
+
+    #[test]
+    fn switching_between_events_and_spans_drops_the_search_context() {
+        // Context is counted in rows of the view's tables, so what suits the
+        // events view is far too much for a span's. Grouping, in and out, is
+        // the events view throughout.
+        let mut session = exec_args(&Command::search(), "x w 3").unwrap();
+        exec(&mut session, &Command::view(), "events").unwrap();
+        exec(&mut session, &Command::group(), "level").unwrap();
+        exec(&mut session, &Command::view(), "events").unwrap();
+        exec(&mut session, &Command::group(), "level").unwrap();
+        exec(&mut session, &Command::group(), "").unwrap();
+        assert_eq!(session.state.search_context, 3);
+
+        exec(&mut session, &Command::view(), "spans").unwrap();
+        assert_eq!(session.state.search_context, 0);
+    }
 
     #[test]
     fn view_sets_the_mode_the_line_names() {

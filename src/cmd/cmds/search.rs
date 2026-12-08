@@ -4,17 +4,22 @@ use crate::{
         CmdState, Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
         cmds::placeholder_arg,
-        quote,
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session},
+    session::{Completion, Session, ViewMode},
 };
 
 impl Command {
     pub const fn search() -> Self {
         fn search(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-            session.state.search = term(&args, "search term")?;
+            let default = match session.state.view {
+                ViewMode::Spans => 1,
+                _ => 5,
+            };
+            let (args, context) = context(&args, default)?;
+            session.state.search = term(args, "search term")?;
+            session.state.search_context = context;
             Ok(())
         }
 
@@ -24,6 +29,7 @@ impl Command {
             help: "(`) Search all data of all events.
 
 TERM: the text to search for (optionally quoted).
+`with-context` N (or `w` N): show N events before and after each found event (default for N is 5 in events view and 1 in spans view).
 
 Shows any event with the search term in any column (shown or not), and in any
 of the fields the event carries, whether or not a `field(NAME)` column has been
@@ -33,22 +39,70 @@ With no argument, drops the search term and shows all events.
 
 Backtick (`) is a shorthand for search. The rest of the input is treated as the search term.
 ",
-            signature: "search [TERM]?",
+            signature: "search [TERM]? [with-context N?]",
             historic: true,
             state: Some(CmdState {
-                // Quoted as the summary quotes it, so a term holding a quote
-                // or a newline is still one line of text.
-                show: |state| match &state.search {
+                show: |state| match state.search_text() {
                     None => "Search: none".to_owned(),
-                    Some(term) => format!("Search: {}", quote(term, '"')),
+                    Some(text) => format!("Search: {text}"),
                 },
-                reset: |state| state.search = None,
+                reset: |state| {
+                    state.search = None;
+                    state.search_context = 0;
+                },
             }),
             shorthand: Shorthand::SingleQuotedArg('`'),
             exec: search,
             complete_arg,
         }
     }
+}
+
+/// The words which ask for context around what a search finds, unquoted: a
+/// quoted one is a term.
+const WITH_CONTEXT: [&str; 2] = ["with-context", "w"];
+
+/// The arguments before a `with-context`, and the context it asks for: none
+/// without one, `default` where it gives no number.
+///
+/// Only after a term: `search w` looks for `w`.
+fn context(args: &[ParsedArg], default: usize) -> Result<(&[ParsedArg], usize), UserError> {
+    let Some(keyword) = args.get(1) else {
+        return Ok((args, 0));
+    };
+    if !matches!(&keyword.kind, ParsedArgKind::Atom(a) if !a.quoted && WITH_CONTEXT.contains(&a.text.as_str()))
+    {
+        return Ok((args, 0));
+    }
+    let context = match &args[2..] {
+        [] => default,
+        [
+            arg @ ParsedArg {
+                kind:
+                    ParsedArgKind::Atom(Atom {
+                        text,
+                        quoted: false,
+                        ..
+                    }),
+                ..
+            },
+        ] => text.parse().map_err(|_| {
+            arg.error(format!(
+                "Unexpected argument: `{arg}`, expected a number of events"
+            ))
+        })?,
+        [arg] => {
+            return Err(arg.error(format!(
+                "Unexpected argument: `{arg}`, expected a number of events"
+            )));
+        }
+        [_, extra, ..] => {
+            return Err(extra.error(format!(
+                "Unexpected argument: `{extra}`, `with-context` takes one number"
+            )));
+        }
+    };
+    Ok((&args[..1], context))
 }
 
 /// The one term a line names, or none for a line with no argument, which is
@@ -150,6 +204,67 @@ mod tests {
         // A group or a pair is not text to look for, and `()` is not the way
         // to clear a search -- a line with no argument at all is.
         for args in ["(query)", "()", "n: v"] {
+            assert!(
+                exec_args(&Command::search(), args).is_err(),
+                "`search {args}`"
+            );
+        }
+    }
+
+    /// The search term and the context a line leaves behind.
+    fn with_context(args: &str) -> (Option<String>, usize) {
+        let state = exec_args(&Command::search(), args)
+            .unwrap_or_else(|e| panic!("`search {args}` failed: {e}"))
+            .state;
+        (state.search, state.search_context)
+    }
+
+    #[test]
+    fn with_context_takes_a_number_of_events() {
+        assert_eq!(
+            with_context("db with-context 3"),
+            (Some("db".to_owned()), 3)
+        );
+        assert_eq!(with_context("db w 0"), (Some("db".to_owned()), 0));
+        assert_eq!(with_context("db"), (Some("db".to_owned()), 0));
+    }
+
+    #[test]
+    fn with_context_without_a_number_depends_on_the_view() {
+        // A span's table is far shorter than the events view's, so it gets
+        // less context.
+        assert_eq!(with_context("db w"), (Some("db".to_owned()), 5));
+        let mut session = exec_args(&Command::view(), "spans").unwrap();
+        exec(&mut session, &Command::search(), "db w").unwrap();
+        assert_eq!(session.state.search_context, 1);
+    }
+
+    #[test]
+    fn the_context_keyword_alone_or_quoted_is_a_term() {
+        // Without a term before it there is nothing to give context to, and
+        // quoting is how the word itself is searched for.
+        assert_eq!(with_context("w"), (Some("w".to_owned()), 0));
+        assert!(exec_args(&Command::search(), "db 'w' 3").is_err());
+    }
+
+    #[test]
+    fn a_search_without_context_drops_the_last_one_s() {
+        let mut session = exec_args(&Command::search(), "db w 3").unwrap();
+        exec(&mut session, &Command::search(), "db").unwrap();
+        assert_eq!(session.state.search_context, 0);
+    }
+
+    #[test]
+    fn the_summary_and_show_say_what_context_a_search_has() {
+        let state = exec_args(&Command::search(), "db w 3").unwrap().state;
+        assert_eq!(state.summary(), r#"Search: "db", with context 3"#);
+        let show = Command::search().state.unwrap().show;
+        assert_eq!(show(&state), r#"Search: "db", with context 3"#);
+    }
+
+    #[test]
+    fn a_context_which_is_not_one_number_is_an_error() {
+        for args in ["db w x", "db w -1", "db w '3'", "db w 3 4"] {
             assert!(
                 exec_args(&Command::search(), args).is_err(),
                 "`search {args}`"

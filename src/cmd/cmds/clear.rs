@@ -52,6 +52,7 @@ mod tests {
             filter: None,
             sort_filters: vec![Column::Span],
             search: Some("warn".to_owned()),
+            search_context: 0,
             highlight: Some("fail".to_owned()),
             view: ViewMode::Spans,
             histogram: true,

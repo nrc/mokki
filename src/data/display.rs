@@ -15,7 +15,7 @@ use crate::{
         predicate::{Atom, Predicate},
     },
     data::{
-        filter::{Filter, Found, shown, span_found, span_matches},
+        filter::{Filter, Found, filtered, shown, span_found, span_matches},
         json::Level,
         model::{Event, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
     },
@@ -358,6 +358,11 @@ fn shown_events<'a>(
 /// The groups are in the order of their values, ascending unless a grouping
 /// column is sorted by descending. An event with no value for a column is in
 /// a group of its own, first, as a missing value sorts.
+///
+/// The groups and their ranges are those of the events the search keeps: the
+/// events around them, which a search with context shows too, come only from
+/// inside a group, and never make one of their own. A histogram counts only
+/// what the search keeps.
 fn groups(
     model: &Model,
     state: &State,
@@ -365,26 +370,32 @@ fn groups(
     columns: &[Column],
     group_by: &[Column],
 ) -> Vec<(Vec<String>, Arc<Table>)> {
-    let mut events: Vec<(GroupKey, &Event, Vec<Found>)> = model
+    let mut events: Vec<(GroupKey, &Event, bool, Vec<Found>)> = model
         .events()
         .iter()
         .filter_map(|e| {
-            let found = shown(model, e, false, state, filter)?;
+            let (searched, found) = filtered(model, e, false, state, filter)?;
             Some((
                 group_by.iter().map(|c| c.value(e, model)).collect(),
                 e,
+                searched,
                 found,
             ))
         })
         .collect();
     let bins = state.histogram.then(|| {
-        let all: Vec<&Event> = events.iter().map(|(_, e, _)| *e).collect();
+        let all: Vec<&Event> = events
+            .iter()
+            .filter(|(_, _, searched, _)| *searched)
+            .map(|(_, e, ..)| *e)
+            .collect();
         bins(model, state, columns, &all)
     });
 
     let mut ranges = Vec::new();
     for (i, column) in group_by.iter().enumerate() {
-        let column_ranges = Ranges::new(column, events.iter().map(|(keys, ..)| &keys[i]));
+        let searched = events.iter().filter(|(_, _, searched, _)| *searched);
+        let column_ranges = Ranges::new(column, searched.map(|(keys, ..)| &keys[i]));
         if let Some(r) = &column_ranges {
             for (keys, ..) in &mut events {
                 keys[i] = keys[i].take().map(|v| r.bucket(v));
@@ -401,17 +412,18 @@ fn groups(
     events.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &order));
 
     let mut groups: Vec<(GroupKey, Vec<_>)> = Vec::new();
-    for (keys, event, found) in events {
+    for (keys, event, searched, found) in events {
         match groups.last_mut() {
             Some((last, members)) if compare_rows(last, &keys, &order).is_eq() => {
-                members.push((event, found))
+                members.push((event, searched, found))
             }
-            _ => groups.push((keys, vec![(event, found)])),
+            _ => groups.push((keys, vec![(event, searched, found)])),
         }
     }
 
     groups
         .into_iter()
+        .filter(|(_, members)| members.iter().any(|(_, searched, _)| *searched))
         .map(|(keys, members)| {
             let description = group_by
                 .iter()
@@ -423,7 +435,11 @@ fn groups(
                 .collect();
             let table = match &bins {
                 Some(bins) => {
-                    let members: Vec<&Event> = members.iter().map(|(e, _)| *e).collect();
+                    let members: Vec<&Event> = members
+                        .iter()
+                        .filter(|(_, searched, _)| *searched)
+                        .map(|(e, ..)| *e)
+                        .collect();
                     histogram(model, bins, &members)
                 }
                 None => sorted_table(model, state, columns, members),
@@ -943,33 +959,57 @@ fn table<'a>(
     nested: bool,
     events: impl IntoIterator<Item = &'a Event>,
 ) -> Table {
-    let events = events
-        .into_iter()
-        .filter_map(|e| Some((e, shown(model, e, nested, state, filter)?)));
+    let events = events.into_iter().filter_map(|e| {
+        let (searched, found) = filtered(model, e, nested, state, filter)?;
+        Some((e, searched, found))
+    });
     sorted_table(model, state, columns, events)
 }
 
-/// A table of `events`, each with where the search and highlighted terms are
-/// in it, in the order the state sorts by.
+/// A table of `events`, each with whether the search keeps it and where the
+/// search and highlighted terms are in it, in the order the state sorts by.
+///
+/// An event the search does not keep is shown only within the search's
+/// context of one it does, which is counted in rows of this table -- so only
+/// once it has been sorted.
 fn sorted_table<'a>(
     model: &Model,
     state: &State,
     columns: &[Column],
-    events: impl IntoIterator<Item = (&'a Event, Vec<Found>)>,
+    events: impl IntoIterator<Item = (&'a Event, bool, Vec<Found>)>,
 ) -> Table {
     let (to_read, sort) = columns_to_read(columns, &state.sort);
-    let mut rows: Vec<(Vec<Option<ColumnValue>>, Vec<Found>)> = events
+    let mut rows: Vec<(Vec<Option<ColumnValue>>, bool, Vec<Found>)> = events
         .into_iter()
-        .map(|(e, found)| (to_read.iter().map(|c| c.value(e, model)).collect(), found))
+        .map(|(e, searched, found)| {
+            let values = to_read.iter().map(|c| c.value(e, model)).collect();
+            (values, searched, found)
+        })
         .collect();
-    rows.sort_by(|(a, _), (b, _)| compare_rows(a, b, &sort));
+    rows.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &sort));
 
+    let searched: Vec<bool> = rows.iter().map(|(_, searched, _)| *searched).collect();
     let (rows, found) = rows
         .into_iter()
-        .map(|(values, found)| (stringify_row(values, columns), found_cells(found, columns)))
+        .zip(in_context(&searched, state.search_context))
+        .filter(|(_, kept)| *kept)
+        .map(|((values, _, found), _)| {
+            (stringify_row(values, columns), found_cells(found, columns))
+        })
         .unzip();
 
     Table::new(rows, found)
+}
+
+/// Which rows are kept: those the search keeps, and those within `context`
+/// rows of one.
+fn in_context(searched: &[bool], context: usize) -> Vec<bool> {
+    let mut kept = vec![false; searched.len()];
+    for (i, _) in searched.iter().enumerate().filter(|(_, s)| **s) {
+        let end = (i + context + 1).min(searched.len());
+        kept[i.saturating_sub(context)..end].fill(true);
+    }
+    kept
 }
 
 /// Where in a row's cells the search and highlighted terms were found.
@@ -1261,6 +1301,7 @@ mod tests {
             filter: None,
             sort_filters: Vec::new(),
             search: None,
+            search_context: 0,
             highlight: None,
             view: ViewMode::Events,
             histogram: false,
@@ -1745,6 +1786,7 @@ mod tests {
             view: ViewMode::Events,
             histogram: false,
             search: Some(term.to_owned()),
+            search_context: 0,
         };
         Cache::new().render(model, &state)
     }
@@ -1809,6 +1851,139 @@ mod tests {
         // widen it again.
         let data = highlighted(Some("cde"));
         assert_eq!(column(&data), ["ab cde"]);
+    }
+
+    /// The messages of a model's events, searched for `term` with `context`
+    /// and sorted by message.
+    fn in_context(messages: &[&str], term: &str, context: usize) -> Vec<String> {
+        let lines = messages
+            .iter()
+            .map(|m| format!(r#"{{"level":"INFO","fields":{{"message":"{m}"}}}}"#));
+        let state = State {
+            columns: vec![Column::Message],
+            sort: vec![(Column::Message, Order::Ascending)],
+            search: Some(term.to_owned()),
+            search_context: context,
+            ..State::default()
+        };
+        column(&Cache::new().render(&Model::from_lines(lines), &state))
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_search_with_context_keeps_the_rows_around_each_one_it_finds() {
+        // Read out of order, so context counted in the order events were
+        // read would keep the wrong ones; `c` and `g` are each two from a
+        // find, and `a` and `i` past the ends of the table.
+        let messages = ["h", "b", "d x", "a", "f", "c", "g", "e x", "i"];
+        assert_eq!(
+            in_context(&messages, "x", 1),
+            ["c", "d x", "e x", "f"].map(str::to_owned)
+        );
+        assert_eq!(
+            in_context(&messages, "x", 0),
+            ["d x", "e x"].map(str::to_owned)
+        );
+        assert_eq!(in_context(&messages, "x", 100).len(), messages.len());
+        assert!(in_context(&messages, "z", 1).is_empty());
+    }
+
+    #[test]
+    fn rows_in_the_context_of_two_finds_are_shown_once() {
+        // `c` is two rows from each find, and `a` and `e` are each in one
+        // find's context and past the end of the table in the other's.
+        assert_eq!(
+            in_context(&["a", "b x", "c", "d x", "e"], "x", 2),
+            ["a", "b x", "c", "d x", "e"].map(str::to_owned)
+        );
+    }
+
+    /// An event with a level and a message.
+    fn leveled(level: &str, message: &str) -> String {
+        format!(r#"{{"level":"{level}","fields":{{"message":"{message}"}}}}"#)
+    }
+
+    /// The model the context tests below group and filter: `c x` and `d x`
+    /// are found, `b` is next to `c x` in message order at another level, and
+    /// nothing at `warn` is found.
+    fn leveled_model() -> Model {
+        Model::from_lines([
+            leveled("INFO", "a"),
+            leveled("WARN", "b"),
+            leveled("INFO", "c x"),
+            leveled("ERROR", "d x"),
+            leveled("INFO", "e"),
+            leveled("INFO", "f"),
+        ])
+    }
+
+    /// A search for `x` with a context of `context`, sorted by message.
+    fn searched_with_context(view: ViewMode, filter: Option<&str>, context: usize) -> Data {
+        let model = leveled_model();
+        let state = State {
+            columns: vec![Column::Message],
+            sort: vec![(Column::Message, Order::Ascending)],
+            filter: filter.map(|f| {
+                Predicate::parse(&crate::cmd::args::parse_args(f).unwrap(), &model).unwrap()
+            }),
+            search: Some("x".to_owned()),
+            search_context: context,
+            view,
+            ..State::default()
+        };
+        Cache::new().render(&model, &state)
+    }
+
+    #[test]
+    fn context_never_shows_an_event_the_filter_leaves_out() {
+        // Context is only ever what would be shown with no search at all.
+        let data = searched_with_context(ViewMode::Events, Some("level == info"), 5);
+        assert_eq!(column(&data), ["a", "c x", "e", "f"]);
+    }
+
+    #[test]
+    fn grouped_context_comes_from_inside_the_group_and_makes_no_group_of_its_own() {
+        let data = searched_with_context(ViewMode::Grouped(vec![Column::Level]), None, 1);
+        let DataKind::Grouped(groups) = data.kind else {
+            panic!("not grouped: {:?}", data.kind);
+        };
+        let groups: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|(d, t)| {
+                (
+                    d[0].as_str(),
+                    t.rows.iter().map(|r| r[0].as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("level = info", vec!["a", "c x", "e"]),
+                ("level = error", vec!["d x"])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_search_with_context_keeps_each_span_s_context_inside_it() {
+        // `a` before `x` in time but in another span, so it is not context.
+        let model = Model::from_lines([
+            spanned(1, "a", &[("other", 1)]),
+            spanned(2, "w", &[("run", 1)]),
+            spanned(3, "x", &[("run", 1)]),
+            spanned(4, "y", &[("run", 1)]),
+            spanned(5, "z", &[("run", 1)]),
+        ]);
+        let state = State {
+            search: Some("x".to_owned()),
+            search_context: 1,
+            ..State::default()
+        };
+        let tree = spans_view(&model, state);
+        assert_eq!(outlines(&tree), [r#"run["w", "x", "y"][]"#]);
     }
 
     /// An event with a message at a time, in the spans named root first, each

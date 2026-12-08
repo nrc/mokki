@@ -256,6 +256,7 @@ mod tests {
             )),
             sort_filters: vec![Column::Span],
             search: Some("boom".to_owned()),
+            search_context: 0,
             highlight: Some("bang".to_owned()),
             view: ViewMode::Spans,
             histogram: true,

@@ -138,6 +138,7 @@ mod tests {
             ),
             sort_filters: vec![Column::Span],
             search: Some("it's".to_owned()),
+            search_context: 0,
             highlight: Some("fail".to_owned()),
             view: ViewMode::Spans,
             histogram: true,

@@ -85,6 +85,19 @@ Worth knowing before touching commands:
   and the side bars (`history`, `show`, `fields`, `navigate`, `stdout`), `exit`, `clear`, and the ones which change the input (`open`, `close`,
   `run`, `refresh`) -- and a walk through the frames stays where it is when one of
   them runs.
+- A `-` is part of a word only between two word characters (`with-context`); anywhere
+  else a leading `-` is a sign, so `a>-1` is `a`, `>`, `-1`.
+
+Worth knowing before touching the search:
+
+- `search TERM with-context N` (`State::search_context`) also shows the N rows either
+  side of each event the search keeps. They are counted in rows of each table after
+  it is sorted (`sorted_table`, `in_context`), so in the spans view only within a
+  span's own table, and in the grouped view only within a group. Context comes from
+  events which pass the filter (`filter::filtered`) and never adds a group of its own
+  or changes a group's ranges; histograms ignore it.
+- Switching between the events and spans views drops the context; grouping and
+  ungrouping, which stay in the events view, do not.
 
 Worth knowing before touching the history:
 

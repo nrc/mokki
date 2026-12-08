@@ -37,6 +37,21 @@ pub(super) fn shown(
     state: &State,
     filter: Option<&Filter>,
 ) -> Option<Vec<Found>> {
+    let (searched, found) = filtered(model, event, nested, state, filter)?;
+    searched.then_some(found)
+}
+
+/// Whether an event passes the filter and the columns a `sort` line required,
+/// and if it does, whether the search keeps it and where the terms were found:
+/// [`shown`] before the search has its say, for a table which also shows the
+/// events around those the search keeps.
+pub(super) fn filtered(
+    model: &Model,
+    event: &Event,
+    nested: bool,
+    state: &State,
+    filter: Option<&Filter>,
+) -> Option<(bool, Vec<Found>)> {
     let subject = match nested {
         true => Subject::Nested(event),
         false => Subject::Event(event),
@@ -57,8 +72,7 @@ pub(super) fn shown(
         return None;
     }
 
-    let (searched, found) = found(state, |term| find_text(model, event, term));
-    searched.then_some(found)
+    Some(found(state, |term| find_text(model, event, term)))
 }
 
 /// Whether a span is kept by the search term, and where the search and
@@ -607,6 +621,7 @@ mod tests {
             }),
             sort_filters: required.to_vec(),
             search: search.map(str::to_owned),
+            search_context: 0,
             highlight: None,
             view: ViewMode::Events,
             histogram: false,
@@ -849,6 +864,7 @@ mod tests {
             filter: Some(Predicate::parse(&args, &Model::new()).unwrap()),
             sort_filters: Vec::new(),
             search: None,
+            search_context: 0,
             highlight: None,
             view: ViewMode::Events,
             histogram: false,

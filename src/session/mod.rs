@@ -1151,6 +1151,9 @@ pub struct State {
     /// [`State::filter_predicate`] and narrow the table as one.
     pub sort_filters: Vec<Column>,
     pub search: Option<String>,
+    /// How many events either side of each one the search keeps are shown
+    /// with it, in the order the table is drawn in; see `search`.
+    pub search_context: usize,
     /// A term drawn in bold wherever it is found, as the search term is, but
     /// which leaves every event in the table.
     pub highlight: Option<String>,
@@ -1179,14 +1182,11 @@ impl State {
     /// history side bar -- which needs it for states the session has left, so
     /// it is worked out from the state rather than kept beside it.
     pub fn summary(&self) -> String {
-        let summary = match (self.filter_predicate(), &self.search) {
+        let summary = match (self.filter_predicate(), self.search_text()) {
             (None, None) => None,
             (Some(p), None) => Some(format!("Filter: {p}")),
-            // Quoted the way a predicate's strings are, so a term holding a
-            // quote or a newline is one line of text which could be typed
-            // back in rather than something which breaks the bar.
-            (None, Some(t)) => Some(format!("Search: {}", quote(t, '"'))),
-            (Some(p), Some(t)) => Some(format!("Search: {}; filter: {p}", quote(t, '"'))),
+            (None, Some(t)) => Some(format!("Search: {t}")),
+            (Some(p), Some(t)) => Some(format!("Search: {t}; filter: {p}")),
         };
         let group = match &self.view {
             ViewMode::Grouped(columns) => Some(joined(columns, ", ")),
@@ -1198,6 +1198,20 @@ impl State {
             (None, Some(g)) => format!("Grouped by: {g}"),
             (Some(s), Some(g)) => format!("{s}; group: {g}"),
         }
+    }
+
+    /// The search term and its context, as the summary and `show` write
+    /// them.
+    ///
+    /// Quoted the way a predicate's strings are, so a term holding a quote or
+    /// a newline is one line of text which could be typed back in rather than
+    /// something which breaks the bar.
+    pub fn search_text(&self) -> Option<String> {
+        let term = quote(self.search.as_ref()?, '"');
+        Some(match self.search_context {
+            0 => term,
+            n => format!("{term}, with context {n}"),
+        })
     }
 
     /// Everything the table is filtered by as one predicate: what `filter`
@@ -1222,6 +1236,7 @@ impl Default for State {
             filter: None,
             sort_filters: Vec::new(),
             search: None,
+            search_context: 0,
             highlight: None,
             view: ViewMode::Events,
             histogram: false,
