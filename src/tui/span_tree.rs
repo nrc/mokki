@@ -174,6 +174,7 @@ impl SpanNav {
         let mut lines = Vec::new();
         self.walk(
             self.top(tree),
+            tree.histogram,
             1,
             &mut String::new(),
             None,
@@ -477,9 +478,14 @@ impl SpanNav {
     /// on show inside them. `rails` is the tree drawn in front of their
     /// branches: a line down past them for each level above with more to
     /// come below. `count` is the [`TreeLine::ordinal`] of the next line.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the state of a recursive walk, which a struct would only rename"
+    )]
     fn walk<'a>(
         &self,
         nodes: &'a [SpanNode],
+        histogram: bool,
         level: usize,
         rails: &mut String,
         top: Option<&'a SpanNode>,
@@ -504,10 +510,11 @@ impl SpanNav {
                 Some(Opening::Full) | None => "",
             };
             // Kept with the mark rather than the name, so cutting a long name
-            // short never cuts the count.
+            // short never cuts the count. A histogram's rows are no count of
+            // anything.
             let mark = match node.events.rows.len() {
-                0 => mark.to_owned(),
-                n => format!(" ({n}){mark}"),
+                n if n > 0 && !histogram => format!(" ({n}){mark}"),
+                _ => mark.to_owned(),
             };
             let top = top.unwrap_or(node);
             let (cell, marked) = cell(
@@ -562,7 +569,15 @@ impl SpanNav {
             }
             *count += node.events.rows.len();
             if spans {
-                self.walk(&node.children, level + 1, rails, Some(top), count, lines);
+                self.walk(
+                    &node.children,
+                    histogram,
+                    level + 1,
+                    rails,
+                    Some(top),
+                    count,
+                    lines,
+                );
             } else {
                 *count += node.children.iter().map(|c| c.count).sum::<usize>();
             }
@@ -641,6 +656,7 @@ mod tests {
         let state = State {
             columns: vec![Column::Message],
             view: ViewMode::Spans,
+            histogram: false,
             filter,
             ..State::default()
         };
@@ -674,6 +690,28 @@ mod tests {
         while selected(nav, tree) != name {
             nav.step(tree, Scroll::Down, 1);
         }
+    }
+
+    #[test]
+    fn a_histogram_s_spans_carry_no_count_of_their_rows() {
+        let lines = DEEP
+            .iter()
+            .enumerate()
+            .map(|(i, path)| spanned(i as u32, path));
+        let state = State {
+            columns: vec![Column::Message],
+            view: ViewMode::Spans,
+            histogram: true,
+            ..State::default()
+        };
+        let DataKind::Tree(tree) = Cache::new().render(&Model::from_lines(lines), &state).kind
+        else {
+            panic!("not a tree");
+        };
+        assert_eq!(
+            cells(&SpanNav::default(), &tree),
+            ["a ▾", "├─ b ▾", "│  └─ c ▸", "└─ b2 ▸", "x ▾", "└─ y ▸"]
+        );
     }
 
     #[test]
@@ -749,6 +787,7 @@ mod tests {
         let state = State {
             columns: vec![Column::Message],
             view: ViewMode::Spans,
+            histogram: false,
             filter: Some(filter("field(k) == 2")),
             ..State::default()
         };
@@ -1022,6 +1061,7 @@ mod tests {
         let state = State {
             columns: vec![Column::Message],
             view: ViewMode::Spans,
+            histogram: false,
             filter: Predicate::with_span_window(None, Some("call.1")),
             ..State::default()
         };
@@ -1378,6 +1418,7 @@ mod tests {
         let state = State {
             columns: vec![Column::Message],
             view: ViewMode::Spans,
+            histogram: false,
             filter: Some(filter("level == info")),
             ..State::default()
         };

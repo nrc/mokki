@@ -19,18 +19,26 @@ impl Command {
             help: "Change the view mode.
 
 `MODE`: `events` or `spans`.
-`PATH`: Only available in `spans` mode. The path to a span used as the root of the span tree. E.g.,
-`outer |> inner.1`. See `navigate spans` for finding id paths to spans. Adds `span >>> PATH` to the
-current filter.
+`PATH`: Only available in `spans` mode. The path to a span used as the root of the span tree. E.g., `outer |> inner.1`. See `navigate spans` for finding id paths to spans. Adds `span >>> PATH` to the current filter.
+`histogram` or `hg`: show counts by value for each column, instead of events.
 ",
-            signature: "view MODE [PATH]",
+            signature: "view [MODE] [PATH] [histogram]",
             historic: true,
             state: Some(CmdState {
-                show: |state| match &state.view {
-                    ViewMode::Grouped(_) => format!("View: {}", ViewMode::Events),
-                    v => format!("View: {}", v),
+                show: |state| {
+                    let mode = match &state.view {
+                        ViewMode::Grouped(_) => &ViewMode::Events,
+                        v => v,
+                    };
+                    match state.histogram {
+                        true => format!("View: {mode}, histogram"),
+                        false => format!("View: {mode}"),
+                    }
                 },
-                reset: |state| state.view = ViewMode::default(),
+                reset: |state| {
+                    state.view = ViewMode::default();
+                    state.histogram = false;
+                },
             }),
             shorthand: Shorthand::Abbrev,
             exec: view,
@@ -39,8 +47,19 @@ current filter.
     }
 }
 
-fn view(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+/// The words which ask for a histogram, unquoted: a quoted one is a span's
+/// path.
+const HISTOGRAM: [&str; 2] = ["histogram", "hg"];
+
+fn view(session: &mut Session, mut args: Vec<ParsedArg>) -> Result<(), UserError> {
+    let histogram = args.last().is_some_and(|arg| {
+        matches!(&arg.kind, ParsedArgKind::Atom(a) if !a.quoted && HISTOGRAM.contains(&a.text.as_str()))
+    });
+    if histogram {
+        args.pop();
+    }
     let (mode, path) = match &args[..] {
+        [] if histogram => (session.state.view.clone(), None),
         // Unlike `group`, there is no mode for no argument to go back to: the
         // default is one of the two, and `reset view` is the way to it.
         [] => return Err(UserError::Other(expected())),
@@ -60,6 +79,7 @@ fn view(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
         }
     };
     session.state.view = mode;
+    session.state.histogram = histogram;
     if let Some(path) = path {
         session.state.filter =
             Predicate::with_span_window(session.state.filter.take(), Some(&span_path(&path)));
@@ -107,18 +127,28 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    if index > 0 {
-        return Completion::None;
+    let words = HISTOGRAM.iter().map(|w| w.to_string());
+    match index {
+        0 => complete_word(
+            typed_word(arg),
+            ViewMode::SWITCHABLE
+                .iter()
+                .map(|m| m.to_string())
+                .chain(words),
+        ),
+        1 => complete_word(typed_word(arg), words),
+        _ => Completion::None,
     }
-
-    complete_word(typed_word(arg), ViewMode::SWITCHABLE.map(|m| m.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        cmd::cmds::{exec, exec_args},
+        cmd::{
+            Column,
+            cmds::{exec, exec_args},
+        },
         session::Blind,
     };
 
@@ -226,7 +256,50 @@ mod tests {
             let args = crate::cmd::args::parse_args(typed).unwrap();
             complete_arg(&Model::new(), &InputSource::None, &[], 0, args.first())
         };
-        assert_eq!(complete("").suggestions(), ["events ", "spans "]);
+        assert_eq!(
+            complete("").suggestions(),
+            ["events ", "spans ", "histogram ", "hg "]
+        );
         assert_eq!(complete("s").suggestions(), ["spans "]);
+    }
+
+    #[test]
+    fn histogram_switches_to_the_mode_with_it_and_keeps_the_mode_without() {
+        let mut session = exec_args(&Command::view(), "spans hg").unwrap();
+        assert_eq!(session.state.view, ViewMode::Spans);
+        assert!(session.state.histogram);
+
+        exec(&mut session, &Command::view(), "events").unwrap();
+        assert_eq!(session.state.view, ViewMode::Events);
+        assert!(!session.state.histogram);
+
+        // Grouping is no mode `view` names, so this is the only way to a
+        // histogram of each group.
+        exec(&mut session, &Command::group(), "level").unwrap();
+        exec(&mut session, &Command::view(), "histogram").unwrap();
+        assert_eq!(session.state.view, ViewMode::Grouped(vec![Column::Level]));
+        assert!(session.state.histogram);
+
+        session.handle_input("show view", &Blind::default());
+        assert_eq!(
+            session.view_state.status.message(),
+            "View: events, histogram"
+        );
+        session.handle_input("reset view", &Blind::default());
+        assert!(!session.state.histogram);
+    }
+
+    #[test]
+    fn histogram_follows_a_path_and_a_quoted_one_is_the_path() {
+        let session = exec_args(&Command::view(), "spans a hg").unwrap();
+        assert!(session.state.histogram);
+        let filter = session.state.filter.as_ref().unwrap();
+        assert_eq!(filter.span_window().as_deref(), Some("a.0"));
+
+        // A span can be called `hg`.
+        let session = exec_args(&Command::view(), "spans 'hg'").unwrap();
+        assert!(!session.state.histogram);
+        let filter = session.state.filter.as_ref().unwrap();
+        assert_eq!(filter.span_window().as_deref(), Some("hg.0"));
     }
 }

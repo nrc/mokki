@@ -54,6 +54,7 @@ mod tests {
             search: Some("warn".to_owned()),
             highlight: Some("fail".to_owned()),
             view: ViewMode::Spans,
+            histogram: true,
         };
         exec(&mut session, &Command::clear(), args)?;
         Ok(session)

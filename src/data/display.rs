@@ -3,6 +3,7 @@ use std::{
     cmp::Ordering,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
+    slice,
     sync::Arc,
 };
 
@@ -84,6 +85,8 @@ pub struct Tree {
     /// [`Table::widths`] has them for a table: all of them, and not only those
     /// on the screen, so that the columns hold still as the tree is walked.
     pub widths: Vec<usize>,
+    /// Whether each span's table is a histogram rather than its events.
+    pub histogram: bool,
 }
 
 impl Tree {
@@ -280,6 +283,11 @@ fn render(model: &Model, state: &State) -> Data {
     let filter = state.filter.as_ref().map(Filter::new);
     let filter = filter.as_ref();
     let kind = match &state.view {
+        ViewMode::Events if state.histogram => {
+            let events = shown_events(model, state, filter, false, model.events());
+            let bins = bins(model, state, &columns, &events);
+            DataKind::Table(Arc::new(histogram(model, &bins, &events)))
+        }
         ViewMode::Events => DataKind::Table(Arc::new(table(
             model,
             state,
@@ -304,23 +312,42 @@ fn render(model: &Model, state: &State) -> Data {
 /// view leaves out the `span` column wherever it is in the list: the tree
 /// down the left is that column, and every event under a span would have
 /// the one name in it. The grouped view leaves out the columns it groups by
-/// for the same reason.
+/// for the same reason. A histogram leaves out the times, which are almost
+/// all different -- except in the spans view, for the span's own rows; see
+/// [`Bins::count`].
 fn shown_columns(state: &State) -> Vec<Column> {
-    match &state.view {
-        ViewMode::Events => state.columns.clone(),
-        ViewMode::Spans => state
-            .columns
-            .iter()
-            .filter(|c| **c != Column::Span)
-            .cloned()
-            .collect(),
-        ViewMode::Grouped(group_by) => state
-            .columns
-            .iter()
-            .filter(|c| !group_by.contains(c))
-            .cloned()
-            .collect(),
-    }
+    state
+        .columns
+        .iter()
+        .filter(|c| match &state.view {
+            ViewMode::Events => true,
+            ViewMode::Spans => **c != Column::Span,
+            ViewMode::Grouped(group_by) => !group_by.contains(c),
+        })
+        .filter(|c| {
+            !state.histogram
+                || match c {
+                    Column::Date => false,
+                    Column::Time => state.view == ViewMode::Spans,
+                    _ => true,
+                }
+        })
+        .cloned()
+        .collect()
+}
+
+/// Those of `events` the state leaves; see [`shown`].
+fn shown_events<'a>(
+    model: &Model,
+    state: &State,
+    filter: Option<&Filter>,
+    nested: bool,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Vec<&'a Event> {
+    events
+        .into_iter()
+        .filter(|e| shown(model, e, nested, state, filter).is_some())
+        .collect()
 }
 
 /// The events the state leaves, in groups which share a value for each of
@@ -350,6 +377,10 @@ fn groups(
             ))
         })
         .collect();
+    let bins = state.histogram.then(|| {
+        let all: Vec<&Event> = events.iter().map(|(_, e, _)| *e).collect();
+        bins(model, state, columns, &all)
+    });
 
     let mut ranges = Vec::new();
     for (i, column) in group_by.iter().enumerate() {
@@ -365,10 +396,7 @@ fn groups(
     let order: Vec<(usize, Order)> = group_by
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let order = state.sort.iter().find(|(s, _)| s == c).map(|(_, o)| *o);
-            (i, order.unwrap_or_default())
-        })
+        .map(|(i, c)| (i, sort_order(state, c)))
         .collect();
     events.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &order));
 
@@ -390,20 +418,39 @@ fn groups(
                 .zip(keys)
                 .zip(&ranges)
                 .map(|((column, key), ranges)| {
-                    let value = match (key, ranges) {
-                        (None, _) => String::new(),
-                        (Some(ColumnValue::Number(i)), Some(r)) => r.describe(column, i),
-                        (Some(v), _) => column.stringify(v),
-                    };
-                    format!("{column} = {value}")
+                    format!("{column} = {}", value_text(column, key, ranges.as_ref()))
                 })
                 .collect();
-            (
-                description,
-                Arc::new(sorted_table(model, state, columns, members)),
-            )
+            let table = match &bins {
+                Some(bins) => {
+                    let members: Vec<&Event> = members.iter().map(|(e, _)| *e).collect();
+                    histogram(model, bins, &members)
+                }
+                None => sorted_table(model, state, columns, members),
+            };
+            (description, Arc::new(table))
         })
         .collect()
+}
+
+/// The direction a column is sorted in, ascending where it is not sorted by.
+fn sort_order(state: &State, column: &Column) -> Order {
+    state
+        .sort
+        .iter()
+        .find(|(c, _)| c == column)
+        .map(|(_, o)| *o)
+        .unwrap_or_default()
+}
+
+/// A value, or the index of its range where the column is grouped by range,
+/// as the text a group or a histogram describes it with.
+fn value_text(column: &Column, value: Option<ColumnValue>, ranges: Option<&Ranges>) -> String {
+    match (value, ranges) {
+        (None, _) => String::new(),
+        (Some(ColumnValue::Number(i)), Some(r)) => r.describe(column, i),
+        (Some(v), _) => column.stringify(v),
+    }
 }
 
 /// An event's value for each grouping column, or the index of the range it is
@@ -531,6 +578,102 @@ impl Ranges {
     }
 }
 
+/// How a histogram counts one column's values: one by one or by range, as
+/// `group` would. Decided once from every event on show, so that every
+/// histogram in a rendering counts by the same ranges -- and pads its cells to
+/// the same widths, since the tables of a tree or of groups share columns.
+struct Bins {
+    column: Column,
+    ranges: Option<Ranges>,
+    order: Order,
+    /// The widest value, its colon included, and the widest count.
+    widths: (usize, usize),
+}
+
+impl Bins {
+    /// Each value among `events`, or each range, with how many of them hold
+    /// it, in the order `group` puts groups in.
+    ///
+    /// Nothing for `time`, which is only shown for a span's time range.
+    fn count(&self, model: &Model, events: &[&Event]) -> Vec<(String, usize)> {
+        if self.column == Column::Time {
+            return Vec::new();
+        }
+        let mut values: Vec<Option<ColumnValue>> = events
+            .iter()
+            .map(|e| {
+                let value = self.column.value(e, model);
+                match &self.ranges {
+                    Some(r) => value.map(|v| r.bucket(v)),
+                    None => value,
+                }
+            })
+            .collect();
+        let order = [(0, self.order)];
+        values.sort_by(|a, b| compare_rows(slice::from_ref(a), slice::from_ref(b), &order));
+        values
+            .chunk_by(|a, b| compare_values(a, b).is_none())
+            .map(|chunk| {
+                let value = chunk[0].as_ref().map(ColumnValue::reborrow);
+                let text = value_text(&self.column, value, self.ranges.as_ref());
+                (text, chunk.len())
+            })
+            .collect()
+    }
+}
+
+/// The [`Bins`] for each of `columns`, from every event on show.
+fn bins(model: &Model, state: &State, columns: &[Column], events: &[&Event]) -> Vec<Bins> {
+    columns
+        .iter()
+        .map(|column| {
+            let values: Vec<_> = events.iter().map(|e| column.value(e, model)).collect();
+            let mut bins = Bins {
+                column: column.clone(),
+                ranges: Ranges::new(column, values.iter()),
+                order: sort_order(state, column),
+                widths: (0, 0),
+            };
+            for (value, count) in bins.count(model, events) {
+                bins.widths.0 = bins.widths.0.max(value.chars().count() + 1);
+                bins.widths.1 = bins.widths.1.max(count.to_string().len());
+            }
+            bins
+        })
+        .collect()
+}
+
+/// `events` counted by each column's values: a column of `value: count`
+/// cells, the value to the left and the count to the right. Columns hold
+/// different numbers of values, so the shorter ones are blank at the foot.
+fn histogram(model: &Model, bins: &[Bins], events: &[&Event]) -> Table {
+    let columns: Vec<Vec<String>> = bins
+        .iter()
+        .map(|b| {
+            let (value_width, count_width) = b.widths;
+            b.count(model, events)
+                .into_iter()
+                .map(|(value, count)| {
+                    format!(
+                        "{:<value_width$} {count:>count_width$}",
+                        format!("{value}:")
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let height = columns.iter().map(Vec::len).max().unwrap_or(0);
+    let rows = (0..height)
+        .map(|i| {
+            columns
+                .iter()
+                .map(|c| c.get(i).cloned().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    Table::new(rows, Vec::new())
+}
+
 /// Range sizes in steps of 1, 2 and 5 times a power of ten, from one no
 /// bigger than `smallest` up to the first which is bigger than `span`, and so
 /// holds every value in one range.
@@ -554,15 +697,32 @@ fn sizes(smallest: f64, span: f64) -> Vec<f64> {
 ///
 /// Every table is sorted as the state says, on its own, and so is every list
 /// of sibling spans; see [`span_nodes`].
+///
+/// In a histogram, each span's table counts every event on show inside it,
+/// however deep, and the root's every event on show.
 fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[Column]) -> Tree {
     let window = state.filter.as_ref().and_then(Predicate::span_window);
+    let all = state
+        .histogram
+        .then(|| shown_events(model, state, filter, true, model.events()));
+    let bins = all.as_ref().map(|all| bins(model, state, columns, all));
+    let bins = bins.as_deref();
     let children = match &window {
         // A path is ids, so it is one span's at most.
         Some(path) => windows(model, model.root_spans(), path)
             .into_iter()
-            .flat_map(|id| span_nodes(model, state, filter, columns, model.span(id).children()))
+            .flat_map(|id| {
+                span_nodes(
+                    model,
+                    state,
+                    filter,
+                    columns,
+                    bins,
+                    model.span(id).children(),
+                )
+            })
             .collect(),
-        None => span_nodes(model, state, filter, columns, model.root_spans()),
+        None => span_nodes(model, state, filter, columns, bins, model.root_spans()),
     };
     let unspanned = model.events().iter().filter(|e| e.span.is_none());
     let times = || model.events().iter().filter_map(|e| e.time);
@@ -579,7 +739,10 @@ fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[C
         ),
         found: Vec::new(),
         name_found: Vec::new(),
-        events: table(model, state, filter, columns, true, unspanned),
+        events: match (bins, &all) {
+            (Some(bins), Some(all)) => histogram(model, bins, all),
+            _ => table(model, state, filter, columns, true, unspanned),
+        },
         children,
         count: 0,
     }
@@ -589,6 +752,7 @@ fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[C
         window,
         widths: widest(root.rows()),
         root,
+        histogram: state.histogram,
     }
 }
 
@@ -632,6 +796,7 @@ fn span_nodes(
     state: &State,
     filter: Option<&Filter>,
     columns: &[Column],
+    bins: Option<&[Bins]>,
     spans: &[SpanId],
 ) -> Vec<SpanNode> {
     let (to_read, sort) = columns_to_read(columns, &state.sort);
@@ -648,15 +813,22 @@ fn span_nodes(
         .into_iter()
         .filter_map(|(id, values)| {
             let span = model.span(id);
-            let events = table(
-                model,
-                state,
-                filter,
-                columns,
-                true,
-                span.events().iter().map(|&e| model.event(e)),
-            );
-            let children = span_nodes(model, state, filter, columns, span.children());
+            let events = match bins {
+                Some(bins) => {
+                    let events =
+                        shown_events(model, state, filter, true, events_under(model, span));
+                    histogram(model, bins, &events)
+                }
+                None => table(
+                    model,
+                    state,
+                    filter,
+                    columns,
+                    true,
+                    span.events().iter().map(|&e| model.event(e)),
+                ),
+            };
+            let children = span_nodes(model, state, filter, columns, bins, span.children());
             let (searched, found) = span_found(span, state);
             if events.rows.is_empty()
                 && children.is_empty()
@@ -692,6 +864,17 @@ fn span_nodes(
             )
         })
         .collect()
+}
+
+/// Every event in a span or in the spans inside it. Boxed because it recurses.
+fn events_under<'a>(model: &'a Model, span: &'a Span) -> Box<dyn Iterator<Item = &'a Event> + 'a> {
+    Box::new(
+        span.events().iter().map(|&e| model.event(e)).chain(
+            span.children()
+                .iter()
+                .flat_map(|&c| events_under(model, model.span(c))),
+        ),
+    )
 }
 
 /// Whether a filter asks about a field anywhere in it.
@@ -1080,6 +1263,7 @@ mod tests {
             search: None,
             highlight: None,
             view: ViewMode::Events,
+            histogram: false,
         };
         Cache::new().render(model, &state)
     }
@@ -1559,6 +1743,7 @@ mod tests {
             sort_filters: Vec::new(),
             highlight: None,
             view: ViewMode::Events,
+            histogram: false,
             search: Some(term.to_owned()),
         };
         Cache::new().render(model, &state)
@@ -1933,6 +2118,7 @@ mod tests {
         let state = State {
             columns: vec![Column::Message, Column::Field("route".to_owned())],
             view: ViewMode::Spans,
+            histogram: false,
             highlight: Some("walk".to_owned()),
             ..State::default()
         };
@@ -2061,6 +2247,7 @@ mod tests {
             let state = State {
                 columns: vec![Column::Message],
                 view: ViewMode::Spans,
+                histogram: false,
                 filter: Some(Predicate::parse(&args, &Model::new()).unwrap()),
                 ..State::default()
             };
@@ -2446,5 +2633,127 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// What `state` renders `model` to as a histogram.
+    fn histogram_of(model: &Model, state: State) -> Data {
+        Cache::new().render(
+            model,
+            &State {
+                histogram: true,
+                sort: Vec::new(),
+                ..state
+            },
+        )
+    }
+
+    #[test]
+    fn a_histogram_counts_each_value_of_each_column_with_the_count_on_the_right() {
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
+        let data = histogram_of(
+            &model,
+            State {
+                columns: vec![Column::Time, Column::Level, Column::Message],
+                ..State::default()
+            },
+        );
+        // Nearly every time is a different one, so they are not counted.
+        assert_eq!(data.headers, ["level", "message"]);
+        assert_eq!(
+            data.table().rows,
+            [
+                ["debug: 1", "a:       1"],
+                ["info:  2", "b:       1"],
+                ["error: 1", "c:       1"],
+                ["", "minimal: 1"],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_histogram_counts_by_range_as_group_does_and_counts_what_is_missing() {
+        let lines = (0..20)
+            .map(|i| counted("a", Some(f64::from(i))))
+            .chain([counted("a", None)]);
+        let data = histogram_of(
+            &Model::from_lines(lines),
+            State {
+                columns: vec![Column::Field("count".to_owned())],
+                ..State::default()
+            },
+        );
+        let rows = &data.table().rows;
+        assert_eq!(rows.len(), 11);
+        assert_eq!(rows[0], [":       1"]);
+        assert_eq!(rows[1], ["0..2:   2"]);
+        assert_eq!(rows[10], ["18..20: 2"]);
+    }
+
+    #[test]
+    fn a_histogram_of_groups_counts_each_group_to_the_same_widths() {
+        let model = Model::from_lines([FIRST_READ, SECOND_READ, THIRD_READ, MINIMAL]);
+        let data = histogram_of(
+            &model,
+            State {
+                columns: vec![Column::Level, Column::Message],
+                view: ViewMode::Grouped(vec![Column::Level]),
+                ..State::default()
+            },
+        );
+        let DataKind::Grouped(groups) = data.kind else {
+            panic!("not grouped: {:?}", data.kind);
+        };
+        let rows: Vec<_> = groups.iter().map(|(_, t)| t.rows.clone()).collect();
+        // Padded to the widest value of any group, since the groups are
+        // drawn under one set of columns.
+        assert_eq!(
+            rows,
+            [
+                vec![vec!["b:       1"]],
+                vec![vec!["c:       1"], vec!["minimal: 1"]],
+                vec![vec!["a:       1"]],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_span_s_histogram_counts_every_event_inside_it_however_deep() {
+        let model = Model::from_lines([
+            spanned(1, "x", &[("a", 1)]),
+            spanned(2, "x", &[("a", 1), ("b", 1)]),
+            spanned(3, "y", &[("a", 1), ("b", 1)]),
+        ]);
+        let tree = spans_view(
+            &model,
+            State {
+                histogram: true,
+                ..State::default()
+            },
+        );
+        assert_eq!(
+            outlines(&tree),
+            [r#"a["x: 2", "y: 1"][b["x: 1", "y: 1"][]]"#]
+        );
+        // The root holds every event there is.
+        assert_eq!(tree.root.events.rows, [["x: 2"], ["y: 1"]]);
+    }
+
+    #[test]
+    fn a_span_keeps_its_time_range_in_a_histogram_but_its_counts_have_no_time() {
+        let model = Model::from_lines([spanned(1, "x", &[("a", 1)]), spanned(2, "y", &[("a", 1)])]);
+        let state = State {
+            columns: vec![Column::Date, Column::Time, Column::Message],
+            view: ViewMode::Spans,
+            histogram: true,
+            ..State::default()
+        };
+        let data = Cache::new().render(&model, &state);
+        assert_eq!(data.headers, ["time ▲", "message"]);
+        let DataKind::Tree(tree) = data.kind else {
+            panic!("not a tree");
+        };
+        let a = &tree.root.children[0];
+        assert_eq!(a.row, ["07:04:38.000001-000002", ""]);
+        assert_eq!(a.events.rows, [["", "x: 1"], ["", "y: 1"]]);
     }
 }

@@ -21,11 +21,14 @@ Options:
 ## Features
 
 - Sort, filter, group, and search data.
-- Display data grouped by span or all events.
-- Show onlt relevant columns of data.
+- Histograms of events.
+- Group events by span in a tree of spans.
+- Show only relevant columns of data.
 - Persisted sessions with rich history support.
 
 TODO:
 
-- Compare events to help find anomalous data.
 - If attached to a loggee process, restart with managed parameters to control log output.
+- Support multiple logged processes.
+- Correlate logs from multiple files/processes.
+- Outlier identification, cluster identification

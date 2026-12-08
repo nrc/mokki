@@ -140,6 +140,7 @@ mod tests {
             search: Some("it's".to_owned()),
             highlight: Some("fail".to_owned()),
             view: ViewMode::Spans,
+            histogram: true,
         }
     }
 
@@ -217,7 +218,7 @@ mod tests {
              Columns: message, level\n\
              Highlight: \"fail\"\n\
              Ungrouped\n\
-             View: spans"
+             View: spans, histogram"
         );
     }
 

@@ -609,6 +609,7 @@ mod tests {
             search: search.map(str::to_owned),
             highlight: None,
             view: ViewMode::Events,
+            histogram: false,
         }
     }
 
@@ -850,6 +851,7 @@ mod tests {
             search: None,
             highlight: None,
             view: ViewMode::Events,
+            histogram: false,
         };
         let data = Cache::new().render(&model, &state);
         let DataKind::Table(table) = data.kind else {

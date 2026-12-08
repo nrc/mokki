@@ -258,6 +258,7 @@ mod tests {
             search: Some("boom".to_owned()),
             highlight: Some("bang".to_owned()),
             view: ViewMode::Spans,
+            histogram: true,
         }
     }
 

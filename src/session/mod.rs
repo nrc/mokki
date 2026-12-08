@@ -1160,6 +1160,9 @@ pub struct State {
     /// Left out of the summary, unlike the rest, except for the grouping: the
     /// table says which it is showing by its rows.
     pub view: ViewMode,
+    /// Whether each table is drawn as a count of the events holding each value
+    /// of each column, rather than the events themselves; see `view`.
+    pub histogram: bool,
 }
 
 impl State {
@@ -1221,6 +1224,7 @@ impl Default for State {
             search: None,
             highlight: None,
             view: ViewMode::Events,
+            histogram: false,
         }
     }
 }
