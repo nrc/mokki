@@ -255,7 +255,8 @@ impl SpanNav {
     ///
     /// A span without spans inside it has only collapsed and its events to
     /// go between, since showing its spans would show nothing, and one
-    /// without events only collapsed and its spans.
+    /// without events only collapsed and its spans. With `all`, the events
+    /// of the spans inside it on show count as its own.
     ///
     /// A span at the deepest level has its spans past what is drawn, so it
     /// opens to its events alone first. Opening it again moves the window
@@ -271,14 +272,15 @@ impl SpanNav {
         let line = lines.get(self.selected(&lines))?;
         let node = line.node;
         let deepest = !node.children.is_empty() && line.level >= LEVELS;
-        let (to, down) = match self.opening(node, line.level)? {
+        let events = has_events(node, line.level, all);
+        let (to, down) = match self.opening(node, line.level, all)? {
             // Its events alone would be nothing on show, so it goes straight
             // on down.
-            Opening::Collapsed if deepest && node.events.rows.is_empty() => (Opening::Full, true),
+            Opening::Collapsed if deepest && !events => (Opening::Full, true),
             Opening::Full if deepest => (Opening::Full, true),
             Opening::Collapsed if !shows_spans(node, line.level) => (Opening::Full, false),
             Opening::Collapsed => (Opening::Spans, false),
-            Opening::Spans if node.events.rows.is_empty() => (Opening::Collapsed, false),
+            Opening::Spans if !events => (Opening::Collapsed, false),
             Opening::Spans => (Opening::Full, false),
             Opening::Full => (Opening::Collapsed, false),
         };
@@ -302,7 +304,7 @@ impl SpanNav {
             return up.then(|| self.up(tree)).flatten();
         };
         let node = line.node;
-        let to = match self.opening(node, line.level) {
+        let to = match self.opening(node, line.level, all) {
             Some(Opening::Collapsed) | None if line.level == 1 && up => {
                 self.selected = Some((node.id, None));
                 return self.up(tree);
@@ -310,7 +312,7 @@ impl SpanNav {
             None => return None,
             Some(Opening::Full) if shows_spans(node, line.level) => Opening::Spans,
             Some(Opening::Full | Opening::Spans) => Opening::Collapsed,
-            Some(Opening::Collapsed) if node.events.rows.is_empty() => Opening::Spans,
+            Some(Opening::Collapsed) if !has_events(node, line.level, all) => Opening::Spans,
             Some(Opening::Collapsed) => Opening::Full,
         };
         self.put(&lines, line, to, all, false, false)
@@ -429,14 +431,17 @@ impl SpanNav {
     /// A span at the deepest level with spans inside it is taken as one
     /// with only events, since its spans are past what is drawn: it is
     /// collapsed unless its events are on show, whatever it was left as.
-    fn opening(&self, node: &SpanNode, level: usize) -> Option<Opening> {
+    ///
+    /// With `all`, a span is all the way open with the spans inside it, so
+    /// their events count as its own; see [`has_events`].
+    fn opening(&self, node: &SpanNode, level: usize, all: bool) -> Option<Opening> {
         if node.children.is_empty() && node.events.rows.is_empty() {
             return None;
         }
         let spans = shows_spans(node, level);
         Some(if self.collapsed.contains(&node.path) {
             Opening::Collapsed
-        } else if self.full.contains(&node.path) && !node.events.rows.is_empty() {
+        } else if self.full.contains(&node.path) && has_events(node, level, all) {
             Opening::Full
         } else if spans {
             Opening::Spans
@@ -499,7 +504,7 @@ impl SpanNav {
                 1 => "",
                 _ => tree::branch(last),
             };
-            let opening = self.opening(node, level);
+            let opening = self.opening(node, level, false);
             let shown = shows_spans(node, level);
             let mark = match opening {
                 Some(Opening::Collapsed) => COLLAPSED,
@@ -590,6 +595,15 @@ impl SpanNav {
 /// any, and they are not past the deepest level.
 fn shows_spans(node: &SpanNode, level: usize) -> bool {
     !node.children.is_empty() && level < LEVELS
+}
+
+/// Whether `node`, at `level`, has events to show: its own, or with `all`,
+/// those of the spans inside it which are on show.
+fn has_events(node: &SpanNode, level: usize, all: bool) -> bool {
+    !node.events.rows.is_empty()
+        || all
+            && shows_spans(node, level)
+            && node.children.iter().any(|c| has_events(c, level + 1, all))
 }
 
 /// A line of the tree column, the name cut short so that the tree in front
@@ -833,6 +847,33 @@ mod tests {
                 "      "
             ]
         );
+    }
+
+    #[test]
+    fn with_shift_a_span_counts_the_events_of_the_spans_inside_it() {
+        // `a` has no events of its own, so alone it has only two states, but
+        // with shift opening it all the way shows `b`'s events. Under the
+        // root, since left on a collapsed span at the top goes up to it.
+        let tree = windowed(&[&["a", "b"]], None);
+        let mut nav = SpanNav {
+            rooted: true,
+            ..SpanNav::default()
+        };
+        select(&mut nav, &tree, "a");
+        let full = ["<root> ▾", "└─ a ▾", "   └─ b (1)", "      ", "      "];
+        nav.expand(&tree, true, false);
+        assert_eq!(cells(&nav, &tree), full);
+        nav.expand(&tree, true, false);
+        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▸"]);
+        nav.expand(&tree, true, false);
+        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▾", "   └─ b (1) ▸"]);
+        nav.collapse(&tree, true);
+        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▸"]);
+        nav.collapse(&tree, true);
+        assert_eq!(cells(&nav, &tree), full);
+        // Without shift, `a` alone still has two.
+        nav.expand(&tree, false, false);
+        assert_eq!(cells(&nav, &tree), ["<root> ▾", "└─ a ▸"]);
     }
 
     #[test]
