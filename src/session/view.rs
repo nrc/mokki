@@ -48,6 +48,11 @@ pub struct ViewState {
     close_sidebar_of: Option<&'static str>,
     shown_init_sidebar_msg: bool,
     pub terminate: bool,
+    /// Moved each time the content is replaced other than by more of the
+    /// input arriving: the view sizes the main panel's columns when this
+    /// moves, and holds them as rows arrive under them; see
+    /// [`ViewState::set_reloaded_content`].
+    pub(crate) layout: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,6 +104,7 @@ impl ViewState {
     ) {
         self.status.update_from_state(state);
         self.content = cache.render(model, state);
+        self.layout += 1;
         self.status.message = message_for(&self.content, view_state.message);
         self.input_message = String::new();
         self.shown_init_sidebar_msg = view_state.shown_init_sidebar_msg;
@@ -120,6 +126,14 @@ impl ViewState {
     /// `Tui::draw_main` -- which leaves the status bar to say why the panel
     /// is empty.
     pub fn set_content(&mut self, content: display::Data) {
+        self.layout += 1;
+        self.set_reloaded_content(content);
+    }
+
+    /// [`ViewState::set_content`] for the same view of more of the input, as
+    /// a watched file or a command's output grows: the columns keep the widths
+    /// they had, so that they do not move under the user as rows arrive.
+    pub(crate) fn set_reloaded_content(&mut self, content: display::Data) {
         self.status.message = message_for(&content, self.status.message.clone());
         self.content = content;
     }

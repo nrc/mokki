@@ -122,6 +122,11 @@ pub struct Tui {
     side_extent: Cell<(usize, u16)>,
     /// What the session last said to draw; see [`Shown`].
     shown: RefCell<Shown>,
+    /// The widest cell in each of the main panel's columns, before they are
+    /// fitted to the panel, and what they were measured under. Kept so that
+    /// the columns hold still as more of the input arrives; see
+    /// `Tui::laid_out`.
+    widths: RefCell<Option<(WidthsKey, Vec<usize>)>>,
     /// Set by whatever is rereading the input, or a command printing, to say
     /// the session has moved under us; see [`Woken`].
     woken: Arc<Woken>,
@@ -134,6 +139,10 @@ pub struct Tui {
     /// line ends the walk -- and this is only what to draw.
     history: Option<(String, usize, usize)>,
 }
+
+/// What the main panel's columns were measured under: the [`Shown::layout`],
+/// and whether the spans view showed its root.
+type WidthsKey = (u64, bool);
 
 /// The parts of a [`ViewState`] the TUI draws, as of the last
 /// [`View::invalidate`].
@@ -159,6 +168,8 @@ struct Shown {
     /// What the session has to say about the line last run, drawn in the input
     /// panel under it. Empty when there is nothing to say.
     input_message: String,
+    /// See [`ViewState::layout`].
+    layout: u64,
 }
 
 impl Shown {
@@ -185,6 +196,7 @@ impl Shown {
                 tails: side_bar.tails(),
             }),
             input_message: state.input_message.clone(),
+            layout: state.layout,
         }
     }
 }
@@ -261,6 +273,7 @@ impl Tui {
             side_extent: Cell::new((0, 0)),
             body_height: Cell::new(0),
             shown: RefCell::new(shown),
+            widths: RefCell::new(None),
             woken: Arc::new(Woken::default()),
             history: None,
         }
@@ -329,7 +342,7 @@ impl Tui {
         let block = panel_block().title("Sawmill");
         let text = self.status_text(&shown.status, block.inner(screen.status_bar).width);
         frame.render_widget(Paragraph::new(text).block(block), screen.status_bar);
-        self.draw_main(frame, screen.main_panel, &shown.content);
+        self.draw_main(frame, screen.main_panel, &shown.content, shown.layout);
         if let Some((area, side_bar)) = screen.side_panel.zip(shown.side_bar.as_ref()) {
             self.draw_side(frame, area, side_bar);
         }

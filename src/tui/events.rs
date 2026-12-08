@@ -1124,9 +1124,9 @@ mod tests {
         tui.handle_event(press(KeyCode::Down));
         tui.handle_event(press(KeyCode::Tab));
         let panel = main_panel(&tui, 60, 30);
-        assert_eq!(panel[2], "└─ b (1)  07:04:38.000000");
-        assert_eq!(panel[5], "x ▾       07:04:38.000001");
-        assert_eq!(panel[6], "└─ b (1)  07:04:38.000001");
+        assert_eq!(panel[2], "└─ b (1)    07:04:38.000000");
+        assert_eq!(panel[5], "x ▾         07:04:38.000001");
+        assert_eq!(panel[6], "└─ b (1)    07:04:38.000001");
         tui.handle_event(press(KeyCode::BackTab));
         assert_eq!(main_panel(&tui, 60, 30)[4], "└─ b (1) ▸  07:04:38.000001");
         assert_eq!(tui.focus, Focus::Main);
@@ -1178,7 +1178,7 @@ mod tests {
         tui.handle_event(press(KeyCode::Right));
         assert_eq!(
             main_panel(&tui, 60, 20)[1..3],
-            ["a (1) ▸  07:04:38.000000-000001", ""]
+            ["a (1) ▸     07:04:38.000000-0000", ""]
         );
 
         // With shift, `b` goes the same way as `a`: round to its events.
@@ -1186,8 +1186,8 @@ mod tests {
         tui.handle_event(shifted(KeyCode::Right));
         tui.handle_event(shifted(KeyCode::Right));
         let panel = main_panel(&tui, 60, 20);
-        assert_eq!(panel[4], "└─ b (1)  07:04:38.000001");
-        assert_eq!(panel[5], "          07:04:38.000001         m        info");
+        assert_eq!(panel[4], "└─ b (1)    07:04:38.000001");
+        assert_eq!(panel[5], "            07:04:38.000001       m        info");
 
         // Left is the same steps backwards.
         tui.handle_event(shifted(KeyCode::Left));

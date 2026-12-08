@@ -10,7 +10,7 @@ use ratatui::widgets::{
 
 use super::events::Focus;
 use super::screen::{panel_block, panel_title};
-use super::{Tui, centred, styled_line};
+use super::{Tui, WidthsKey, centred, styled_line};
 use crate::data::display::{self, Data, DataKind};
 
 /// The columns left blank between one table column and the next.
@@ -76,15 +76,18 @@ fn text_width(text: &str) -> u16 {
 
 impl Tui {
     /// Draw whatever the session has rendered into the main panel.
-    pub(super) fn draw_main(&self, frame: &mut Frame, area: Rect, content: &Data) {
+    pub(super) fn draw_main(&self, frame: &mut Frame, area: Rect, content: &Data, layout: u64) {
         match &content.kind {
-            DataKind::Table(table) if !table.rows.is_empty() => self.draw_table(
-                frame,
-                area,
-                &content.headers,
-                &table.widths,
-                &table_lines(table).collect::<Vec<_>>(),
-            ),
+            DataKind::Table(table) if !table.rows.is_empty() => {
+                let widths = self.laid_out((layout, false), || table.widths.clone());
+                self.draw_table(
+                    frame,
+                    area,
+                    &content.headers,
+                    &widths,
+                    &table_lines(table).collect::<Vec<_>>(),
+                )
+            }
             DataKind::Grouped(groups) if !groups.is_empty() => {
                 let lines: Vec<TableLine> = groups
                     .iter()
@@ -94,17 +97,20 @@ impl Tui {
                             .chain([TableLine::Blank])
                     })
                     .collect();
-                let mut widths: Vec<usize> = Vec::new();
-                for (_, table) in groups {
-                    widths.resize(widths.len().max(table.widths.len()), 0);
-                    for (width, &w) in widths.iter_mut().zip(&table.widths) {
-                        *width = (*width).max(w);
+                let widths = self.laid_out((layout, false), || {
+                    let mut widths: Vec<usize> = Vec::new();
+                    for (_, table) in groups {
+                        widths.resize(widths.len().max(table.widths.len()), 0);
+                        for (width, &w) in widths.iter_mut().zip(&table.widths) {
+                            *width = (*width).max(w);
+                        }
                     }
-                }
+                    widths
+                });
                 self.draw_table(frame, area, &content.headers, &widths, &lines)
             }
             DataKind::Tree(tree) if !tree.is_empty() => {
-                self.draw_tree(frame, area, &content.headers, tree)
+                self.draw_tree(frame, area, &content.headers, tree, layout)
             }
             // A table with no rows is drawn as an empty panel rather than as
             // its headings over nothing: the headings say which columns are
@@ -114,6 +120,21 @@ impl Tui {
                 self.body_height.set(0);
                 frame.render_widget(self.main_block(), area);
             }
+        }
+    }
+
+    /// The widest cell in each column, as measured when the content was last
+    /// laid out under `key`, or by `measure` if it has not been.
+    ///
+    /// Measured again only when what is shown changes, and not as more of
+    /// the input arrives -- a wider row arriving would otherwise move every
+    /// column after it under the user as they read. The fitting to the panel
+    /// is done afresh on every frame, so a resized terminal still refits.
+    fn laid_out(&self, key: WidthsKey, measure: impl FnOnce() -> Vec<usize>) -> Vec<usize> {
+        let mut cached = self.widths.borrow_mut();
+        match &*cached {
+            Some((k, widths)) if *k == key => widths.clone(),
+            _ => cached.insert((key, measure())).1.clone(),
         }
     }
 
@@ -198,9 +219,16 @@ impl Tui {
     /// other columns, under headings held at the top as a table's are.
     ///
     /// The columns are sized to every row in the tree, the events' included,
-    /// rather than to the rows on show, so that they hold still as the tree is
-    /// walked.
-    fn draw_tree(&self, frame: &mut Frame, area: Rect, headers: &[String], tree: &display::Tree) {
+    /// and the tree column to every span opened all the way, rather than to
+    /// the rows on show, so that they hold still as the tree is walked.
+    fn draw_tree(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        headers: &[String],
+        tree: &display::Tree,
+        layout: u64,
+    ) {
         let block = self.main_block();
         let inner = block.inner(area);
         let visible = inner.height.saturating_sub(1);
@@ -218,17 +246,21 @@ impl Tui {
             return;
         }
 
-        let tree_width = lines
-            .iter()
-            .map(|l| text_width(&l.cell))
-            .chain([text_width(&tree.heading)])
-            .max()
-            .unwrap_or(0);
+        // The tree column's width is kept in front of the others'.
+        let rooted = self.span_nav.shows_root(tree);
+        let widths = self.laid_out((layout, rooted), || {
+            let tree_width = self.span_nav.widest(tree).max(tree.heading.chars().count());
+            std::iter::once(tree_width)
+                .chain(tree.widths.iter().copied())
+                .collect()
+        });
+        let (&tree_width, widths) = widths.split_first().unwrap_or((&0, &[]));
+        let tree_width = u16::try_from(tree_width).unwrap_or(u16::MAX);
         let rest = inner
             .width
             .saturating_sub(tree_width.saturating_add(COLUMN_GAP));
         let widths = std::iter::once(tree_width)
-            .chain(column_widths(headers, &tree.widths, rest))
+            .chain(column_widths(headers, widths, rest))
             .map(Constraint::Length);
         let header = Row::new(
             std::iter::once(tree.heading.as_str()).chain(headers.iter().map(String::as_str)),
@@ -349,7 +381,7 @@ mod tests {
     use super::*;
     use crate::data::model::Model;
     use crate::input::InputSource;
-    use crate::session::{Session, State};
+    use crate::session::{Session, State, View, ViewState};
     use crate::tui::test_utils::*;
 
     /// The scrollbar's thumb, as ratatui draws it: what the tests look for to
@@ -524,6 +556,28 @@ mod tests {
     #[test]
     fn a_table_with_no_columns_asks_for_no_widths() {
         assert!(widths(&[], &[], 40).is_empty());
+    }
+    #[test]
+    fn rows_arriving_leave_the_columns_where_they_were() {
+        // A wider row arriving as a watched file grows would otherwise move
+        // every column after it under the user as they read; only a change to
+        // what is shown measures them again.
+        let tui = tui();
+        let mut view_state = ViewState::default();
+        let narrow = &[&["1", "x"][..]];
+        let wide = &[&["1", "x"][..], &["12345", "y"]];
+        let header = |tui: &Tui| main_panel(tui, 40, 20)[0].clone();
+
+        view_state.set_content(table(&["a", "b"], narrow));
+        tui.invalidate(&view_state);
+        let before = header(&tui);
+        view_state.set_reloaded_content(table(&["a", "b"], wide));
+        tui.invalidate(&view_state);
+        assert_eq!(header(&tui), before);
+
+        view_state.set_content(table(&["a", "b"], wide));
+        tui.invalidate(&view_state);
+        assert_ne!(header(&tui), before);
     }
     #[test]
     fn a_table_is_drawn_with_its_header_over_its_rows() {

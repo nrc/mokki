@@ -553,7 +553,7 @@ impl Session {
         // reached: the events are new, but where they are being looked at from
         // is not.
         self.view_state
-            .set_content(self.render_cache.render(&self.model, &self.state));
+            .set_reloaded_content(self.render_cache.render(&self.model, &self.state));
         // Nothing is saved: the state and the history have not moved, and the
         // model is not part of the session file.
         true

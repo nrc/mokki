@@ -184,6 +184,12 @@ impl SpanNav {
         lines
     }
 
+    /// The widest a line of the tree column can be, however its spans are
+    /// opened and closed, so that the column holds still as they are.
+    pub(super) fn widest(&self, tree: &Tree) -> usize {
+        widest(self.top(tree), tree.histogram, 1, &mut String::new())
+    }
+
     /// How many spans and events there are, on show or not.
     pub(super) fn total(&self, tree: &Tree) -> usize {
         self.top(tree).iter().map(|n| n.count).sum()
@@ -197,7 +203,7 @@ impl SpanNav {
     }
 
     /// Whether the root is at the top of the tree; see [`SpanNav::rooted`].
-    fn shows_root(&self, tree: &Tree) -> bool {
+    pub(super) fn shows_root(&self, tree: &Tree) -> bool {
         self.rooted && tree.window.is_none()
     }
 
@@ -602,6 +608,45 @@ impl SpanNav {
     }
 }
 
+/// [`SpanNav::widest`] for `nodes`, siblings at `level`, as
+/// [`SpanNav::walk`] would draw them with every span opened all the way, but
+/// each marked as though collapsed: a span shows a mark of that width unless
+/// it is open, and one open all the way shows none.
+fn widest(nodes: &[SpanNode], histogram: bool, level: usize, rails: &mut String) -> usize {
+    let mut max = 0;
+    for (i, node) in nodes.iter().enumerate() {
+        let last = i + 1 == nodes.len();
+        let branch = match level {
+            1 => "",
+            _ => tree::branch(last),
+        };
+        let events = node.events.rows.len();
+        let mut mark = match events {
+            n if n > 0 && !histogram => format!(" ({n})"),
+            _ => String::new(),
+        };
+        if events > 0 || !node.children.is_empty() {
+            mark.push_str(COLLAPSED);
+        }
+        let (cell, _) = cell(&format!("{rails}{branch}"), &node.name, &mark, &[]);
+        max = max.max(cell.chars().count());
+
+        let len = rails.len();
+        if level > 1 {
+            rails.push_str(tree::rail(last));
+        }
+        if events > 0 {
+            // The line down beside the events to the spans after them.
+            max = max.max(rails.chars().count() + 1);
+        }
+        if shows_spans(node, level) {
+            max = max.max(widest(&node.children, histogram, level + 1, rails));
+        }
+        rails.truncate(len);
+    }
+    max
+}
+
 /// Whether the spans inside `node`, at `level`, can be drawn: whether it has
 /// any, and they are not past the deepest level.
 fn shows_spans(node: &SpanNode, level: usize) -> bool {
@@ -727,6 +772,23 @@ mod tests {
             events,
             [0, 1].map(|i| Some(Current::Event(EventId::from_index(i))))
         );
+    }
+
+    #[test]
+    fn the_tree_column_is_as_wide_however_the_spans_are_opened() {
+        // Open all the way, a span with spans inside it drops its mark, so a
+        // column sized to the lines on show narrows as it opens and widens
+        // again as it closes.
+        let tree = filtered(&[&["alpha"], &["alpha", "b"]], None);
+        let mut nav = SpanNav::default();
+        let mut drawn = Vec::new();
+        for _ in 0..3 {
+            let cells = cells(&nav, &tree);
+            drawn.push(cells.iter().map(|c| c.chars().count()).max().unwrap());
+            assert_eq!(nav.widest(&tree), 11);
+            nav.expand(&tree, false, false);
+        }
+        assert_eq!(drawn, [11, 10, 11]);
     }
 
     /// Move the selection down to the span named `name`.
