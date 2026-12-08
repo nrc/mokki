@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        CmdState, Command,
+        CmdState, Command, Shorthand,
         args::ParsedArg,
         cmds::search::{complete_arg, term},
         quote,
@@ -31,7 +31,7 @@ With no argument, resets the highlighted term.
                 },
                 reset: |state| state.highlight = None,
             }),
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: highlight,
             complete_arg,
         }

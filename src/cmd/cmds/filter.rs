@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        CmdState, Command,
+        CmdState, Command, Shorthand,
         args::{ParsedArg, ParsedArgKind, Symbol},
         cmds::placeholder_arg,
         predicate::Predicate,
@@ -84,14 +84,14 @@ Where:
   - `field(NAME)` - to identify a custom field (accepts prefixes),
   - `group(ID)` - any field which is part of a group (`fields by event` lists IDs).
 - Any fragment may be wrapped in parentheses for precedence.
-- A `string` is a single word or a quoted string, 
+- A `string` is a single word or a quoted string,
 
 ## Operators
 
 - `==`, `!=`, `<`, `>`, `<=`, and `>=` have their usual meanings,
 - `>>` is the 'contains' operator - true if the rhs is a substring of the lhs,
-- `>>>` is 'starts with' - true if the rhs is a prefix of the rhs,
-- `>><` is 'ends with' - true if the rhs is a suffix of the rhs,
+- `>>>` is 'starts with' - true if the rhs is a prefix of the lhs,
+- `>><` is 'ends with' - true if the rhs is a suffix of the lhs,
 - `<<` is 'within' - true if the lhs is within the rhs which must be a range,
 - `..` and `..=` define ranges, exclusive or inclusive of the upper limit.
 
@@ -99,9 +99,9 @@ A `COL` as an expression with no operators is true if there is any value in that
 
 ## Spans
 
-Spans are identified using a path notation, using `|>` as the path operator. E.g., a span called `request` inside a span called `serve` is identified using `serve |> request`. These paths can be used in strings in the filter predicate syntax. Comparisons of spans are based on these paths. E.g., `span >>< request` finds includes all events whose span is `request`, wherever that is in the span tree. `span >>> serve` refers to all spans called `serve` and all spans nested inside them.
+Spans are identified using a path notation, using `|>` as the path operator. E.g., a span called `request` inside a span called `serve` is identified using `serve |> request`. These paths can be used in strings in the filter predicate syntax. Comparisons of spans are based on these paths. E.g., `span >>< request` finds all events whose span is `request`, wherever that is in the span tree. `span >>> serve` refers to all spans called `serve` and all spans nested inside them.
 
-In the spans view, an event is treated as if it has all of it's spans fields (the event's field takes priority if a field is present in both). The effect is that if a span is shown based on its fields, then all of its events are shown. Likewise, if any event is shown, then its span will also be shown.
+In the spans view, an event is treated as if it has all of its spans' fields (the event's field takes priority if a field is present in both). The effect is that if a span is shown based on its fields, then all of its events are shown. Likewise, if any event is shown, then its span will also be shown.
 
 ",
                 available_columns!()
@@ -115,7 +115,7 @@ In the spans view, an event is treated as if it has all of it's spans fields (th
                 },
                 reset: |state| state.filter = None,
             }),
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: filter,
             complete_arg,
         }

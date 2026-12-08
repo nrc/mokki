@@ -1,4 +1,4 @@
-use std::{convert::Infallible, fmt, str::FromStr};
+use std::{convert::Infallible, fmt, mem::take, str::FromStr};
 
 use crate::{InputError, UserError};
 
@@ -95,7 +95,7 @@ pub struct Atom {
 ///
 /// A quoted value keeps its text and not its quotes, as a quoted [`Atom`]
 /// does, so the text is what was typed apart from those.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pair {
     text: String,
     /// Byte offsets into `text`, not character positions: this is sliced
@@ -144,7 +144,7 @@ impl Pair {
 /// A module path is what a target is, and quoting one to get it past the `:`
 /// of a pair is a chore; `::` is never the start of a pair's value, so it is
 /// free to mean this instead.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Path {
     /// One atom per word, each where it was typed, and none of them quoted.
     ///
@@ -330,8 +330,6 @@ pub enum Symbol {
     Lt,
     Gte,
     Lte,
-    RightArrow,
-    At,
     Not,
     Contains,
     StartsWith,
@@ -359,8 +357,6 @@ impl fmt::Display for Symbol {
             Symbol::Lt => "<",
             Symbol::Gte => ">=",
             Symbol::Lte => "<=",
-            Symbol::RightArrow => "=>",
-            Symbol::At => "@",
             Symbol::Not => "!",
             Symbol::Contains => ">>",
             Symbol::StartsWith => ">>>",
@@ -390,8 +386,6 @@ impl FromStr for Symbol {
             "<" => Symbol::Lt,
             ">=" => Symbol::Gte,
             "<=" => Symbol::Lte,
-            "=>" => Symbol::RightArrow,
-            "@" => Symbol::At,
             "!" => Symbol::Not,
             ">>" => Symbol::Contains,
             ">>>" => Symbol::StartsWith,
@@ -566,6 +560,18 @@ impl OpenGroup {
     }
 }
 
+/// What [`parse_args_and_positions`] is in the middle of reading. Groups are
+/// not here: those are on its stack.
+enum Lexing {
+    Atom {
+        text: String,
+        quoted: bool,
+        position: u32,
+    },
+    Path(Path),
+    Pair(Pair),
+}
+
 /// The error for a character which can go nowhere it has been typed.
 fn unexpected(i: usize, c: char) -> UserError {
     InputError::new(i, 1, format!("Unexpected character in arguments: `{c}`")).into()
@@ -653,7 +659,7 @@ pub(super) fn parse_args_and_positions(
     }
 
     macro_rules! push {
-        (path $p:ident) => {
+        (path $p:expr) => {
             let mut p = $p;
             let first = p.segments[0].position;
             // Only the last word is still open: each of the others was
@@ -668,7 +674,7 @@ pub(super) fn parse_args_and_positions(
                 first as usize
             );
         };
-        (pair $p:ident) => {
+        (pair $p:expr) => {
             // A pair is typed from its name, which is where the `:` was
             // remembered from.
             emit!(
@@ -677,28 +683,6 @@ pub(super) fn parse_args_and_positions(
                     closed: closes,
                 },
                 pair_pos as usize
-            );
-        };
-        ($s:ident, $q:expr, $p:expr) => {
-            // How much of the line the text took: `i` is the character which
-            // ends the atom and `$p` is where its text began, so an escape is
-            // counted as the two characters it was typed as rather than as
-            // the one it stands for.
-            let width = narrow_width(narrow(index).saturating_sub($p));
-            // An atom's own position leaves the opening quote out; the quote
-            // was typed, so it is part of the argument for anything which
-            // means to replace the whole of it.
-            emit!(
-                ParsedArg {
-                    kind: ParsedArgKind::Atom(Atom {
-                        text: $s,
-                        quoted: $q,
-                        position: $p,
-                        width,
-                    }),
-                    closed: closes,
-                },
-                if $q { $p - 1 } else { $p } as usize
             );
         };
         (range) => {
@@ -731,6 +715,58 @@ pub(super) fn parse_args_and_positions(
             let at = group.at;
             emit!(ParsedArg::closed(group.close(index + 1)), at);
         };
+        ($s:expr, $q:expr, $p:expr) => {
+            // How much of the line the text took: `i` is the character which
+            // ends the atom and `$p` is where its text began, so an escape is
+            // counted as the two characters it was typed as rather than as
+            // the one it stands for.
+            let width = narrow_width(narrow(index).saturating_sub($p));
+            // An atom's own position leaves the opening quote out; the quote
+            // was typed, so it is part of the argument for anything which
+            // means to replace the whole of it.
+            emit!(
+                ParsedArg {
+                    kind: ParsedArgKind::Atom(Atom {
+                        text: $s,
+                        quoted: $q,
+                        position: $p,
+                        width,
+                    }),
+                    closed: closes,
+                },
+                if $q { $p - 1 } else { $p } as usize
+            );
+        };
+    }
+
+    // An atom begun at `$position` with `$text`.
+    macro_rules! start {
+        ($text:expr, $quoted:expr, $position:expr) => {
+            state = Some(Lexing::Atom {
+                text: $text,
+                quoted: $quoted,
+                position: $position,
+            })
+        };
+    }
+
+    // A quoted atom begun by the quote `$c`.
+    macro_rules! open_quote {
+        ($c:expr) => {
+            start!(String::new(), true, narrow(index + 1));
+            quoted = Some($c);
+            quote_pos = index;
+        };
+    }
+
+    macro_rules! open_group {
+        ($at:expr) => {
+            stack.push(OpenGroup {
+                at: $at,
+                callee: None,
+                args: Vec::new(),
+            })
+        };
     }
 
     for (i, c) in input.chars().chain([' ']).enumerate() {
@@ -761,27 +797,19 @@ pub(super) fn parse_args_and_positions(
                 )
                 .into());
             };
-            // An escape only starts inside a quote, and a quote is only open
-            // while one of these two is being read.
-            state = match state {
-                Some(ParsedArgKind::Atom(mut a)) => {
-                    a.text.push(c);
-                    Some(ParsedArgKind::Atom(a))
-                }
-                Some(ParsedArgKind::Pair(mut p)) => {
-                    p.push_value(c);
-                    Some(ParsedArgKind::Pair(p))
-                }
+            match &mut state {
+                Some(Lexing::Atom { text, .. }) => text.push(c),
+                Some(Lexing::Pair(p)) => p.push_value(c),
                 _ => unreachable!("an escape is only read inside a quoted argument"),
-            };
+            }
             continue;
         }
 
-        match state {
+        match &mut state {
             None => match c {
                 // A word, a sign -- which starts a word -- or a run of symbols.
                 c if is_word(c) || is_symbol(c) || c == '+' || c == '-' => {
-                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
+                    start!(c.to_string(), false, narrow(i));
                 }
                 '.' if chars.get(i + 1) == Some(&'.') => {
                     push!(range);
@@ -793,190 +821,142 @@ pub(super) fn parse_args_and_positions(
                 '.' if chars.get(i + 1).is_some_and(char::is_ascii_digit)
                     && (i == 0 || chars[i - 1] != '.') =>
                 {
-                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
+                    start!(c.to_string(), false, narrow(i));
                 }
-                '(' => {
-                    stack.push(OpenGroup {
-                        at: i,
-                        callee: None,
-                        args: Vec::new(),
-                    });
-                    state = None;
-                }
+                '(' => open_group!(i),
                 ')' if !stack.is_empty() => {
                     push!();
-                    state = None;
                 }
-                c if c.is_whitespace() || c == ',' => {
-                    // ignore ws
-                }
+                c if c.is_whitespace() || c == ',' => {}
                 '\'' | '"' => {
-                    state = Some(ParsedArgKind::atom(String::new(), true, narrow(i + 1)));
-                    quoted = Some(c);
-                    quote_pos = i;
+                    open_quote!(c);
                 }
-                _ => {
-                    return Err(unexpected(i, c));
-                }
+                _ => return Err(unexpected(i, c)),
             },
-            Some(ParsedArgKind::Atom(Atom {
-                text: mut s,
+            Some(Lexing::Atom {
+                text,
                 quoted: was_quoted,
-                position: pos,
-                // Worked out again by `push!` when the atom is finished: how
-                // wide it is is not known while it is still being read.
-                width: _,
-            })) => match c {
-                '\'' | '"' => match quoted {
-                    None => {
-                        push!(s, was_quoted, pos);
-                        state = Some(ParsedArgKind::atom(String::new(), true, narrow(i + 1)));
-                        quoted = Some(c);
-                        quote_pos = i;
-                    }
-                    Some(q @ '\'' | q @ '"') => {
-                        if c == q {
-                            push!(s, was_quoted, pos);
+                position,
+            }) => {
+                let (was_quoted, pos) = (*was_quoted, *position);
+                match c {
+                    '\'' | '"' => match quoted {
+                        None => {
+                            push!(take(text), was_quoted, pos);
+                            open_quote!(c);
+                        }
+                        Some(q) if c == q => {
+                            push!(take(text), was_quoted, pos);
                             quoted = None;
                             state = None;
-                        } else {
-                            s.push(c);
-                            state = Some(ParsedArgKind::atom(s, was_quoted, pos));
                         }
-                    }
-                    _ => unreachable!(),
-                },
-                '\\' if quoted.is_some() => {
-                    escape = Some(i);
-                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
-                }
-                c if quoted.is_some() => {
-                    s.push(c);
-                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
-                }
-                // A word and a `::` touching it start a path rather than a
-                // pair, which would have nothing to do with the second `:`.
-                // Only a word: a sign or a run of symbols names no module.
-                ':' if chars.get(i + 1) == Some(&':') && s.starts_with(is_word) => {
-                    skip = 1;
-                    let first = Atom {
-                        width: narrow_width(narrow(i).saturating_sub(pos)),
-                        text: s,
-                        quoted: false,
-                        position: pos,
-                    };
-                    let next = Atom {
-                        text: String::new(),
-                        quoted: false,
-                        position: narrow(i + 2),
-                        width: 0,
-                    };
-                    state = Some(ParsedArgKind::Path(Path {
-                        segments: vec![first, next],
-                    }));
-                }
-                ':' => {
-                    pair_pos = pos;
-                    let mut p = Pair::new(s);
-                    p.push_separator(c);
-                    state = Some(ParsedArgKind::Pair(p));
-                }
-                // An atom the `(` touches names a call rather than ending
-                // where the group begins; see [`ParsedArgKind::Call`]. A run
-                // of symbols is no name -- `!(level)` is `!` applied to a
-                // group -- and an atom is a run of one kind of character, so
-                // its last one says which it is.
-                '(' if !s.ends_with(is_symbol) => {
-                    // The whole call is the argument, so it starts where its
-                    // name does: that is the position the line would be cut
-                    // at, and the span an unclosed `(` is reported over.
-                    stack.push(OpenGroup {
-                        at: pos as usize,
-                        callee: Some(Atom {
-                            // The name ends where the `(` begins, and holds no
-                            // escapes: a call is only named by a bare word.
+                        Some(_) => text.push(c),
+                    },
+                    '\\' if quoted.is_some() => escape = Some(i),
+                    c if quoted.is_some() => text.push(c),
+                    // A word and a `::` touching it start a path rather than
+                    // a pair, which would have nothing to do with the second
+                    // `:`. Only a word: a sign or a run of symbols names no
+                    // module.
+                    ':' if chars.get(i + 1) == Some(&':') && text.starts_with(is_word) => {
+                        skip = 1;
+                        let first = Atom {
                             width: narrow_width(narrow(i).saturating_sub(pos)),
-                            text: s,
-                            quoted: was_quoted,
+                            text: take(text),
+                            quoted: false,
                             position: pos,
-                        }),
-                        args: Vec::new(),
-                    });
-                    state = None;
+                        };
+                        let next = Atom {
+                            text: String::new(),
+                            quoted: false,
+                            position: narrow(i + 2),
+                            width: 0,
+                        };
+                        state = Some(Lexing::Path(Path {
+                            segments: vec![first, next],
+                        }));
+                    }
+                    ':' => {
+                        pair_pos = pos;
+                        let mut p = Pair::new(take(text));
+                        p.push_separator(c);
+                        state = Some(Lexing::Pair(p));
+                    }
+                    // An atom the `(` touches names a call rather than ending
+                    // where the group begins; see [`ParsedArgKind::Call`]. A
+                    // run of symbols is no name -- `!(level)` is `!` applied
+                    // to a group -- and an atom is a run of one kind of
+                    // character, so its last one says which it is.
+                    '(' if !text.ends_with(is_symbol) => {
+                        // The whole call is the argument, so it starts where
+                        // its name does: that is the position the line would
+                        // be cut at, and the span an unclosed `(` is reported
+                        // over.
+                        stack.push(OpenGroup {
+                            at: pos as usize,
+                            callee: Some(Atom {
+                                // The name ends where the `(` begins, and
+                                // holds no escapes: a call is only named by a
+                                // bare word.
+                                width: narrow_width(narrow(i).saturating_sub(pos)),
+                                text: take(text),
+                                quoted: was_quoted,
+                                position: pos,
+                            }),
+                            args: Vec::new(),
+                        });
+                        state = None;
+                    }
+                    '(' => {
+                        push!(take(text), was_quoted, pos);
+                        open_group!(i);
+                        state = None;
+                    }
+                    ')' if !stack.is_empty() => {
+                        push!(take(text), was_quoted, pos);
+                        push!();
+                        state = None;
+                    }
+                    // An atom is a run of one kind of character, so its last
+                    // one says which kind it is, and the first character of
+                    // the other kind ends it. Whitespace between the two is
+                    // allowed, not needed. A sign begins a word here for the
+                    // reason it begins one at the start of an argument:
+                    // `time>-1` is `time`, `>`, `-1`.
+                    c if (is_symbol(c) && !text.ends_with(is_symbol))
+                        || (text.ends_with(is_symbol) && (is_word(c) || c == '+' || c == '-')) =>
+                    {
+                        push!(take(text), was_quoted, pos);
+                        start!(c.to_string(), false, narrow(i));
+                    }
+                    c if is_symbol(c) || is_word(c) => text.push(c),
+                    // Two dots end whatever they touch, so `1..5` is the
+                    // three arguments `1 .. 5` is -- which leaves `..`
+                    // spelling nothing inside a bare word.
+                    '.' if chars.get(i + 1) == Some(&'.') => {
+                        push!(take(text), was_quoted, pos);
+                        push!(range);
+                        state = None;
+                    }
+                    // `.` carries on a word -- a number, a version, a dotted
+                    // name -- but it starts neither a word nor a run of
+                    // symbols, so after one it is as unexpected as it is at
+                    // the start of an argument.
+                    '.' if !text.ends_with(is_symbol) => text.push(c),
+                    c if c.is_whitespace() || c == ',' => {
+                        push!(take(text), was_quoted, pos);
+                        state = None;
+                    }
+                    _ => return Err(unexpected(i, c)),
                 }
-                '(' => {
-                    push!(s, was_quoted, pos);
-                    stack.push(OpenGroup {
-                        at: i,
-                        callee: None,
-                        args: Vec::new(),
-                    });
-                    state = None;
-                }
-                ')' if !stack.is_empty() => {
-                    push!(s, was_quoted, pos);
-                    push!();
-                    state = None;
-                }
-                // An atom is a run of one kind of character, so its last one
-                // says which kind it is, and the first character of the other
-                // kind ends it. Whitespace between the two is allowed, not
-                // needed.
-                c if is_symbol(c) && !s.ends_with(is_symbol) => {
-                    push!(s, was_quoted, pos);
-                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
-                }
-                // A sign begins a word here for the reason it begins one at
-                // the start of an argument: `time>-1` is `time`, `>`, `-1`.
-                c if s.ends_with(is_symbol) && (is_word(c) || c == '+' || c == '-') => {
-                    push!(s, was_quoted, pos);
-                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
-                }
-                c if is_symbol(c) => {
-                    s.push(c);
-                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
-                }
-                c if is_word(c) => {
-                    s.push(c);
-                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
-                }
-                // Two dots end whatever they touch, so `1..5` is the three
-                // arguments `1 .. 5` is -- which leaves `..` spelling nothing
-                // inside a bare word.
-                '.' if chars.get(i + 1) == Some(&'.') => {
-                    push!(s, was_quoted, pos);
-                    push!(range);
-                    state = None;
-                }
-                // `.` carries on a word -- a number, a version, a dotted name
-                // -- but it starts neither a word nor a run of symbols, so
-                // after one it is as unexpected as it is at the start of an
-                // argument.
-                '.' if !s.ends_with(is_symbol) => {
-                    s.push(c);
-                    state = Some(ParsedArgKind::atom(s, was_quoted, pos));
-                }
-                c if c.is_whitespace() || c == ',' => {
-                    push!(s, was_quoted, pos);
-                    state = None;
-                }
-                _ => {
-                    return Err(unexpected(i, c));
-                }
-            },
-            Some(ParsedArgKind::Path(mut p)) => {
+            }
+            Some(Lexing::Path(p)) => {
                 let last = p.segments.last_mut().unwrap();
                 match c {
-                    c if is_word(c) => {
-                        last.text.push(c);
-                        state = Some(ParsedArgKind::Path(p));
-                    }
+                    c if is_word(c) => last.text.push(c),
                     // A word of a path is a word as an atom is: `.` carries
                     // one on but does not start one.
-                    '.' if !last.text.is_empty() => {
-                        last.text.push(c);
-                        state = Some(ParsedArgKind::Path(p));
-                    }
+                    '.' if !last.text.is_empty() => last.text.push(c),
                     ':' if !last.text.is_empty() && chars.get(i + 1) == Some(&':') => {
                         skip = 1;
                         last.width = narrow_width(narrow(i).saturating_sub(last.position));
@@ -986,12 +966,11 @@ pub(super) fn parse_args_and_positions(
                             position: narrow(i + 2),
                             width: 0,
                         });
-                        state = Some(ParsedArgKind::Path(p));
                     }
                     // The end of the arguments, after a `::`: a path still
                     // being typed; see `Path::segments`.
                     _ if last.text.is_empty() && !closes => {
-                        push!(path p);
+                        push!(path take(p));
                         state = None;
                     }
                     _ if last.text.is_empty() => {
@@ -1004,137 +983,91 @@ pub(super) fn parse_args_and_positions(
                         .into());
                     }
                     c if c.is_whitespace() || c == ',' => {
-                        push!(path p);
+                        push!(path take(p));
                         state = None;
                     }
                     c if is_symbol(c) => {
-                        push!(path p);
-                        state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
+                        push!(path take(p));
+                        start!(c.to_string(), false, narrow(i));
                     }
                     '\'' | '"' => {
-                        push!(path p);
-                        state = Some(ParsedArgKind::atom(String::new(), true, narrow(i + 1)));
-                        quoted = Some(c);
-                        quote_pos = i;
+                        push!(path take(p));
+                        open_quote!(c);
                     }
                     // A path names no call, so the parens which touch it are
                     // a group of their own, as they are after a pair.
                     '(' => {
-                        push!(path p);
-                        stack.push(OpenGroup {
-                            at: i,
-                            callee: None,
-                            args: Vec::new(),
-                        });
+                        push!(path take(p));
+                        open_group!(i);
                         state = None;
                     }
                     ')' if !stack.is_empty() => {
-                        push!(path p);
+                        push!(path take(p));
                         push!();
                         state = None;
                     }
-                    _ => {
-                        return Err(unexpected(i, c));
-                    }
+                    _ => return Err(unexpected(i, c)),
                 }
             }
-            // Neither is ever what is being read: a group is only ever on
-            // the stack, and a call is made out of one as its `)` pops it.
-            Some(ParsedArgKind::Group(_) | ParsedArgKind::Call(..)) => unreachable!(),
-            Some(ParsedArgKind::Pair(mut p)) => match c {
+            Some(Lexing::Pair(p)) => match c {
                 '\'' | '"' => match quoted {
+                    None if p.value().is_empty() => {
+                        quoted = Some(c);
+                        quote_pos = i;
+                    }
                     None => {
-                        if p.value().is_empty() {
-                            quoted = Some(c);
-                            quote_pos = i;
-                            state = Some(ParsedArgKind::Pair(p));
-                        } else {
-                            push!(pair p);
-                            state = Some(ParsedArgKind::atom(String::new(), true, narrow(i + 1)));
-                            quoted = Some(c);
-                            quote_pos = i;
-                        }
+                        push!(pair take(p));
+                        open_quote!(c);
                     }
-                    Some(q @ '\'' | q @ '"') => {
-                        if c == q {
-                            push!(pair p);
-                            quoted = None;
-                            state = None;
-                        } else {
-                            p.push_value(c);
-                            state = Some(ParsedArgKind::Pair(p));
-                        }
+                    Some(q) if c == q => {
+                        push!(pair take(p));
+                        quoted = None;
+                        state = None;
                     }
-                    _ => unreachable!(),
+                    Some(_) => p.push_value(c),
                 },
-                '\\' if quoted.is_some() => {
-                    escape = Some(i);
-                    state = Some(ParsedArgKind::Pair(p));
-                }
-                c if quoted.is_some() => {
-                    p.push_value(c);
-                    state = Some(ParsedArgKind::Pair(p));
-                }
+                '\\' if quoted.is_some() => escape = Some(i),
+                c if quoted.is_some() => p.push_value(c),
                 // The value is one atom, and a run of symbols is one atom,
                 // so `n: >=` is a pair -- but the word after that run is the
                 // next argument rather than more of the value.
                 c if is_symbol(c) && (p.value().is_empty() || p.value().ends_with(is_symbol)) => {
-                    p.push_value(c);
-                    state = Some(ParsedArgKind::Pair(p));
+                    p.push_value(c)
                 }
-                c if is_symbol(c) => {
-                    push!(pair p);
-                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
+                c if is_symbol(c)
+                    || (p.value().ends_with(is_symbol) && (is_word(c) || c == '+' || c == '-')) =>
+                {
+                    push!(pair take(p));
+                    start!(c.to_string(), false, narrow(i));
                 }
-                c if p.value().ends_with(is_symbol) && (is_word(c) || c == '+' || c == '-') => {
-                    push!(pair p);
-                    state = Some(ParsedArgKind::atom(c.to_string(), false, narrow(i)));
-                }
-                c if is_word(c) => {
-                    p.push_value(c);
-                    state = Some(ParsedArgKind::Pair(p));
-                }
-                '.' if !p.value().ends_with(is_symbol) => {
-                    p.push_value(c);
-                    state = Some(ParsedArgKind::Pair(p));
+                c if is_word(c) => p.push_value(c),
+                '.' if !p.value().ends_with(is_symbol) => p.push_value(c),
+                '(' if p.value().is_empty() => {
+                    return Err(InputError::new(
+                        i,
+                        1,
+                        "Expected an atom (quoted or unquoted) after `:`, found `(`".to_owned(),
+                    )
+                    .into());
                 }
                 '(' => {
-                    if p.value().is_empty() {
-                        return Err(InputError::new(
-                            i,
-                            1,
-                            "Expected an atom (quoted or unquoted) after `:`, found `(`".to_owned(),
-                        )
-                        .into());
-                    } else {
-                        push!(pair p);
-                        stack.push(OpenGroup {
-                            at: i,
-                            callee: None,
-                            args: Vec::new(),
-                        });
-                        state = None;
-                    }
+                    push!(pair take(p));
+                    open_group!(i);
+                    state = None;
                 }
                 ')' if !stack.is_empty() && !p.value().is_empty() => {
-                    push!(pair p);
+                    push!(pair take(p));
                     push!();
                     state = None;
                 }
+                // Space between the colon and the value is part of the
+                // separator rather than part of either side.
+                c if (c.is_whitespace() || c == ',') && p.value().is_empty() => p.push_separator(c),
                 c if c.is_whitespace() || c == ',' => {
-                    if p.value().is_empty() {
-                        // Space between the colon and the value is part of
-                        // the separator rather than part of either side.
-                        p.push_separator(c);
-                        state = Some(ParsedArgKind::Pair(p));
-                    } else {
-                        push!(pair p);
-                        state = None;
-                    }
+                    push!(pair take(p));
+                    state = None;
                 }
-                _ => {
-                    return Err(unexpected(i, c));
-                }
+                _ => return Err(unexpected(i, c)),
             },
         }
     }
@@ -1142,7 +1075,7 @@ pub(super) fn parse_args_and_positions(
     // Each of these points at the span from what was left open to the end of
     // what was typed, since that whole span is what the missing character would
     // have closed.
-    if let Some(ParsedArgKind::Pair(..)) = state {
+    if let Some(Lexing::Pair(..)) = state {
         return Err(InputError::new(
             pair_pos as usize,
             end - pair_pos as usize,
@@ -1303,8 +1236,6 @@ mod tests {
             Symbol::Lt,
             Symbol::Gte,
             Symbol::Lte,
-            Symbol::RightArrow,
-            Symbol::At,
             Symbol::Not,
             Symbol::Contains,
             Symbol::StartsWith,
@@ -1373,7 +1304,7 @@ mod tests {
             [atom("a"), atom(">="), atom("b"), atom("!="), atom("c")]
         );
         assert_eq!("<=".parse::<Symbol>(), Ok(Symbol::Lte));
-        assert_eq!("=>".parse::<Symbol>(), Ok(Symbol::RightArrow));
+        assert_eq!("=>".parse::<Symbol>(), Ok(Symbol::Unknown("=>".to_owned())));
     }
 
     #[test]

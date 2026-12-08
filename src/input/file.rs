@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::Input;
@@ -6,16 +8,33 @@ use crate::Error;
 use crate::data::json::Event;
 use crate::unless_errors;
 
+/// How much of the end of what was read from a file is kept, to tell a file
+/// which has been added to from one which has been written again.
+const TAIL: usize = 64;
+
 /// Reads events from a fixed set of files, merged into a single sequence.
 ///
-/// The whole of every file is held in memory. [`refresh`](Input::refresh)
-/// rereads them from scratch, keeping the read position so events already
-/// handed out by [`next_event`](Input::next_event) are not replayed; a file
-/// that has grown since the last refresh therefore yields just its new events.
+/// Only what has not yet been handed out is held. [`refresh`](Input::refresh)
+/// reads what has been added to each file since the last read; a file which
+/// was written again or cut short instead has every file read again from the
+/// start, which [`Input::rewritten`] then says.
 pub struct FileInput {
-    paths: Vec<PathBuf>,
-    events: Vec<Event>,
-    next: usize,
+    files: Vec<File>,
+    events: VecDeque<Event>,
+    rewritten: bool,
+}
+
+/// How far one file has been read.
+#[derive(Default)]
+struct File {
+    path: PathBuf,
+    /// The bytes read, which is where the next read starts.
+    read: u64,
+    /// The lines read, which is what the next line is numbered from.
+    lines: usize,
+    /// The last of the bytes read, up to [`TAIL`] of them. A file whose bytes
+    /// there are still the same is taken to have only been added to.
+    tail: Vec<u8>,
 }
 
 impl FileInput {
@@ -35,73 +54,159 @@ impl FileInput {
     /// errors rather than discarding it.
     pub fn new_lossy(paths: Vec<PathBuf>) -> (FileInput, Vec<Error>) {
         let mut input = FileInput {
-            paths,
-            events: Vec::new(),
-            next: 0,
+            files: paths
+                .into_iter()
+                .map(|path| File {
+                    path,
+                    ..File::default()
+                })
+                .collect(),
+            events: VecDeque::new(),
+            rewritten: false,
         };
-        let errors = input.reread();
+        let mut errors = Vec::new();
+        for file in &mut input.files {
+            // Nothing read yet, so nothing can have been written again.
+            let _ = file.read_more(&mut input.events, &mut errors);
+        }
         (input, errors)
     }
 
-    /// Rebuilds `events` from the files on disk, returning any problems.
-    fn reread(&mut self) -> Vec<Error> {
-        let mut events = Vec::new();
-        let mut errors = Vec::new();
-
-        for path in &self.paths {
-            match fs::read_to_string(path) {
-                Ok(contents) => parse_file(path, &contents, &mut events, &mut errors),
-                Err(e) => errors.push((e, path.display().to_string()).into()),
-            }
-        }
-
-        self.events = events;
-        // A file may have been truncated or rotated since the last read.
-        self.next = self.next.min(self.events.len());
-        errors
+    #[cfg(test)]
+    fn paths(&self) -> Vec<&Path> {
+        self.files.iter().map(|f| f.path.as_path()).collect()
     }
 }
 
-/// Parses one file's contents as newline-delimited JSON, which is what
-/// `tracing_subscriber`'s JSON formatter writes.
-fn parse_file(path: &Path, contents: &str, events: &mut Vec<Event>, errors: &mut Vec<Error>) {
-    for (i, line) in contents.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+impl File {
+    /// Read what has been added to the file since the last read, onto
+    /// `events`. `false` if it has not only been added to, but cut short or
+    /// written again -- or is not there to say -- and nothing was read.
+    fn read_more(&mut self, events: &mut VecDeque<Event>, errors: &mut Vec<Error>) -> bool {
+        let name = || self.path.display().to_string();
+        let added = match self.added() {
+            Ok(Some(added)) => added,
+            Ok(None) => return false,
+            Err(e) => {
+                errors.push((e, name()).into());
+                return false;
+            }
+        };
+        // A last line with no newline yet may still be being written, so it
+        // is read only once it is whole -- or once it reads as an event
+        // anyway, which a line cut short in the middle never does.
+        let mut consumed = added.rfind('\n').map_or(0, |end| end + 1);
+        let whole = &added[..consumed];
+        let rest = &added[consumed..];
+        // What was left off the end the last time it read as an event has its
+        // newline at the front of this read, which is no line of its own.
+        let whole = match self.tail.last() {
+            Some(b'\n') | None => whole,
+            Some(_) => whole.strip_prefix('\n').unwrap_or(whole),
+        };
+        for line in whole.lines() {
+            self.lines += 1;
+            parse_line(&self.path, self.lines, line, events, errors);
+        }
+        if !rest.trim().is_empty() {
+            match parse(rest) {
+                Ok(event) => {
+                    self.lines += 1;
+                    events.push_back(event);
+                    consumed = added.len();
+                }
+                Err(e) => errors.push(Error::Json(name(), self.lines + 1, e)),
+            }
         }
 
-        let line_number = i + 1;
-        match serde_json::from_str::<Event>(line) {
-            Ok(event) if event.is_event_like() => events.push(event),
-            Ok(_) => errors.push(Error::Json(
-                path.display().to_string(),
-                line_number,
-                "JSON object is not a tracing event".to_owned(),
-            )),
-            Err(e) => errors.push(Error::Json(
-                path.display().to_string(),
-                line_number,
-                e.to_string(),
-            )),
+        let consumed = &added.as_bytes()[..consumed];
+        self.read += consumed.len() as u64;
+        self.tail.extend_from_slice(consumed);
+        let excess = self.tail.len().saturating_sub(TAIL);
+        self.tail.drain(..excess);
+        true
+    }
+
+    /// The bytes added to the file since the last read, or `None` if it has
+    /// been cut short or written again.
+    fn added(&self) -> io::Result<Option<String>> {
+        let mut file = fs::File::open(&self.path)?;
+        let tail = self.tail.len() as u64;
+        if file.metadata()?.len() < self.read {
+            return Ok(None);
         }
+        file.seek(SeekFrom::Start(self.read - tail))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if !bytes.starts_with(&self.tail) {
+            return Ok(None);
+        }
+        bytes.drain(..self.tail.len());
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// One line of tracing's newline-delimited JSON, onto `events` if it is an
+/// event and onto `errors` if it is not. Blank lines are passed over.
+fn parse_line(
+    path: &Path,
+    number: usize,
+    line: &str,
+    events: &mut VecDeque<Event>,
+    errors: &mut Vec<Error>,
+) {
+    if line.trim().is_empty() {
+        return;
+    }
+    match parse(line) {
+        Ok(event) => events.push_back(event),
+        Err(e) => errors.push(Error::Json(path.display().to_string(), number, e)),
+    }
+}
+
+fn parse(line: &str) -> Result<Event, String> {
+    match serde_json::from_str::<Event>(line) {
+        Ok(event) if event.is_event_like() => Ok(event),
+        Ok(_) => Err("JSON object is not a tracing event".to_owned()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
 impl Input for FileInput {
     fn refresh(&mut self) -> Result<(), Error> {
-        unless_errors((), self.reread())
+        let mut errors = Vec::new();
+        let mut events = VecDeque::new();
+        let mut appended = true;
+        for file in &mut self.files {
+            appended &= file.read_more(&mut events, &mut errors);
+        }
+        if appended {
+            self.events.extend(events);
+        } else {
+            // Every file again, so that the events which follow are the whole
+            // of what the files now hold.
+            errors.clear();
+            self.events.clear();
+            self.rewritten = true;
+            for file in &mut self.files {
+                *file = File {
+                    path: std::mem::take(&mut file.path),
+                    ..File::default()
+                };
+                file.read_more(&mut self.events, &mut errors);
+            }
+        }
+        unless_errors((), errors)
     }
 
     fn next_event(&mut self) -> Option<Event> {
-        let event = self.events.get(self.next)?.clone();
-        self.next += 1;
-        Some(event)
+        self.events.pop_front()
     }
 
-    /// Everything read so far, those already handed out included: the files
-    /// are still there to be read again, so this is what they hold.
-    fn all_events(&self) -> Option<&[Event]> {
-        Some(&self.events)
+    fn rewritten(&mut self) -> bool {
+        std::mem::take(&mut self.rewritten)
     }
 }
 
@@ -167,7 +272,7 @@ mod tests {
         // The first two were already handed out, so only the new one comes back.
         assert_eq!(input.next_event().unwrap().message(), Some("three"));
         assert!(input.next_event().is_none());
-        assert_eq!(input.all_events().unwrap().len(), 3);
+        assert!(!input.rewritten());
     }
 
     #[test]
@@ -181,6 +286,8 @@ mod tests {
         fs::write(&a, "").unwrap();
         input.refresh().unwrap();
         assert!(input.next_event().is_none());
+        assert!(input.rewritten());
+        assert!(!input.rewritten(), "said once");
     }
 
     #[test]
@@ -244,30 +351,9 @@ mod tests {
     fn no_paths_is_an_empty_input() {
         let mut input = FileInput::new(Vec::new()).unwrap();
 
-        assert!(input.paths.is_empty());
-        assert!(input.all_events().unwrap().is_empty());
+        assert!(input.paths().is_empty());
         assert!(input.next_event().is_none());
         input.refresh().unwrap();
-    }
-
-    #[test]
-    fn all_events_holds_events_already_handed_out() {
-        let dir = TempDir::new();
-        let a = dir.write("a.log", LINES);
-
-        let mut input = FileInput::new(vec![a]).unwrap();
-        assert_eq!(
-            input.all_events().unwrap().len(),
-            2,
-            "read up front, not on demand"
-        );
-
-        input.next_event().unwrap();
-        assert_eq!(
-            input.all_events().unwrap().len(),
-            2,
-            "handing an event out does not consume it"
-        );
     }
 
     #[test]
@@ -285,9 +371,9 @@ mod tests {
             "{}",
             errors[0]
         );
-        // The events read before it vanished are gone with it, since a refresh
-        // rebuilds from what is on disk.
-        assert!(input.all_events().unwrap().is_empty());
+        // The events read before it vanished are gone with it: the input is
+        // read again from the start, and it is not there.
+        assert!(input.rewritten());
         assert!(input.next_event().is_none());
     }
 
@@ -302,8 +388,10 @@ mod tests {
         let errors = messages(input.refresh().unwrap_err());
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains(":3:"), "{}", errors[0]);
-        // The good lines either side of it are still read.
-        assert_eq!(input.all_events().unwrap().len(), 2);
+        // The good lines in front of it are still there, and still waiting to
+        // be handed out.
+        assert!(!input.rewritten());
+        assert_eq!(input.events().count(), 2);
     }
 
     #[test]
@@ -318,12 +406,12 @@ mod tests {
     #[test]
     fn a_file_that_is_not_a_file_is_reported() {
         let dir = TempDir::new();
-        let (input, errors) = FileInput::new_lossy(vec![dir.0.clone()]);
+        let (mut input, errors) = FileInput::new_lossy(vec![dir.0.clone()]);
 
         assert_eq!(errors.len(), 1);
         let message = errors[0].to_string();
         assert!(message.contains(&dir.0.display().to_string()), "{message}");
-        assert!(input.all_events().unwrap().is_empty());
+        assert!(input.next_event().is_none());
     }
 
     #[test]
@@ -334,7 +422,7 @@ mod tests {
         let a = dir.write("a.log", LINES);
 
         let input = FileInput::new(vec![a.clone(), a]).unwrap();
-        assert_eq!(input.all_events().unwrap().len(), 4);
+        assert_eq!(input.events().count(), 4);
     }
 
     #[test]
@@ -373,46 +461,84 @@ mod tests {
         // Rereading unchanged files must not replay what was already read.
         input.refresh().unwrap();
         assert!(input.next_event().is_none());
-        assert_eq!(input.all_events().unwrap().len(), 2);
+        assert!(!input.rewritten());
     }
 
     #[test]
-    fn a_truncated_file_that_regrows_yields_its_new_events() {
+    fn a_truncated_file_is_read_again_from_the_start_and_then_as_it_grows() {
         let dir = TempDir::new();
         let a = dir.write("a.log", LINES);
 
         let mut input = FileInput::new(vec![a.clone()]).unwrap();
         while input.next_event().is_some() {}
 
-        // Rotated: one shorter file where two events used to be. The read
-        // position was clamped to the end of the shorter file, so the events
-        // that outlive the truncation point are not replayed.
-        fs::write(
-            &a,
-            format!("{}\n", r#"{"level":"INFO","fields":{"message":"after"}}"#),
-        )
-        .unwrap();
+        // Rotated: one shorter file where two events used to be.
+        let after = format!("{}\n", r#"{"level":"INFO","fields":{"message":"after"}}"#);
+        fs::write(&a, &after).unwrap();
         input.refresh().unwrap();
-        assert!(
-            input.next_event().is_none(),
-            "the position clamps to the shorter file"
-        );
-        assert_eq!(input.all_events().unwrap().len(), 1);
+        assert!(input.rewritten());
+        assert_eq!(input.next_event().unwrap().message(), Some("after"));
+        assert!(input.next_event().is_none());
 
-        // As the rotated file fills up again, its events come back from where
-        // the clamp left off. Without the clamp the position would still be
-        // past the end of the shorter file, and this event would be skipped.
-        fs::write(
-            &a,
-            format!(
-                "{}\n{}\n",
-                r#"{"level":"INFO","fields":{"message":"after"}}"#,
-                r#"{"level":"INFO","fields":{"message":"later"}}"#
-            ),
-        )
-        .unwrap();
+        // As the rotated file fills up again, only what is new comes back.
+        let later = r#"{"level":"INFO","fields":{"message":"later"}}"#;
+        fs::write(&a, format!("{after}{later}\n")).unwrap();
         input.refresh().unwrap();
+        assert!(!input.rewritten());
         assert_eq!(input.next_event().unwrap().message(), Some("later"));
         assert!(input.next_event().is_none());
+    }
+
+    #[test]
+    fn a_file_written_again_longer_is_read_again_from_the_start() {
+        // Longer than what was read, so the size alone would pass it off as
+        // added to.
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+
+        let mut input = FileInput::new(vec![a.clone()]).unwrap();
+        while input.next_event().is_some() {}
+
+        let other = r#"{"level":"INFO","fields":{"message":"a different and longer first line"}}"#;
+        fs::write(&a, format!("{other}\n{other}\n{other}\n")).unwrap();
+        input.refresh().unwrap();
+        assert!(input.rewritten());
+        assert_eq!(input.events().count(), 3);
+    }
+
+    #[test]
+    fn a_line_still_being_written_is_read_once_it_is_whole() {
+        let dir = TempDir::new();
+        let line = r#"{"level":"INFO","fields":{"message":"one"}}"#;
+        let a = dir.write("a.log", &line[..10]);
+
+        let (mut input, errors) = FileInput::new_lossy(vec![a.clone()]);
+        // Reported, as a reread reports it: a line which is never finished is
+        // as much a problem as any other.
+        assert_eq!(errors.len(), 1);
+        assert!(input.next_event().is_none());
+
+        fs::write(&a, format!("{line}\n")).unwrap();
+        input.refresh().unwrap();
+        assert!(!input.rewritten(), "only added to");
+        assert_eq!(input.next_event().unwrap().message(), Some("one"));
+    }
+
+    #[test]
+    fn a_line_read_before_its_newline_is_not_counted_twice() {
+        // Its newline arrives at the front of the next read, which would
+        // otherwise be taken for a line of its own and number every line
+        // after it one too many.
+        let dir = TempDir::new();
+        let line = r#"{"level":"INFO","fields":{"message":"one"}}"#;
+        let a = dir.write("a.log", line);
+
+        let mut input = FileInput::new(vec![a.clone()]).unwrap();
+        assert_eq!(input.next_event().unwrap().message(), Some("one"));
+
+        fs::write(&a, format!("{line}\nnot json\n")).unwrap();
+        let errors = messages(input.refresh().unwrap_err());
+        assert!(errors[0].contains(":2:"), "{}", errors[0]);
+        assert!(!input.rewritten());
     }
 }

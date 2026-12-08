@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        CmdState, Column, Command,
+        CmdState, Column, Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
         cmds::{Named, column_candidates, parse_signed_columns},
         column_text,
@@ -36,7 +36,7 @@ With no columns as arguments, displays the current sort order.
                 show: show_state,
                 reset: reset_state,
             }),
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: sort,
             complete_arg,
         }
@@ -90,102 +90,84 @@ fn complete_arg(
 fn sort(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let state = &mut session.state;
     let view = &mut session.view_state;
-    match args.first().map(|a| &a.kind) {
-        None if state.sort.is_empty() => {
-            view.status.set_message("No sort order.".to_owned());
+    let Some(first) = args.first() else {
+        match state.sort.is_empty() {
+            true => view.status.set_message("No sort order.".to_owned()),
+            false => view
+                .status
+                .set_message(format!("Current sort order: {}.", sort_list(&state.sort))),
         }
-        None => {
-            view.status
-                .set_message(format!("Current sort order: {}.", sort_list(&state.sort)));
-        }
-        // A call names a column too -- `field(count)` -- and names it with the
-        // same text `Column` reads, sign and all; see `column_text`.
-        Some(ParsedArgKind::Atom(..) | ParsedArgKind::Call(..)) => {
-            if let ParsedArgKind::Atom(a) = &args[0].kind
-                && is_bang(a)
-            {
-                return Err(args[0].error("`!` has to follow a column name".to_owned()));
-            }
-            // A lone column is read from the first argument only, so the `!`
-            // which marks it is the second: `sort time !` is `sort time!`,
-            // since the argument parser reads the two the same way.
-            let required = matches!(
-                args.get(1).map(|a| &a.kind),
-                Some(ParsedArgKind::Atom(m)) if is_bang(m)
-            );
-            let (name, pos, width) =
-                column_text(&args[0]).expect("an atom or a call names a column");
-            let (named, order) = parse_sort_column(&session.model, &name, pos, width)?;
-            // The columns the last `sort` line required go with it: what is
-            // left out is part of the order which is being replaced, not part
-            // of the filter the user asked for.
-            state.sort_filters.clear();
-            if required {
-                for column in named.columns() {
-                    require_column(state, column.clone());
-                }
-            }
-            state.sort = named.columns().iter().map(|c| (c.clone(), order)).collect();
-        }
-        Some(ParsedArgKind::Group(args)) => {
-            // The argument each column was read from is carried along
-            // with it, so that the second of two can be pointed at
-            // rather than only named.
-            let mut cols: Vec<((Named, Order), bool, &ParsedArg)> = Vec::new();
-            for a in args {
-                if let ParsedArgKind::Atom(atom) = &a.kind
-                    && is_bang(atom)
-                {
-                    // A `!` is an argument of its own, so it marks the column
-                    // in front of it -- every field of it, for a group; there
-                    // has to be one.
-                    let Some((_, required, _)) = cols.last_mut() else {
-                        return Err(a.error("`!` has to follow a column name".to_owned()));
-                    };
-                    *required = true;
-                    continue;
-                }
-                let Some((name, pos, width)) = column_text(a) else {
-                    return Err(a.error(format!("Unexpected argument: `{a}`")));
-                };
-                cols.push((
-                    parse_sort_column(&session.model, &name, pos, width)?,
-                    false,
-                    a,
-                ));
-            }
+        return Ok(());
+    };
 
-            // A column named twice is a mistake, but a field a group names
-            // again is one it was not written to name: a group is a way of
-            // naming many fields at once, so it sorts by the ones left.
-            let mut sort: Vec<(Column, Order)> = Vec::new();
-            let mut named: Vec<&Column> = Vec::new();
-            state.sort_filters.clear();
-            for ((cols, order), required, arg) in &cols {
-                for col in cols.columns() {
-                    if sort.iter().any(|(c, _)| c == col) {
-                        match cols {
-                            Named::Column(_) if named.contains(&col) => {
-                                return Err(arg.error(format!("Duplicate sort column: `{col}`")));
-                            }
-                            _ => continue,
-                        }
+    // A lone column is read as a group of one: `sort time!` is `sort (time!)`,
+    // the argument parser having split the `!` off into an argument of its own.
+    let (columns, len) = match &first.kind {
+        ParsedArgKind::Group(group) => (group.as_slice(), 1),
+        _ => {
+            let bang =
+                matches!(args.get(1).map(|a| &a.kind), Some(ParsedArgKind::Atom(m)) if is_bang(m));
+            let len = 1 + usize::from(bang);
+            (&args[..len], len)
+        }
+    };
+    // The argument each column was read from is carried along with it, so
+    // that the second of two can be pointed at rather than only named.
+    let mut cols: Vec<((Named, Order), bool, &ParsedArg)> = Vec::new();
+    for a in columns {
+        if let ParsedArgKind::Atom(atom) = &a.kind
+            && is_bang(atom)
+        {
+            // A `!` is an argument of its own, so it marks the column in
+            // front of it -- every field of it, for a group; there has to be
+            // one.
+            let Some((_, required, _)) = cols.last_mut() else {
+                return Err(a.error("`!` has to follow a column name".to_owned()));
+            };
+            *required = true;
+            continue;
+        }
+        let Some((name, pos, width)) = column_text(a) else {
+            return Err(a.error(format!("Unexpected argument: `{a}`")));
+        };
+        cols.push((
+            parse_sort_column(&session.model, &name, pos, width)?,
+            false,
+            a,
+        ));
+    }
+    if let Some(extra) = args.get(len) {
+        return Err(extra.error(format!("Unexpected argument: `{extra}`")));
+    }
+
+    // A column named twice is a mistake, but a field a group names again is
+    // one it was not written to name: a group is a way of naming many fields
+    // at once, so it sorts by the ones left. The columns the last `sort` line
+    // required go with it: what is left out is part of the order which is
+    // being replaced, not part of the filter the user asked for.
+    let mut sort: Vec<(Column, Order)> = Vec::new();
+    let mut named: Vec<&Column> = Vec::new();
+    state.sort_filters.clear();
+    for ((cols, order), required, arg) in &cols {
+        for col in cols.columns() {
+            if sort.iter().any(|(c, _)| c == col) {
+                match cols {
+                    Named::Column(_) if named.contains(&col) => {
+                        return Err(arg.error(format!("Duplicate sort column: `{col}`")));
                     }
-                    if let Named::Column(_) = cols {
-                        named.push(col);
-                    }
-                    if *required {
-                        require_column(state, col.clone());
-                    }
-                    sort.push((col.clone(), *order));
+                    _ => continue,
                 }
             }
-            state.sort = sort;
-        }
-        Some(p @ (ParsedArgKind::Pair(_) | ParsedArgKind::Path(_))) => {
-            return Err(UserError::Other(format!("Unexpected argument: `{p}`")));
+            if let Named::Column(_) = cols {
+                named.push(col);
+            }
+            if *required {
+                require_column(state, col.clone());
+            }
+            sort.push((col.clone(), *order));
         }
     }
+    state.sort = sort;
 
     Ok(())
 }
@@ -440,10 +422,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_sort_argument_is_read() {
-        // As `columns` does: a set is written with parens, and a second
-        // argument is not one.
-        assert_eq!(sorted("level message"), [(Column::Level, Order::Ascending)]);
+    fn a_second_sort_argument_is_an_error() {
+        // A set is written with parens, so a second argument is not one, and
+        // dropping it silently would sort by less than was asked for.
+        assert_eq!(error_span("level message"), Some((6, 7)));
+        assert_eq!(error_span("(level) message"), Some((8, 7)));
+        assert_eq!(sorted("level !"), [(Column::Level, Order::Ascending)]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::{
     UserError,
-    cmd::{Command, args::ParsedArg},
+    cmd::{Command, Shorthand, args::ParsedArg},
     session::{Session, State},
 };
 
@@ -15,7 +15,7 @@ Includes command state and history (but not inputs).",
             signature: "clear",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::None,
+            shorthand: Shorthand::None,
             exec: clear,
             complete_arg: super::no_args_complete,
         }
@@ -23,9 +23,7 @@ Includes command state and history (but not inputs).",
 }
 
 fn clear(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    if let Some(arg) = args.first() {
-        return Err(arg.error(format!("Unexpected argument: {arg}")));
-    }
+    super::no_args(&args)?;
 
     session.clear_history()?;
     session.state = State::default();

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
 };
 
@@ -88,6 +88,8 @@ pub struct TreeSidebar<S> {
     /// The index into `all` of the path each is directly inside, if that is
     /// listed.
     all_parents: Vec<Option<usize>>,
+    /// Whether each of `all` has others inside it.
+    all_children: Vec<bool>,
     /// The paths collapsed, by path rather than by index so that it holds as
     /// the list changes under it. A path in it with nothing inside it -- the
     /// ones under it have gone -- is drawn as a leaf, and ignored.
@@ -115,6 +117,7 @@ impl<S: TreeSource> TreeSidebar<S> {
             source,
             all: Vec::new(),
             all_parents: Vec::new(),
+            all_children: Vec::new(),
             collapsed: HashSet::new(),
             paths: Vec::new(),
             parent: Vec::new(),
@@ -143,9 +146,7 @@ impl<S: TreeSource> TreeSidebar<S> {
     /// selection back on the path it was on.
     fn layout(&mut self, view: &dyn View) {
         let separator = self.source.separator();
-        let has_children: Vec<bool> = (0..self.all.len())
-            .map(|i| self.all_parents.contains(&Some(i)))
-            .collect();
+        let has_children = &self.all_children;
         // In order, so a parent is settled before what is inside it.
         let mut hidden = vec![false; self.all.len()];
         for i in 0..self.all.len() {
@@ -204,7 +205,7 @@ impl<S: TreeSource> TreeSidebar<S> {
             return;
         };
         for child in 0..self.all.len() {
-            if self.all_parents[child] == Some(index) && self.all_parents.contains(&Some(child)) {
+            if self.all_parents[child] == Some(index) && self.all_children[child] {
                 self.collapsed.insert(self.all[child].clone());
             }
         }
@@ -237,6 +238,10 @@ impl<S: TreeSource> SidebarController for TreeSidebar<S> {
     ) {
         self.all = self.source.paths(model, history, newest, shown);
         self.all_parents = parents(&self.all, self.source.separator());
+        self.all_children = vec![false; self.all.len()];
+        for &p in self.all_parents.iter().flatten() {
+            self.all_children[p] = true;
+        }
         self.layout(view);
     }
 
@@ -364,14 +369,37 @@ pub fn with_ancestors(paths: &[String], separator: &str) -> Vec<String> {
 /// of the levels above a path listed, it would be hung from nothing rather
 /// than from the nearest; [`with_ancestors`] lists all of them.
 fn parents(paths: &[String], separator: Option<&str>) -> Vec<Option<usize>> {
+    // The last index each path was seen at so far, as a parent listed twice
+    // is the nearer of the two.
+    let mut seen: HashMap<&str, usize> = HashMap::new();
     paths
         .iter()
         .enumerate()
         .map(|(i, path)| {
-            let (parent, _) = path.rsplit_once(separator?)?;
-            paths[..i].iter().rposition(|p| p == parent)
+            let parent = separator
+                .and_then(|s| path.rsplit_once(s))
+                .and_then(|(parent, _)| seen.get(parent).copied());
+            seen.insert(path, i);
+            parent
         })
         .collect()
+}
+
+/// The branch drawn in front of a line of a tree, to the node it is for.
+pub(crate) fn branch(last: bool) -> &'static str {
+    match last {
+        true => "└─ ",
+        false => "├─ ",
+    }
+}
+
+/// The rail drawn, past what is inside a node, for the level of that node: a
+/// line down when more is to come below it.
+pub(crate) fn rail(last: bool) -> &'static str {
+    match last {
+        true => "   ",
+        false => "│  ",
+    }
 }
 
 /// The line drawn for each of `paths`: the tree in front of it, and the
@@ -384,30 +412,24 @@ fn lines<'a>(
 ) -> Vec<(String, &'a str)> {
     // The last of its parent's children, which the lines down its side stop
     // at.
-    let last: Vec<bool> = (0..paths.len())
-        .map(|i| !parents[i + 1..].contains(&parents[i]))
-        .collect();
+    let mut last = vec![false; paths.len()];
+    let mut later = HashSet::new();
+    for i in (0..paths.len()).rev() {
+        last[i] = later.insert(parents[i]);
+    }
 
+    // The rails drawn in front of what is inside each path: a line down for
+    // each level above it with more to come below. A root has no line of its
+    // own to carry on.
+    let mut inside: Vec<String> = Vec::with_capacity(paths.len());
     (0..paths.len())
         .map(|i| {
             let Some(parent) = parents[i] else {
+                inside.push(String::new());
                 return (String::new(), paths[i].as_str());
             };
-            let mut tree = match last[i] {
-                true => "└─ ".to_owned(),
-                false => "├─ ".to_owned(),
-            };
-            // A line down past it for each level above it with more to come
-            // below; a root has no line of its own to carry on.
-            let mut above = parent;
-            while let Some(next) = parents[above] {
-                let rail = match last[above] {
-                    true => "   ",
-                    false => "│  ",
-                };
-                tree.insert_str(0, rail);
-                above = next;
-            }
+            let tree = format!("{}{}", inside[parent], branch(last[i]));
+            inside.push(format!("{}{}", inside[parent], rail(last[i])));
             // A path has a parent only by a separator, so there is one.
             let separator = separator.map_or(0, str::len);
             let name = &paths[i][paths[parent].len() + separator..];

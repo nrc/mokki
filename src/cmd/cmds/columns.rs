@@ -1,7 +1,8 @@
+use crate::session::joined;
 use crate::{
     UserError,
     cmd::{
-        CmdState, Column, Command,
+        CmdState, Column, Command, Shorthand,
         args::{ParsedArg, ParsedArgKind, shown},
         cmds::{Named, column_candidates, parse_columns, parse_signed_columns, split_sign},
         column_text,
@@ -36,7 +37,7 @@ If used with no arguments, shows the displayed columns.
                 show: show_state,
                 reset: |state| state.columns = State::default().columns,
             }),
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: columns,
             complete_arg,
         }
@@ -88,11 +89,14 @@ fn complete_arg(
 fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let state = &mut session.state;
     let view = &mut session.view_state;
+    if let Some(extra) = args.get(1) {
+        return Err(extra.error(format!("Unexpected argument: {extra}")));
+    }
     match args.first() {
         None => {
             view.status.set_message(format!(
                 "Currently displayed columns: {}.",
-                column_list(&state.columns)
+                joined(&state.columns, ", ")
             ));
         }
         Some(arg) => match &arg.kind {
@@ -185,18 +189,8 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
 fn show_state(state: &State) -> String {
     match state.columns.is_empty() {
         true => "Columns: none".to_owned(),
-        false => format!("Columns: {}", column_list(&state.columns)),
+        false => format!("Columns: {}", joined(&state.columns, ", ")),
     }
-}
-
-/// Columns as a comma-separated list, for the commands which report the set
-/// they hold.
-pub(super) fn column_list(columns: &[Column]) -> String {
-    columns
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 #[cfg(test)]
@@ -236,6 +230,12 @@ mod tests {
         assert_eq!(error_span("(time origin)"), Some((6, 6)));
         // A pair carries no position, so there is nothing to point at.
         assert_eq!(error_span("n: v"), None);
+    }
+
+    #[test]
+    fn a_second_columns_argument_is_an_error() {
+        // Dropping it silently would leave the user thinking it was shown.
+        assert_eq!(error_span("+level +target"), Some((7, 7)));
     }
 
     #[test]

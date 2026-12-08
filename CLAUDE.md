@@ -46,13 +46,13 @@ line is sure to run.
 | `errors.rs` | `Error`, `UserError` and `InputError`: a failure which ends the program, a line the user has to be told about, and where in that line it was. |
 | `data/json.rs` | `Event`, `Span`, `Level`: the wire format. Every field is `Option` because the JSON formatter gates each one behind a builder flag. |
 | `data/model.rs` | `Model`: events, spans, source files and directories, threads. |
-| `data/filter.rs` | Reading a `Predicate` and a search term against an event, and ordering two events by a column. |
+| `data/filter.rs` | Reading a filter and a search term against an event, and ordering two events by a column. A `Predicate` is compiled into a `Filter` once per render, its literals read as what they are compared with, rather than for every event. |
 | `data/display.rs` | `render`: a `Model` and a `State` into the `Table` the main panel draws. |
-| `input/` | The `Input` trait; `FileInput` (reread from disk) and `CommandInput` (`sh -c`, a reader thread per pipe, and the `Output` of lines which are not events); `Watcher`, a watch on the directories of the input files. |
-| `cmd/` | `Command` and the `Dispatcher` which finds one, in `mod.rs`; a line into a `ParsedCmd` in `parse.rs`; its arguments in `args.rs`; `filter`'s grammar in `predicate.rs`. |
+| `input/` | The `Input` trait; `FileInput` (reads only what was appended to each file, and every file again from the start when one was written again or cut short, which `Input::rewritten` reports) and `CommandInput` (`sh -c`, a reader thread per pipe, and the `Output` of lines which are not events); `Watcher`, a watch on the directories of the input files. |
+| `cmd/` | `Command` and `lookup_cmd`, which finds one, in `mod.rs`; a line into a `ParsedCmd` in `parse.rs`; its arguments in `args.rs`; `filter`'s grammar in `predicate.rs`. |
 | `cmd/cmds/` | One file per command, each an `impl Command` block and the function it runs. `COMMANDS` in `cmds/mod.rs` is the list, and the order the help prints them in; the helpers commands share are there too. `column_tree.rs` is behind `navigate`'s lists -- spans, files and targets as trees, threads flat (an `Axis` with no separator): each is an `Axis`, and picking a value toggles it in the filter, as the literal the `Axis` makes of it -- an unnamed thread's id is a number. |
-| `session/` | `Session`, `State` and the `SidebarController` trait in `mod.rs`; `ViewState`, the `View` trait and the status bar in `view.rs`; the frames a command can be walked back through in `history.rs`; the session file in `persist.rs`; the thread rereading watched input in `reload.rs`; a side bar of paths drawn as a tree in `tree.rs`. |
-| `tui/` | `Tui` state and event loop, in `mod.rs`; the command input in `prompt.rs`; `Screen` layout and the panel block in `screen.rs`; the spans view's tree and walking it in `span_tree.rs`; line fitting in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. One of the main panel, the side panel and the prompt has the `Focus`: F1, F3 and F2 go straight to each, ctrl-tab and ctrl-shift-tab step round the panels on the screen, and esc goes back to the prompt. In the spans view, right and left open and close the selected span, with shift the spans inside it too, and tab and shift-tab do the same for every span on show with its name. |
+| `session/` | `Session`, `State` and the `SidebarController` trait in `mod.rs`; `ViewState`, the `View` trait and the status bar in `view.rs`; the frames a command can be walked back through in `history.rs`; the session file in `persist.rs`; the thread rereading watched input in `reload.rs`; a side bar of paths drawn as a tree in `tree.rs`, with the `branch` and `rail` every tree on the screen is drawn with. |
+| `tui/` | `Tui` state, the event loop and the frame's layout, in `mod.rs`; keys and the `Focus` in `events.rs`; drawing the main panel, the side panel and the status bar in `main_panel.rs`, `side_panel.rs` and `status_bar.rs`; the helpers their tests share in `test_utils.rs`; the command input in `prompt.rs`; `Screen` layout and the panel block in `screen.rs`; the spans view's tree and walking it in `span_tree.rs`; line fitting in `wrap.rs`. ratatui with the crossterm backend, reached through `ratatui::crossterm`. One of the main panel, the side panel and the prompt has the `Focus`: F1, F3 and F2 go straight to each, ctrl-tab and ctrl-shift-tab step round the panels on the screen, and esc goes back to the prompt. In the spans view, right and left open and close the selected span, with shift the spans inside it too, and tab and shift-tab do the same for every span on show with its name. |
 
 Worth knowing before touching `model.rs`:
 
@@ -64,6 +64,14 @@ Worth knowing before touching `model.rs`:
 - Lists are kept sorted as things are inserted (`event_position`, `span_position`,
   `binary_search_by`), never sorted afterwards -- events can arrive out of order and
   a span's `first_time` can move earlier after it has been placed.
+- The model's hash, which the render cache is keyed on, is folded together as things
+  arrive (`Model::mix`): each event, each new span's key and each new file's name.
+  Anything new the model holds which an event names only by id has to be mixed in
+  as it is interned, or two different models can hash the same.
+- A watched file which only grew is read from where the last read stopped, and its
+  events are added to the model (`Reloaded::Added`). Only a file written again or cut
+  short -- told apart by the last bytes read no longer being where they were --
+  rebuilds the model from scratch.
 
 Worth knowing before touching commands:
 
@@ -106,8 +114,10 @@ Worth knowing before touching the side panel:
 ## Current state
 
 The line is read, parsed, dispatched and drawn: `filter`, `search`, `highlight`, `sort`,
-`columns`, `fields`, `history`, `navigate`, `clear`, `show`, `reset`, `view`, `open`, `close`,
-`refresh`, `run`, `stdout`, `help` and `exit` all do something.
+`columns`, `group`, `fields`, `history`, `navigate`, `clear`, `show`, `reset`, `view`, `open`,
+`close`, `refresh`, `run`, `stdout`, `help` and `exit` all do something. `group` puts the
+table in `ViewMode::Grouped`: a table per group of events sharing a value, or a range of
+values, for each column grouped by.
 
 `cargo build` prints two `unexpected cfg` warnings, which come from the `errare` derive
 rather than from this crate.

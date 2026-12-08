@@ -3,7 +3,7 @@ use std::{iter, ops::Range, sync::LazyLock};
 use crate::{
     UserError,
     cmd::{
-        Command,
+        Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
         cmds::{COMMANDS, TextSidebar, complete_command_name},
         lookup_cmd,
@@ -24,7 +24,7 @@ impl Command {
             signature: "help [COMMAND]",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: show_help,
             complete_arg,
         }
@@ -134,12 +134,12 @@ fn help_msg() -> (String, Bold) {
     let mut result = "Use `ctrl + tab` to cycle focus between panels, or `f1` for the main panel, `f2` for the command panel, and `f3` for the side panel.
 
 Use `tab` for autocomplete.
- 
+
 Use `shift` + `up`/`down` to browse history.
 
 Use `up`/`down` to scroll; `PageUp`, `PageDown`, `Home`, and `End` have the usual scrolling behavior.
 
-In the spans view, `left` and `right` are used to collapse or open sub-trees (through three possible states). Use with `shift` to apply the same state to all nested spans. `tab` opens the current span and every other span with the same name. `shift` + `tab` opens the current span, every span with the same name, and any nested spans. 
+In the spans view, `left` and `right` are used to collapse or open sub-trees (through three possible states). Use with `shift` to apply the same state to all nested spans. `tab` opens the current span and every other span with the same name. `shift` + `tab` opens the current span, every span with the same name, and any nested spans.
 
 In the navigation side panel, `left` and `right` are used to collapse or open sub-trees. `space` or `enter` toggles the currently selected item in the filter.
 

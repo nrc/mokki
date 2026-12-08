@@ -129,6 +129,16 @@ fn spawn(
 /// Returns whether anything on the screen moved, which is what says whether
 /// the view is worth waking.
 fn reload(session: &Mutex<Session>, input: &mut dyn Input, generation: usize) -> bool {
+    // Switched away from already, so there is nothing to read this for; see
+    // below for a switch while it is being read.
+    if session
+        .lock()
+        .expect("session lock poisoned")
+        .input_generation
+        != generation
+    {
+        return false;
+    }
     // Every problem is worth reporting, and none of them stops the read: a
     // line half-written when we looked is an error now and an event next time.
     let errors = match input.refresh() {
@@ -137,17 +147,15 @@ fn reload(session: &Mutex<Session>, input: &mut dyn Input, generation: usize) ->
         Err(e) => vec![e],
     };
 
-    let reloaded = match input.all_events() {
-        // The whole of what the files now hold, rather than what has been
-        // added to them: a file which was rewritten or cut short has events
-        // which are no longer there to show, and only a model built again
-        // from scratch leaves them out. Built here rather than under the
-        // lock, which is the point of doing this on a thread at all.
-        Some(events) => Reloaded::Whole(events.iter().collect()),
-        // A source whose events are gone once they have been handed out -- a
-        // command's output -- can only be added to. Nothing wakes this path
-        // yet; see [`Input::all_events`].
-        None => Reloaded::Added(std::iter::from_fn(|| input.next_event()).collect()),
+    let rewritten = input.rewritten();
+    let events: Vec<_> = std::iter::from_fn(|| input.next_event()).collect();
+    let reloaded = match rewritten {
+        // A file which was written again or cut short has events which are
+        // no longer there to show, and only a model built again from scratch
+        // leaves them out. Built here rather than under the lock, which is
+        // the point of doing this on a thread at all.
+        true => Reloaded::Whole(events.iter().collect()),
+        false => Reloaded::Added(events),
     };
 
     let mut session = session.lock().expect("session lock poisoned");

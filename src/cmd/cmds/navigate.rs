@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     UserError,
-    cmd::{Column, Command, args::ParsedArg, predicate::Atom},
+    cmd::{Column, Command, Shorthand, args::ParsedArg, predicate::Atom},
     data::{
         filter::span_path,
         model::{Model, SPAN_SEPARATOR},
@@ -36,7 +36,7 @@ Each of these may be shortened to any prefix of it which is not the start of ano
             // picked in it is a `filter` line, which is.
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: navigate,
             complete_arg,
         }
@@ -102,7 +102,7 @@ pub(super) static TARGETS: Axis = Axis {
 };
 
 fn targets_of(model: &Model) -> Vec<String> {
-    model.targets().to_vec()
+    model.targets().iter().map(|t| t.to_string()).collect()
 }
 
 /// The threads, as a flat list: a thread is inside no other.

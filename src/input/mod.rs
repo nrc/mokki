@@ -23,15 +23,12 @@ pub trait Input: Send {
     /// The next available event, or `None` when the input is exhausted for now.
     fn next_event(&mut self) -> Option<Event>;
 
-    /// Every event the source now holds, those already handed out included,
-    /// for an input which can be read again from the start.
-    ///
-    /// `None` for one whose events are gone once they have been handed out --
-    /// a command's output, which arrives down a pipe and is not kept. The
-    /// difference is what says whether a source which has changed can be
-    /// rebuilt from or only added to.
-    fn all_events(&self) -> Option<&[Event]> {
-        None
+    /// Whether the source has changed since this was last asked other than
+    /// by being added to -- a file written again or cut short -- so that the
+    /// events handed out before are no longer all there. The events which
+    /// follow are then the whole of the source again, from its start.
+    fn rewritten(&mut self) -> bool {
+        false
     }
 
     /// Adapt this input into an [`Iterator`] over its events.
@@ -113,8 +110,8 @@ impl<I: Input + ?Sized> Input for &mut I {
         (**self).next_event()
     }
 
-    fn all_events(&self) -> Option<&[Event]> {
-        (**self).all_events()
+    fn rewritten(&mut self) -> bool {
+        (**self).rewritten()
     }
 }
 
@@ -127,8 +124,8 @@ impl<I: Input + ?Sized> Input for Box<I> {
         (**self).next_event()
     }
 
-    fn all_events(&self) -> Option<&[Event]> {
-        (**self).all_events()
+    fn rewritten(&mut self) -> bool {
+        (**self).rewritten()
     }
 }
 
@@ -146,12 +143,6 @@ impl<I: Input> Iterator for Events<I> {
 
     fn next(&mut self) -> Option<Event> {
         self.0.next_event()
-    }
-}
-
-impl<I: fmt::Display> fmt::Display for Events<I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
     }
 }
 
@@ -361,11 +352,6 @@ mod tests {
         let mut input = events.into_inner();
         assert_eq!(input.refreshes, 1);
         assert_eq!(input.next_event().unwrap().message(), Some("two"));
-    }
-
-    #[test]
-    fn events_displays_as_its_input() {
-        assert_eq!(fake().events().to_string(), "fake");
     }
 
     #[test]

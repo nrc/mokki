@@ -1,11 +1,12 @@
+use crate::session::joined;
 use std::fs;
 
 use crate::{
     UserError,
     cmd::{
-        Command,
+        Command, Shorthand,
         args::ParsedArg,
-        cmds::{file_args, file_list, same_file},
+        cmds::{file_args, same_file},
     },
     input::InputSource,
     session::Session,
@@ -27,7 +28,7 @@ If currently reading process output, will switch to only reading from files.",
             // session is reading now.
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: open,
             // Nothing to offer: the files which could be opened are every file
             // there is.
@@ -74,8 +75,11 @@ fn open(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     // Before the files are read, so that a problem reading them is said over
     // it.
     session.view_state.status.set_message(match replaced {
-        None => format!("Opened {}", file_list(&paths)),
-        Some(line) => format!("Opened {} in place of `{line}`", file_list(&paths)),
+        None => format!("Opened {}", joined(paths.iter().map(|p| p.display()), ", ")),
+        Some(line) => format!(
+            "Opened {} in place of `{line}`",
+            joined(paths.iter().map(|p| p.display()), ", ")
+        ),
     });
     session.switch_input(InputSource::Files(files));
 

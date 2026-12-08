@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::{
     UserError,
     cmd::{
-        Command,
+        Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
         cmds::placeholder_arg,
     },
@@ -31,7 +31,7 @@ impl Command {
             signature: "history [FRAME]",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: show_history,
             complete_arg,
         }

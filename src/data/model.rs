@@ -2,8 +2,10 @@ use std::{
     borrow::Borrow,
     collections::HashMap,
     fmt,
+    fmt::Write,
     hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroUsize,
+    sync::Arc,
 };
 
 use jiff::Timestamp;
@@ -38,8 +40,8 @@ pub struct Model {
     event_kinds: Vec<EventKind>,
     /// Every target the events carry, in alphabetical order, for the `targets`
     /// command to list. Kept as the events arrive for the same reason as
-    /// `field_names`.
-    targets: Vec<String>,
+    /// `field_names`. Shared with the events which carry each one.
+    targets: Vec<Arc<str>>,
     /// Whether any event is outside every span, for the `spans` command to
     /// list a line for them. Kept as the events arrive for the same reason as
     /// `field_names`.
@@ -49,24 +51,25 @@ pub struct Model {
     /// for the same reason as `field_names`.
     threadless: bool,
 
-    /// Interning tables, keyed as described on the `*_key` functions below.
-    span_ids: HashMap<SpanKey, SpanId>,
+    /// Interning tables. A span is keyed as [`write_span_key`] writes it.
+    span_ids: HashMap<String, SpanId>,
     /// The spans whose names start with each [`id_prefix`], in the order
     /// they were interned: which number each one's id is given.
     span_prefixes: HashMap<String, Vec<SpanId>>,
     file_ids: HashMap<String, FileId>,
     thread_ids: HashMap<String, usize>,
 
-    /// The hash of everything above, worked out once by [`Model::finish`]
-    /// rather than on every [`Hash`] of the model -- which is asked for
-    /// whenever a rendering has to be checked against the data it was made
-    /// from, and would otherwise walk every event each time.
+    /// The hash of everything above, kept up to date as it arrives by
+    /// [`Model::mix`] rather than worked out on every [`Hash`] of the model --
+    /// which is asked for whenever a rendering has to be checked against the
+    /// data it was made from, and would otherwise walk every event each time.
     hash: u64,
+    /// Where a span's key is written to be looked up, kept so that looking up
+    /// a span already seen, as nearly every event does, allocates nothing.
+    span_key: String,
 }
 
-/// The stored hash and nothing else: the model is hashed by what
-/// [`Model::finish`] last saw, so a model which has been pushed to since is
-/// hashed as it was before those events arrived.
+/// The stored hash and nothing else; see [`Model::mix`].
 impl Hash for Model {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.hash.hash(state);
@@ -74,58 +77,24 @@ impl Hash for Model {
 }
 
 impl Model {
-    /// Work out the hash of the model as it now stands, to be called once the
-    /// model has been filled -- and again after anything is added to it, since
-    /// nothing else keeps the stored hash up to date.
-    pub fn finish(&mut self) {
-        let mut hasher = DefaultHasher::new();
-        self.hash_contents(&mut hasher);
-        self.hash = hasher.finish();
-    }
-
-    /// The model's hash on its own, as [`Model::finish`] last worked it out.
+    /// The model's hash on its own; see [`Model::hash`](struct@Model).
     pub fn get_hash(&self) -> u64 {
         self.hash
     }
 
-    /// Everything the model holds, for [`Model::finish`].
+    /// Fold `value` into the stored hash.
     ///
-    /// The interning tables are left out: they are built from the lists above
-    /// them, so a model whose lists hash the same has the same tables, and
-    /// hashing a `HashMap` would have to order it first anyway.
-    fn hash_contents<H: Hasher>(&self, state: &mut H) {
-        let Model {
-            events,
-            spans,
-            files,
-            directories,
-            root_directory,
-            by_thread,
-            root_spans,
-            // Built out of the events above, so a model whose events hash the
-            // same has the same field names -- the interning tables are left
-            // out for the same reason.
-            field_names: _,
-            span_field_names: _,
-            event_kinds: _,
-            targets: _,
-            unspanned: _,
-            threadless: _,
-            span_ids: _,
-            span_prefixes: _,
-            file_ids: _,
-            thread_ids: _,
-            // The stored hash itself is not part of what is hashed.
-            hash: _,
-        } = self;
-
-        events.hash(state);
-        spans.hash(state);
-        files.hash(state);
-        directories.hash(state);
-        root_directory.hash(state);
-        by_thread.hash(state);
-        root_spans.hash(state);
+    /// Everything the model holds follows from the sequence of events pushed
+    /// to it, the spans and files they bring in being numbered in the order
+    /// they arrive. So folding in each event, each new span's key and each new
+    /// file's name, as they arrive, hashes the whole of it without walking it
+    /// again. The span's key and file's name are needed alongside the event,
+    /// which names them only by id.
+    fn mix(&mut self, value: impl Hash) {
+        let mut hasher = DefaultHasher::new();
+        self.hash.hash(&mut hasher);
+        value.hash(&mut hasher);
+        self.hash = hasher.finish();
     }
 }
 
@@ -143,7 +112,7 @@ pub struct Event {
     pub(super) span: Option<SpanId>,
     pub time: Option<Timestamp>,
     pub level: Option<Level>,
-    pub target: Option<String>,
+    pub target: Option<Arc<str>>,
     pub(super) file: Option<FileId>,
     pub line_number: Option<u32>,
     pub thread: Option<Thread>,
@@ -160,8 +129,8 @@ impl Event {
         field(&self.fields, name)
     }
 
-    pub(super) fn message(&self) -> Option<String> {
-        Some(self.field("message")?.string()?.to_owned())
+    pub(super) fn message(&self) -> Option<&str> {
+        self.field("message")?.string().map(String::as_str)
     }
 }
 
@@ -304,7 +273,7 @@ impl Span {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Thread {
     pub(super) id: Option<u64>,
-    pub(super) name: Option<String>,
+    pub(super) name: Option<Arc<str>>,
 }
 
 impl Thread {
@@ -315,7 +284,7 @@ impl Thread {
         match self {
             Thread {
                 name: Some(name), ..
-            } => Some(name.clone()),
+            } => Some(name.to_string()),
             Thread { id: Some(id), .. } => Some(id.to_string()),
             Thread { .. } => None,
         }
@@ -411,14 +380,6 @@ macro_rules! id_index {
 
 id_index!(EventId, SpanId, FileId, DirectoryId);
 
-/// A span's identity: its parent, its name, and a digest of its fields.
-///
-/// tracing's JSON output carries no span ids, only a name and fields repeated
-/// on every event recorded within the span, so identity has to be inferred.
-/// Two events name the same span exactly when their whole root-to-leaf paths
-/// agree; including the parent in the key makes that comparison recursive.
-type SpanKey = (Option<SpanId>, String, String);
-
 impl Default for Model {
     fn default() -> Model {
         Model::new()
@@ -451,6 +412,7 @@ impl Model {
             file_ids: HashMap::new(),
             thread_ids: HashMap::new(),
             hash: 0,
+            span_key: String::new(),
         }
     }
 
@@ -500,7 +462,7 @@ impl Model {
 
     /// Every target the events carry, in alphabetical order; see
     /// [`Model::targets`](Self::targets) on the struct.
-    pub fn targets(&self) -> &[String] {
+    pub fn targets(&self) -> &[Arc<str>] {
         &self.targets
     }
 
@@ -645,20 +607,29 @@ impl Model {
             insert_sorted(&mut self.field_names, name);
         }
         self.intern_kind(&fields);
-        if let Some(target) = &event.target {
-            insert_sorted(&mut self.targets, target);
-        }
+        let target = event.target.as_deref().map(|target| {
+            let at = match self.targets.binary_search_by(|seen| (**seen).cmp(target)) {
+                Ok(at) => at,
+                Err(at) => {
+                    self.targets.insert(at, Arc::from(target));
+                    at
+                }
+            };
+            Arc::clone(&self.targets[at])
+        });
 
-        self.events.push(Event {
+        let event = Event {
             span,
             time,
             level: event.level,
-            target: event.target.clone(),
+            target,
             file,
             line_number: event.line_number,
             thread,
             fields: Ok(fields),
-        });
+        };
+        self.mix(&event);
+        self.events.push(event);
 
         if let Some(file) = file {
             let at = self.event_position(&self.files[file.index()].events, time);
@@ -707,15 +678,13 @@ impl Model {
     }
 
     fn intern_span(&mut self, parent: Option<SpanId>, span: &json::Span) -> SpanId {
-        let key = (
-            parent,
-            span.name.clone(),
-            field_digest(&span.fields, span.field_error.as_deref()),
-        );
-
-        if let Some(&id) = self.span_ids.get(&key) {
+        let mut key = std::mem::take(&mut self.span_key);
+        write_span_key(&mut key, parent, span);
+        if let Some(&id) = self.span_ids.get(key.as_str()) {
+            self.span_key = key;
             return id;
         }
+        self.mix(&key);
 
         let id = SpanId::from_index(self.spans.len());
         if span.field_error.is_none() {
@@ -755,7 +724,8 @@ impl Model {
                 self.root_spans.insert(at, id);
             }
         }
-        self.span_ids.insert(key, id);
+        self.span_ids.insert(key.clone(), id);
+        self.span_key = key;
 
         id
     }
@@ -772,6 +742,7 @@ impl Model {
         if let Some(&id) = self.file_ids.get(name) {
             return id;
         }
+        self.mix(name);
 
         let (components, _) = split_path(name);
         let mut directory = self.root_directory;
@@ -842,7 +813,7 @@ impl Model {
             None => {
                 let thread = Thread {
                     id: event.thread_id.as_deref().and_then(parse_thread_id),
-                    name: event.thread_name.clone(),
+                    name: event.thread_name.as_deref().map(Arc::from),
                 };
 
                 let index = self
@@ -946,7 +917,6 @@ impl<E: Borrow<json::Event>> FromIterator<E> for Model {
     fn from_iter<I: IntoIterator<Item = E>>(events: I) -> Model {
         let mut model = Model::new();
         model.extend(events);
-        model.finish();
         model
     }
 }
@@ -1009,26 +979,29 @@ fn value(value: &JsonValue) -> Value {
     }
 }
 
-/// A string that is equal for two field maps exactly when they hold the same
-/// fields. `serde_json::Map` is a `BTreeMap` here, so iteration is by sorted
-/// key and the result does not depend on the order the keys were written in.
-fn field_digest(map: &Map<String, JsonValue>, field_error: Option<&str>) -> String {
-    let mut digest = String::new();
-
-    if let Some(error) = field_error {
-        digest.push('\u{1}');
-        digest.push_str(error);
+/// Write a span's identity into `key`, in place of what was there: its
+/// parent, its name, and its fields.
+///
+/// tracing's JSON output carries no span ids, only a name and fields repeated
+/// on every event recorded within the span, so identity has to be inferred.
+/// Two events name the same span exactly when their whole root-to-leaf paths
+/// agree; including the parent in the key makes that comparison recursive.
+///
+/// `serde_json::Map` is a `BTreeMap` here, so iteration is by sorted key and
+/// the key does not depend on the order the fields were written in.
+fn write_span_key(key: &mut String, parent: Option<SpanId>, span: &json::Span) {
+    key.clear();
+    // The name's length, so that no name can run on into the fields.
+    let parent = parent.map_or(0, |p| p.0.get());
+    let _ = write!(key, "{parent}:{}:{}", span.name.len(), span.name);
+    if let Some(error) = &span.field_error {
+        key.push('\u{1}');
+        key.push_str(error);
     }
-
-    for (name, value) in map {
-        digest.push('\u{2}');
-        digest.push_str(name);
-        digest.push('\u{3}');
+    for (name, value) in &span.fields {
         // `Display` for a `serde_json::Value` is compact JSON.
-        digest.push_str(&value.to_string());
+        let _ = write!(key, "\u{2}{name}\u{3}{value}");
     }
-
-    digest
 }
 
 /// Split a source path into its directory components and its last component.
@@ -1185,7 +1158,7 @@ mod tests {
         // event with no target adds nothing, rather than an empty name.
         let other = r#"{"level":"INFO","target":"app::db","fields":{"message":"m"}}"#;
         let targets = Model::from_lines([NESTED, MINIMAL, other, NESTED]);
-        assert_eq!(targets.targets(), ["app::db", "demo"].map(str::to_owned));
+        assert_eq!(targets.targets(), ["app::db", "demo"].map(Arc::from));
 
         assert!(Model::from_lines([MINIMAL]).targets().is_empty());
     }
@@ -1228,7 +1201,7 @@ mod tests {
             event.thread,
             Some(Thread {
                 id: Some(1),
-                name: Some("main".to_owned())
+                name: Some("main".into())
             })
         );
         assert_eq!(model.by_thread.len(), 1);
@@ -2212,11 +2185,12 @@ mod tests {
         );
     }
 
-    /// The hash a model reports is the one `finish` left, not one worked out
-    /// on the spot: a model pushed to since hashes as it did before, which is
-    /// why anything which adds events has to call `finish` again.
+    /// The hash is kept up to date as events arrive, and is the same for two
+    /// models of the same events: the render cache is read against it, so a
+    /// model rebuilt from unchanged files must not miss, and one which has
+    /// moved must.
     #[test]
-    fn a_model_is_hashed_as_finish_last_saw_it() {
+    fn a_model_is_hashed_by_the_events_pushed_to_it() {
         fn hashed(model: &Model) -> u64 {
             let mut hasher = DefaultHasher::new();
             model.hash(&mut hasher);
@@ -2224,14 +2198,20 @@ mod tests {
         }
 
         let mut model = Model::new();
-        model.finish();
         let empty = hashed(&model);
-
         model.push(&event(MINIMAL));
-        assert_eq!(hashed(&model), empty, "the stored hash has not been redone");
-
-        model.finish();
         assert_ne!(hashed(&model), empty);
+        assert_eq!(hashed(&model), hashed(&Model::from_lines([MINIMAL])));
+        // Two events alike in every way but their spans' fields, which the
+        // events name only by id.
+        assert_ne!(
+            hashed(&Model::from_lines([
+                r#"{"fields":{},"span":{"name":"s","a":1}}"#
+            ])),
+            hashed(&Model::from_lines([
+                r#"{"fields":{},"span":{"name":"s","a":2}}"#
+            ])),
+        );
     }
 
     /// The ids of the model's spans, and their paths, in the order they were

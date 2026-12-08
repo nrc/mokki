@@ -1,9 +1,10 @@
+use crate::session::joined;
 use crate::{
     UserError,
     cmd::{
-        Command,
+        Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::{file_list, placeholder_arg, stdout::show_output},
+        cmds::{placeholder_arg, stdout::show_output},
     },
     data::model::Model,
     input::{CommandInput, InputSource},
@@ -28,7 +29,7 @@ what the command prints.",
             // for `open`.
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: run,
             complete_arg,
         }
@@ -39,7 +40,10 @@ fn run(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let line = command_line(&args)?;
     let replaced = match session.input() {
         InputSource::None => String::new(),
-        InputSource::Files(files) => format!(" in place of {}", file_list(files)),
+        InputSource::Files(files) => format!(
+            " in place of {}",
+            joined(files.iter().map(|p| p.display()), ", ")
+        ),
         InputSource::CommandLine(old) => format!(" in place of `{old}`"),
     };
     start_command(session, line, |line, pid| {

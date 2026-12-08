@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        Command,
+        Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
         cmds::{complete_word, scroll_page, typed_word},
     },
@@ -24,7 +24,7 @@ No argument: show stdout and stderr.",
             // Opens a side bar and leaves the state alone, as `help` does.
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: stdout,
             complete_arg,
         }

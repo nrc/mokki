@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        Command,
+        Command, Shorthand,
         args::ParsedArg,
         cmds::{ALL, StateOf, complete_command_name, state_of},
     },
@@ -17,14 +17,14 @@ impl Command {
             aliases: &[],
             help: "Reset a command's state.
 
-`COMMAND`: the command whose state to reset, or `all` to resets every command's state.
+`COMMAND`: the command whose state to reset, or `all` to reset every command's state.
 
 Input history is not reset. To reset history, use `clear`.
 ",
             signature: "reset [COMMAND | all]",
             historic: true,
             state: None,
-            shorthand: crate::cmd::Shorthand::None,
+            shorthand: Shorthand::None,
             exec: reset,
             complete_arg,
         }

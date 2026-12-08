@@ -1,9 +1,10 @@
+use crate::session::joined;
 use crate::{
     UserError,
     cmd::{
-        Command,
+        Command, Shorthand,
         args::{ParsedArg, ParsedArgKind},
-        cmds::{ALL, file_args, file_list, same_file, typed_path},
+        cmds::{ALL, file_args, same_file, typed_path},
     },
     data::model::Model,
     input::InputSource,
@@ -23,7 +24,7 @@ The file will no longer be watched, and its events will be removed.
             signature: "close [FILE+ | all]",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: close,
             complete_arg,
         }
@@ -80,10 +81,10 @@ fn close(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     // Nothing left open is nothing to read, rather than an empty list of
     // files: the status bar says so the way it does for a session started
     // with no input at all.
-    session
-        .view_state
-        .status
-        .set_message(format!("Closed {}", file_list(&closed)));
+    session.view_state.status.set_message(format!(
+        "Closed {}",
+        joined(closed.iter().map(|p| p.display()), ", ")
+    ));
     session.switch_input(match files.is_empty() {
         true => InputSource::None,
         false => InputSource::Files(files),

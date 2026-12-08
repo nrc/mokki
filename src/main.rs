@@ -7,7 +7,7 @@ use sawmill::{Options, run_tui};
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Interpret the trailing text as a list of input filenames rather than a command line.
+    /// Treat the trailing text as a list of input filenames, not a command line.
     #[arg(short = 'f')]
     files: bool,
 
@@ -19,7 +19,7 @@ struct Args {
     #[arg(long)]
     no_persist: bool,
 
-    /// todo
+    /// Do not watch files for changes.
     #[arg(long)]
     no_watch: bool,
 

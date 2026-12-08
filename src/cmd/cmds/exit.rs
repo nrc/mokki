@@ -1,6 +1,6 @@
 use crate::{
     UserError,
-    cmd::{Command, args::ParsedArg},
+    cmd::{Command, Shorthand, args::ParsedArg},
     session::Session,
 };
 
@@ -15,17 +15,16 @@ impl Command {
             signature: "exit",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: exit,
             complete_arg: super::no_args_complete,
         }
     }
 }
 
-fn exit(session: &mut Session, _args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let view = &mut session.view_state;
-    view.terminate = true;
-
+fn exit(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+    super::no_args(&args)?;
+    session.view_state.terminate = true;
     Ok(())
 }
 
@@ -38,5 +37,12 @@ mod tests {
     fn exit_asks_the_session_to_terminate() {
         let session = exec_args(&Command::exit(), "").unwrap();
         assert!(session.view_state.terminate);
+    }
+
+    #[test]
+    fn exit_with_an_argument_is_an_error_and_does_not_exit() {
+        // `exit` is the one command whose mistake cannot be undone, so a line
+        // which was meant to be something else must not run it.
+        assert!(exec_args(&Command::exit(), "now").is_err());
     }
 }

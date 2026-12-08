@@ -196,36 +196,6 @@ pub(crate) fn column_text(arg: &ParsedArg) -> Option<(String, usize, usize)> {
     }
 }
 
-pub struct Dispatcher {}
-
-impl Dispatcher {
-    /// Find the one command a parsed line names, by its name or an alias.
-    ///
-    /// The command itself rather than only what to run: the session reads what
-    /// it says about itself as well, such as whether it belongs in the
-    /// history.
-    ///
-    /// Matching on a prefix means a short word can name more than one command;
-    /// which ones is what the user has to know to type more, so the error
-    /// lists them rather than counting them.
-    ///
-    /// A word which spells a whole name or alias is not ambiguous, however
-    /// many longer names it starts; see [`lookup_cmd`].
-    ///
-    /// An error points at `cmd` counted from its own start, since that is all
-    /// the word given here says about where it came from; [`ParsedCmd`] keeps
-    /// the position it was typed at, to shift the error by.
-    pub fn lookup_cmd<'a>(&self, cmd: &'a str) -> Result<&'a Command, UserError> {
-        lookup_cmd(cmd)
-    }
-
-    /// The command a half-typed word names, for finishing the line rather than
-    /// for running it; see [`lookup_cmd_for_completion`].
-    pub fn lookup_cmd_for_completion<'a>(&self, cmd: &'a str) -> Result<&'a Command, UserError> {
-        lookup_cmd_for_completion(cmd)
-    }
-}
-
 /// Every command a typed word names when a line is run; see
 /// [`Command::matches`].
 fn matching_cmds(cmd: &str) -> Vec<&Command> {
@@ -241,7 +211,12 @@ fn completion_cmds(cmd: &str) -> Vec<&Command> {
         .collect()
 }
 
-fn lookup_cmd(cmd: &str) -> Result<&Command, UserError> {
+/// Find the one command a typed word names, by its name or an alias.
+///
+/// A word which spells a whole name or alias is not ambiguous, however many
+/// longer names it starts. An error points at `cmd` counted from its own start;
+/// [`ParsedCmd`] keeps the position it was typed at, to shift the error by.
+pub(crate) fn lookup_cmd(cmd: &str) -> Result<&Command, UserError> {
     let matched = matching_cmds(cmd);
     match matched.as_slice() {
         [command] => Ok(command),
@@ -262,7 +237,7 @@ fn lookup_cmd(cmd: &str) -> Result<&Command, UserError> {
 /// Unlike [`lookup_cmd`], a word which is a whole alias does not settle it: `h`
 /// runs `help`, and it is also the start of `history`, so tab has both of them
 /// to offer -- the user may be one letter into either.
-fn lookup_cmd_for_completion(cmd: &str) -> Result<&Command, UserError> {
+pub(crate) fn lookup_cmd_for_completion(cmd: &str) -> Result<&Command, UserError> {
     match completion_cmds(cmd).as_slice() {
         [command] => Ok(command),
         [] => Err(no_such_cmd(cmd)),
@@ -672,9 +647,8 @@ pub(crate) struct CmdState {
     pub(crate) reset: fn(&mut State),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Shorthand {
-    #[default]
     Abbrev,
     None,
     SingleQuotedArg(char),
@@ -803,7 +777,7 @@ mod tests {
         // `q` is a prefix of no command name at all; it only reaches `exit`
         // through the alias.
         for typed in ["exit", "e", "quit", "q"] {
-            let exec = Dispatcher {}.lookup_cmd(typed).unwrap().exec();
+            let exec = lookup_cmd(typed).unwrap().exec();
             let mut session = Session::new(InputSource::None, Model::new(), None);
             exec(&mut session, Vec::new()).unwrap();
             assert!(session.view_state.terminate, "`{typed}` did not reach exit");
@@ -1250,7 +1224,7 @@ mod tests {
         // Counted from the word itself, since that is all `lookup` is given;
         // it is the parsed line which knows where the word was typed, and
         // whoever holds both puts them together.
-        let Err(error) = Dispatcher {}.lookup_cmd("zzz") else {
+        let Err(error) = lookup_cmd("zzz") else {
             panic!("`zzz` names no command");
         };
         let UserError::InputError(e) = &error else {
@@ -1264,7 +1238,7 @@ mod tests {
     fn a_word_which_names_no_command_is_reported_with_the_word() {
         // A command is a function, which is not `Debug`, so the error comes
         // out by pattern rather than through `unwrap_err`.
-        let Err(error) = Dispatcher {}.lookup_cmd("zzz") else {
+        let Err(error) = lookup_cmd("zzz") else {
             panic!("`zzz` names no command");
         };
         assert_eq!(error.message(), "no command matches `zzz`");
@@ -1388,7 +1362,7 @@ mod tests {
         // between all of them. It cannot be typed -- `parse` gives back
         // nothing for a blank line -- so the word is given here rather than
         // parsed.
-        let Err(error) = Dispatcher {}.lookup_cmd("") else {
+        let Err(error) = lookup_cmd("") else {
             panic!("the empty name matches every command");
         };
         // The names are suggestions now rather than part of the message, so

@@ -569,7 +569,7 @@ fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
         | Symbol::Within
         | Symbol::And
         | Symbol::Or => Ok(symbol),
-        Symbol::At | Symbol::RightArrow | Symbol::Not => {
+        Symbol::Not => {
             Err(arg.error(format!("`{op}` joins no two predicates")))
         }
         // Reaching here, one is anywhere but at the front of a `filter` line,

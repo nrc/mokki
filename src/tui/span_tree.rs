@@ -14,7 +14,7 @@ use crate::{
     },
     session::{
         Scroll,
-        tree::{Fold, and_above},
+        tree::{self, Fold, and_above},
     },
 };
 
@@ -185,7 +185,7 @@ impl SpanNav {
 
     /// How many spans and events there are, on show or not.
     pub(super) fn total(&self, tree: &Tree) -> usize {
-        self.top(tree).iter().map(|n| n.rows().count()).sum()
+        self.top(tree).iter().map(|n| n.count).sum()
     }
 
     fn top<'a>(&self, tree: &'a Tree) -> &'a [SpanNode] {
@@ -489,10 +489,9 @@ impl SpanNav {
         for (i, node) in nodes.iter().enumerate() {
             let last = i + 1 == nodes.len();
             // The top level hangs from nothing, so has no branch to draw.
-            let branch = match (level, last) {
-                (1, _) => "",
-                (_, true) => "└─ ",
-                (_, false) => "├─ ",
+            let branch = match level {
+                1 => "",
+                _ => tree::branch(last),
             };
             let opening = self.opening(node, level);
             let shown = shows_spans(node, level);
@@ -532,7 +531,7 @@ impl SpanNav {
             let spans = shown && opening != Some(Opening::Collapsed);
             let len = rails.len();
             if level > 1 {
-                rails.push_str(if last { "   " } else { "│  " });
+                rails.push_str(tree::rail(last));
             }
             if opening == Some(Opening::Full) {
                 // The tree carries on down past the events to the spans
@@ -565,11 +564,7 @@ impl SpanNav {
             if spans {
                 self.walk(&node.children, level + 1, rails, Some(top), count, lines);
             } else {
-                *count += node
-                    .children
-                    .iter()
-                    .map(|c| c.rows().count())
-                    .sum::<usize>();
+                *count += node.children.iter().map(|c| c.count).sum::<usize>();
             }
             rails.truncate(len);
         }

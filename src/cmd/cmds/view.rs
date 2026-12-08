@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        CmdState, Command,
+        CmdState, Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
         cmds::{by_prefix, complete_word, typed_word},
         predicate::Predicate,
@@ -32,7 +32,7 @@ current filter.
                 },
                 reset: |state| state.view = ViewMode::default(),
             }),
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: view,
             complete_arg,
         }

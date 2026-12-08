@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
@@ -13,7 +14,7 @@ use crate::{
         predicate::{Atom, Predicate},
     },
     data::{
-        filter::{Found, shown, span_found, span_matches},
+        filter::{Filter, Found, shown, span_found, span_matches},
         json::Level,
         model::{Event, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
     },
@@ -79,6 +80,10 @@ pub struct Tree {
     /// drawn. Those are held out by a window's filter, so are only ever on
     /// show without one.
     pub root: SpanNode,
+    /// The widest cell in each column of every row in the tree, as
+    /// [`Table::widths`] has them for a table: all of them, and not only those
+    /// on the screen, so that the columns hold still as the tree is walked.
+    pub widths: Vec<usize>,
 }
 
 impl Tree {
@@ -87,14 +92,6 @@ impl Tree {
     /// in; see [`span_nodes`].
     pub fn is_empty(&self) -> bool {
         self.root.children.is_empty() && self.root.events.rows.is_empty()
-    }
-
-    /// Every span's own row and every row of its table, depth first, for
-    /// measuring the columns they all share -- all of them, and not only
-    /// those on the screen, so that the columns hold still as the tree is
-    /// walked.
-    pub fn rows(&self) -> impl Iterator<Item = &Vec<String>> {
-        self.root.rows()
     }
 }
 
@@ -129,9 +126,19 @@ pub struct SpanNode {
     /// The spans inside this one, in the order the state sorts by and then
     /// the order they started.
     pub children: Vec<SpanNode>,
+    /// How many rows [`SpanNode::rows`] has, worked out once rather than by
+    /// walking the tree for each count the view asks for.
+    pub count: usize,
 }
 
 impl SpanNode {
+    /// What [`SpanNode::count`] is, from the rest.
+    fn counted(mut self) -> SpanNode {
+        self.count =
+            1 + self.events.rows.len() + self.children.iter().map(|c| c.count).sum::<usize>();
+        self
+    }
+
     /// This span's own row, every row of its table, and the same of the
     /// spans inside it, depth first. Boxed because it recurses.
     pub(crate) fn rows(&self) -> Box<dyn Iterator<Item = &Vec<String>> + '_> {
@@ -232,6 +239,33 @@ pub struct Table {
     /// characters of its cell the term covers. A row for each of `rows`, or
     /// none at all for a table which marks nothing.
     pub found: Vec<Vec<(usize, Range<usize>)>>,
+    /// The widest cell in each column, in characters, so that the view can
+    /// size its columns without measuring every cell on every frame.
+    pub widths: Vec<usize>,
+}
+
+impl Table {
+    pub fn new(rows: Vec<Vec<String>>, found: Vec<Vec<(usize, Range<usize>)>>) -> Table {
+        Table {
+            widths: widest(&rows),
+            rows,
+            found,
+        }
+    }
+}
+
+/// The widest cell in each column of `rows`, in characters.
+pub fn widest<'a>(rows: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<usize> {
+    let mut widths: Vec<usize> = Vec::new();
+    for row in rows {
+        if widths.len() < row.len() {
+            widths.resize(row.len(), 0);
+        }
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    widths
 }
 
 /// Draw a model as the state says to: the columns it asks for, in the order it
@@ -243,16 +277,21 @@ pub struct Table {
 /// than a table with no rows, since there is nothing yet to put headings over.
 fn render(model: &Model, state: &State) -> Data {
     let columns = shown_columns(state);
+    let filter = state.filter.as_ref().map(Filter::new);
+    let filter = filter.as_ref();
     let kind = match &state.view {
         ViewMode::Events => DataKind::Table(Arc::new(table(
             model,
             state,
+            filter,
             &columns,
             false,
             model.events(),
         ))),
-        ViewMode::Spans => DataKind::Tree(Arc::new(span_tree(model, state, &columns))),
-        ViewMode::Grouped(group_by) => DataKind::Grouped(groups(model, state, &columns, group_by)),
+        ViewMode::Spans => DataKind::Tree(Arc::new(span_tree(model, state, filter, &columns))),
+        ViewMode::Grouped(group_by) => {
+            DataKind::Grouped(groups(model, state, filter, &columns, group_by))
+        }
     };
 
     Data {
@@ -295,6 +334,7 @@ fn shown_columns(state: &State) -> Vec<Column> {
 fn groups(
     model: &Model,
     state: &State,
+    filter: Option<&Filter>,
     columns: &[Column],
     group_by: &[Column],
 ) -> Vec<(Vec<String>, Arc<Table>)> {
@@ -302,7 +342,7 @@ fn groups(
         .events()
         .iter()
         .filter_map(|e| {
-            let found = shown(model, e, false, state)?;
+            let found = shown(model, e, false, state, filter)?;
             Some((
                 group_by.iter().map(|c| c.value(e, model)).collect(),
                 e,
@@ -368,7 +408,7 @@ fn groups(
 
 /// An event's value for each grouping column, or the index of the range it is
 /// in for a column grouped by range.
-type GroupKey = Vec<Option<ColumnValue>>;
+type GroupKey<'a> = Vec<Option<ColumnValue<'a>>>;
 
 /// The most events a range is meant to hold.
 const MAX_RANGE: usize = 10;
@@ -395,9 +435,9 @@ impl Ranges {
     /// one of them -- hold more than one event, or the column is not a number or a
     /// time. `date` is a time, but grouping it by range would give ranges of
     /// times which are drawn as dates.
-    fn new<'a>(
+    fn new<'a, 'v: 'a>(
         column: &Column,
-        values: impl Iterator<Item = &'a Option<ColumnValue>>,
+        values: impl Iterator<Item = &'a Option<ColumnValue<'v>>>,
     ) -> Option<Ranges> {
         if *column == Column::Date {
             return None;
@@ -452,11 +492,15 @@ impl Ranges {
             })
             .copied()
             .unwrap_or(sizes[0]);
-        Some(Ranges { min, size, is_time: time })
+        Some(Ranges {
+            min,
+            size,
+            is_time: time,
+        })
     }
 
     /// Which range a value is in, counted from the first.
-    fn bucket(&self, value: ColumnValue) -> ColumnValue {
+    fn bucket<'a>(&self, value: ColumnValue<'a>) -> ColumnValue<'a> {
         let n = match value {
             ColumnValue::Timestamp(t) => t.as_microsecond() as f64,
             ColumnValue::Number(n) => n,
@@ -510,37 +554,41 @@ fn sizes(smallest: f64, span: f64) -> Vec<f64> {
 ///
 /// Every table is sorted as the state says, on its own, and so is every list
 /// of sibling spans; see [`span_nodes`].
-fn span_tree(model: &Model, state: &State, columns: &[Column]) -> Tree {
+fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[Column]) -> Tree {
     let window = state.filter.as_ref().and_then(Predicate::span_window);
     let children = match &window {
         // A path is ids, so it is one span's at most.
         Some(path) => windows(model, model.root_spans(), path)
             .into_iter()
-            .flat_map(|id| span_nodes(model, state, columns, model.span(id).children()))
+            .flat_map(|id| span_nodes(model, state, filter, columns, model.span(id).children()))
             .collect(),
-        None => span_nodes(model, state, columns, model.root_spans()),
+        None => span_nodes(model, state, filter, columns, model.root_spans()),
     };
     let unspanned = model.events().iter().filter(|e| e.span.is_none());
     let times = || model.events().iter().filter_map(|e| e.time);
+    // It has no fields, and its time is every event's.
+    let root = SpanNode {
+        id: None,
+        name: ROOT_NAME.to_owned(),
+        path: String::new(),
+        row: span_row(
+            times().min(),
+            times().max(),
+            columns.iter().map(|_| None).collect(),
+            columns,
+        ),
+        found: Vec::new(),
+        name_found: Vec::new(),
+        events: table(model, state, filter, columns, true, unspanned),
+        children,
+        count: 0,
+    }
+    .counted();
     Tree {
         heading: heading(&Column::Span, state),
         window,
-        // It has no fields, and its time is every event's.
-        root: SpanNode {
-            id: None,
-            name: ROOT_NAME.to_owned(),
-            path: String::new(),
-            row: span_row(
-                times().min(),
-                times().max(),
-                columns.iter().map(|_| None).collect(),
-                columns,
-            ),
-            found: Vec::new(),
-            name_found: Vec::new(),
-            events: table(model, state, columns, true, unspanned),
-            children,
-        },
+        widths: widest(root.rows()),
+        root,
     }
 }
 
@@ -579,7 +627,13 @@ fn windows(model: &Model, spans: &[SpanId], path: &str) -> Vec<SpanId> {
 /// for the sort columns, `span` being its name. A column no span has a value
 /// for -- the level, the message -- tells no two apart and is passed over,
 /// so siblings it would have sorted keep the order they started in.
-fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]) -> Vec<SpanNode> {
+fn span_nodes(
+    model: &Model,
+    state: &State,
+    filter: Option<&Filter>,
+    columns: &[Column],
+    spans: &[SpanId],
+) -> Vec<SpanNode> {
     let (to_read, sort) = columns_to_read(columns, &state.sort);
     let mut spans: Vec<(SpanId, Vec<Option<ColumnValue>>)> = spans
         .iter()
@@ -597,11 +651,12 @@ fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]
             let events = table(
                 model,
                 state,
+                filter,
                 columns,
                 true,
                 span.events().iter().map(|&e| model.event(e)),
             );
-            let children = span_nodes(model, state, columns, span.children());
+            let children = span_nodes(model, state, filter, columns, span.children());
             let (searched, found) = span_found(span, state);
             if events.rows.is_empty()
                 && children.is_empty()
@@ -609,7 +664,10 @@ fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]
                     || state
                         .filter
                         .as_ref()
-                        .is_some_and(|f| !asks_about_a_field(f) || !span_matches(model, span, f)))
+                        .zip(filter)
+                        .is_some_and(|(predicate, filter)| {
+                            !asks_about_a_field(predicate) || !span_matches(model, span, filter)
+                        }))
             {
                 return None;
             }
@@ -618,16 +676,20 @@ fn span_nodes(model: &Model, state: &State, columns: &[Column], spans: &[SpanId]
                 .filter(|f| f.column == Column::Span)
                 .map(|f| f.position..f.position + f.length)
                 .collect();
-            Some(SpanNode {
-                id: Some(id),
-                name: span.name.clone(),
-                path: span.path.clone(),
-                row: span_row(span.first_time(), span.last_time(), values, columns),
-                found: found_cells(found, columns),
-                name_found,
-                events,
-                children,
-            })
+            Some(
+                SpanNode {
+                    id: Some(id),
+                    name: span.name.clone(),
+                    path: span.path.clone(),
+                    row: span_row(span.first_time(), span.last_time(), values, columns),
+                    found: found_cells(found, columns),
+                    name_found,
+                    events,
+                    children,
+                    count: 0,
+                }
+                .counted(),
+            )
         })
         .collect()
 }
@@ -693,13 +755,14 @@ fn time_range(first: Timestamp, last: Timestamp) -> String {
 fn table<'a>(
     model: &Model,
     state: &State,
+    filter: Option<&Filter>,
     columns: &[Column],
     nested: bool,
     events: impl IntoIterator<Item = &'a Event>,
 ) -> Table {
     let events = events
         .into_iter()
-        .filter_map(|e| Some((e, shown(model, e, nested, state)?)));
+        .filter_map(|e| Some((e, shown(model, e, nested, state, filter)?)));
     sorted_table(model, state, columns, events)
 }
 
@@ -723,7 +786,7 @@ fn sorted_table<'a>(
         .map(|(values, found)| (stringify_row(values, columns), found_cells(found, columns)))
         .unzip();
 
-    Table { rows, found }
+    Table::new(rows, found)
 }
 
 /// Where in a row's cells the search and highlighted terms were found.
@@ -837,21 +900,23 @@ fn stringify_row(values: Vec<Option<ColumnValue>>, columns: &[Column]) -> Vec<St
 ///
 /// [`filter`]: crate::data::filter
 impl Column {
-    pub(super) fn value(&self, event: &Event, model: &Model) -> Option<ColumnValue> {
+    pub(super) fn value<'a>(&self, event: &'a Event, model: &'a Model) -> Option<ColumnValue<'a>> {
         match self {
             Column::Date | Column::Time => event.time.map(ColumnValue::Timestamp),
-            Column::Message => event.message().map(ColumnValue::String),
+            Column::Message => event
+                .message()
+                .map(|m| ColumnValue::String(Cow::Borrowed(m))),
             Column::Span => event
                 .span
-                .map(|s| ColumnValue::String(model.span(s).name.to_owned())),
+                .map(|s| ColumnValue::String(Cow::Borrowed(&model.span(s).name))),
             Column::Level => event.level.map(ColumnValue::Level),
             Column::Target => event
                 .target
-                .as_ref()
-                .map(|s| ColumnValue::String(s.to_owned())),
+                .as_deref()
+                .map(|s| ColumnValue::String(Cow::Borrowed(s))),
             Column::Filename => event
                 .file
-                .map(|f| ColumnValue::String(model.file(f).name.to_owned())),
+                .map(|f| ColumnValue::String(Cow::Borrowed(&model.file(f).name))),
             // A line is a number rather than its text so that it orders and
             // compares as one: line 9 comes before line 10, and `line > 100`
             // means what it says.
@@ -863,8 +928,8 @@ impl Column {
             Column::Location => event.file.map(|f| {
                 let name = &model.file(f).name;
                 ColumnValue::String(match event.line_number {
-                    Some(line) => format!("{name}:{line}"),
-                    None => name.to_owned(),
+                    Some(line) => Cow::Owned(format!("{name}:{line}")),
+                    None => Cow::Borrowed(name),
                 })
             }),
             // The thread itself, for the comparisons which read whichever
@@ -877,13 +942,12 @@ impl Column {
                 .thread
                 .as_ref()
                 .filter(|t| t.id.is_some() || t.name.is_some())
-                .cloned()
                 .map(ColumnValue::Thread),
             Column::ThreadName => event
                 .thread
                 .as_ref()
-                .and_then(|t| t.name.clone())
-                .map(ColumnValue::String),
+                .and_then(|t| t.name.as_deref())
+                .map(|name| ColumnValue::String(Cow::Borrowed(name))),
             // A thread with a name but no id has nothing here, and one with an
             // id the formatter spelled in some way `ThreadId(..)` does not
             // cover has nothing either; see `parse_thread_id`.
@@ -902,10 +966,10 @@ impl Column {
     /// A span's value for a column, where it has one of its own: its name,
     /// its fields, and the time of its first event for when it started --
     /// tracing's JSON records no opening, so that is as near as there is.
-    pub(super) fn span_value(&self, span: &Span) -> Option<ColumnValue> {
+    pub(super) fn span_value<'a>(&self, span: &'a Span) -> Option<ColumnValue<'a>> {
         match self {
             Column::Date | Column::Time => span.first_time().map(ColumnValue::Timestamp),
-            Column::Span => Some(ColumnValue::String(span.name.clone())),
+            Column::Span => Some(ColumnValue::String(Cow::Borrowed(&span.name))),
             Column::Field(name) => span.field(name).map(field_value),
             _ => None,
         }
@@ -914,8 +978,13 @@ impl Column {
     /// The text a value of this column is drawn as: the value's own, except
     /// that a timestamp is a date in the `date` column.
     pub(super) fn stringify(&self, value: ColumnValue) -> String {
+        self.text(value).into_owned()
+    }
+
+    /// [`Column::stringify`], borrowing the text of a value which has some.
+    pub(super) fn text<'a>(&self, value: ColumnValue<'a>) -> Cow<'a, str> {
         match (self, value) {
-            (Column::Date, ColumnValue::Timestamp(t)) => t.strftime("%F").to_string(),
+            (Column::Date, ColumnValue::Timestamp(t)) => Cow::Owned(t.strftime("%F").to_string()),
             (_, value) => value.text(),
         }
     }
@@ -927,33 +996,48 @@ impl Column {
 /// [`filter`](crate::data::filter) reads the fields of an event without a
 /// `Column` to name each of them: a search covers every field there is, and
 /// building a column for each would mean a `String` per field per event.
-pub(super) fn field_value(value: &Value) -> ColumnValue {
+pub(super) fn field_value(value: &Value) -> ColumnValue<'_> {
     match value {
         Value::Int(i) => ColumnValue::Number(*i as f64),
         Value::Float(x) => ColumnValue::Number(*x),
-        Value::String(s) => ColumnValue::String(s.clone()),
-        value => ColumnValue::String(value.to_string()),
+        Value::String(s) => ColumnValue::String(Cow::Borrowed(s)),
+        value => ColumnValue::String(Cow::Owned(value.to_string())),
     }
 }
 
-#[derive(PartialEq, PartialOrd)]
-pub(super) enum ColumnValue {
+/// What a column holds for one event or span, borrowed from it where it can
+/// be: a table reads one of these for every column of every event.
+#[derive(Debug, PartialEq, PartialOrd)]
+pub(super) enum ColumnValue<'a> {
     Timestamp(Timestamp),
-    String(String),
+    String(Cow<'a, str>),
     Level(Level),
     Number(f64),
-    Thread(Thread),
+    Thread(&'a Thread),
 }
 
-impl ColumnValue {
+impl ColumnValue<'_> {
+    /// The same value, borrowed from this one.
+    pub(super) fn reborrow(&self) -> ColumnValue<'_> {
+        match self {
+            ColumnValue::Timestamp(t) => ColumnValue::Timestamp(*t),
+            ColumnValue::String(s) => ColumnValue::String(Cow::Borrowed(s)),
+            ColumnValue::Level(l) => ColumnValue::Level(*l),
+            ColumnValue::Number(n) => ColumnValue::Number(*n),
+            ColumnValue::Thread(t) => ColumnValue::Thread(t),
+        }
+    }
+}
+
+impl<'a> ColumnValue<'a> {
     /// The text the value is drawn as, a timestamp as the time of day.
     ///
     /// Read off the value rather than the column, so that a field, which is
     /// whichever kind the log line made it, reads as what it was given.
-    pub(super) fn text(self) -> String {
-        match self {
+    pub(super) fn text(self) -> Cow<'a, str> {
+        Cow::Owned(match self {
             ColumnValue::Timestamp(t) => t.strftime("%T.%6f").to_string(),
-            ColumnValue::String(s) => s,
+            ColumnValue::String(s) => return s,
             ColumnValue::Level(l) => l.to_string(),
             // Written back as a whole number, which is what every column
             // holding one has: `Display` for `f64` prints `20f64` as `20`,
@@ -963,7 +1047,7 @@ impl ColumnValue {
             // the log knows it as; the id is what is left when there is no
             // name. `Column::value` keeps no thread which has neither half.
             ColumnValue::Thread(t) => t.label().unwrap_or_default(),
-        }
+        })
     }
 }
 
@@ -2020,7 +2104,7 @@ mod tests {
             spanned(3, "u", &[]),
         ]);
         let tree = spans_view(&model, State::default());
-        let rows: Vec<&str> = tree.rows().map(|r| r[0].as_str()).collect();
+        let rows: Vec<&str> = tree.root.rows().map(|r| r[0].as_str()).collect();
         // Each span's own row, which has no message, before its table's.
         // `u` is outside every span, so it is in the root's table, ahead of
         // every span.

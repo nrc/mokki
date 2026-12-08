@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        CmdState, Command,
+        CmdState, Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
         cmds::placeholder_arg,
         quote,
@@ -44,7 +44,7 @@ Backtick (`) is a shorthand for search. The rest of the input is treated as the 
                 },
                 reset: |state| state.search = None,
             }),
-            shorthand: crate::cmd::Shorthand::SingleQuotedArg('`'),
+            shorthand: Shorthand::SingleQuotedArg('`'),
             exec: search,
             complete_arg,
         }

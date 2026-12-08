@@ -1,7 +1,7 @@
 use crate::{
     UserError,
     cmd::{
-        Command,
+        Command, Shorthand,
         args::ParsedArg,
         cmds::{ALL, COMMANDS, StateOf, complete_command_name, scroll_page, state_of},
     },
@@ -23,7 +23,7 @@ impl Command {
             signature: "show [COMMAND | all]?",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: show,
             complete_arg,
         }

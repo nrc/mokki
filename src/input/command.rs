@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -13,7 +13,7 @@ use crate::{Error, unless_errors};
 ///
 /// The command is passed to `sh -c`, so shell syntax (quoting, pipes,
 /// redirection) works. Its stdout and stderr are each read on their own
-/// thread; lines that parse as tracing events are queued, and anything else is
+/// thread; lines that parse as tracing events are sent back, and anything else is
 /// kept apart in an [`Output`] as the program's ordinary output, which is
 /// interleaved with its logs.
 ///
@@ -22,9 +22,10 @@ use crate::{Error, unless_errors};
 /// the command has produced in the meantime.
 pub struct CommandInput {
     child: Child,
-    /// Lines already read off the pipes but not yet handed out.
-    queue: VecDeque<Event>,
-    receiver: Receiver<Message>,
+    receiver: Receiver<Event>,
+    /// Problems reading the pipes, kept apart from the events so that a
+    /// refresh can report them without having to read the events first.
+    errors: Arc<Mutex<Vec<Error>>>,
     output: Output,
 }
 
@@ -118,12 +119,6 @@ impl OutputLines {
     }
 }
 
-/// What a reader thread sends back: an event, or a problem reading the pipe.
-enum Message {
-    Event(Box<Event>),
-    Error(Error),
-}
-
 impl CommandInput {
     /// Spawns `cmd_line` under `sh -c` and starts reading its output, into an
     /// [`Output`] of its own.
@@ -154,9 +149,11 @@ impl CommandInput {
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         let generation = output.lock().restart(child.id());
+        let errors = Arc::default();
         let reader = |pipe| Reader {
             pipe,
             sender: sender.clone(),
+            errors: Arc::clone(&errors),
             output: output.clone(),
             generation,
         };
@@ -165,8 +162,8 @@ impl CommandInput {
 
         Ok(CommandInput {
             child,
-            queue: VecDeque::new(),
             receiver,
+            errors,
             output,
         })
     }
@@ -188,30 +185,13 @@ impl CommandInput {
     fn has_exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
-
-    /// Moves everything the reader threads have sent so far into the queue,
-    /// without waiting for more.
-    fn drain(&mut self) -> Result<(), Error> {
-        let mut errors = Vec::new();
-        loop {
-            match self.receiver.try_recv() {
-                Ok(Message::Event(event)) => self.queue.push_back(*event),
-                Ok(Message::Error(e)) => errors.push(e),
-                // Disconnected means both readers are done; whatever they sent
-                // has already been received, so there is nothing left to wait
-                // for either way.
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
-        }
-
-        unless_errors((), errors)
-    }
 }
 
 /// Where a reader thread puts what it reads.
 struct Reader {
     pipe: Pipe,
-    sender: Sender<Message>,
+    sender: Sender<Event>,
+    errors: Arc<Mutex<Vec<Error>>>,
     output: Output,
     /// The count its command was started with; see [`OutputLines::generation`].
     generation: usize,
@@ -223,30 +203,37 @@ fn spawn_reader(pipe: impl Read + Send + 'static, reader: Reader) {
     let Reader {
         pipe: name,
         sender,
+        errors,
         output,
         generation,
     } = reader;
     thread::spawn(move || {
         for line in BufReader::new(pipe).lines() {
-            let message = match line {
-                Ok(line) => match serde_json::from_str::<Event>(&line) {
-                    Ok(event) if event.is_event_like() => Message::Event(Box::new(event)),
-                    // Not every line is a log line, so non-events are kept as
-                    // output rather than reported.
-                    _ => {
-                        let notify = output.lock().push(generation, name, line);
-                        if let Some(notify) = notify {
-                            notify();
-                        }
-                        continue;
-                    }
-                },
-                Err(e) => Message::Error(e.into()),
+            let line = match line {
+                Ok(line) => line,
+                Err(e) => {
+                    errors
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(e.into());
+                    continue;
+                }
             };
-
-            // The receiver is gone, so nobody is left to read the rest.
-            if sender.send(message).is_err() {
-                return;
+            match serde_json::from_str::<Event>(&line) {
+                Ok(event) if event.is_event_like() => {
+                    // The receiver is gone, so nobody is left to read the rest.
+                    if sender.send(event).is_err() {
+                        return;
+                    }
+                }
+                // Not every line is a log line, so non-events are kept as
+                // output rather than reported.
+                _ => {
+                    let notify = output.lock().push(generation, name, line);
+                    if let Some(notify) = notify {
+                        notify();
+                    }
+                }
             }
         }
     });
@@ -254,12 +241,13 @@ fn spawn_reader(pipe: impl Read + Send + 'static, reader: Reader) {
 
 impl Input for CommandInput {
     fn refresh(&mut self) -> Result<(), Error> {
-        self.drain()
+        let errors =
+            std::mem::take(&mut *self.errors.lock().unwrap_or_else(PoisonError::into_inner));
+        unless_errors((), errors)
     }
 
     fn next_event(&mut self) -> Option<Event> {
-        self.drain().ok();
-        self.queue.pop_front()
+        self.receiver.try_recv().ok()
     }
 }
 

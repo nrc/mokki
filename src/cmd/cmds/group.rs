@@ -1,9 +1,10 @@
+use crate::session::joined;
 use crate::{
     UserError,
     cmd::{
-        CmdState, Column, Command,
+        CmdState, Column, Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::{by_prefix, column_candidates, columns::column_list, parse_columns},
+        cmds::{by_prefix, column_candidates, parse_columns},
         column_text,
     },
     data::model::Model,
@@ -29,12 +30,12 @@ With no argument, resets grouping.
             historic: true,
             state: Some(CmdState {
                 show: |state| match &state.view {
-                    ViewMode::Grouped(columns) => format!("Grouped by: {}", column_list(columns)),
+                    ViewMode::Grouped(columns) => format!("Grouped by: {}", joined(columns, ", ")),
                     _ => "Ungrouped".to_owned(),
                 },
                 reset: |state| state.view = ViewMode::Events,
             }),
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: group,
             complete_arg,
         }
@@ -168,9 +169,9 @@ mod tests {
         session.handle_input("show group", &Blind::default());
         assert_eq!(
             session.view_state.status.message(),
-            "Group: field(a), field(y)"
+            "Grouped by: field(a), field(y)"
         );
-        assert_eq!(session.state.summary(), "Group: field(a), field(y)");
+        assert_eq!(session.state.summary(), "Grouped by: field(a), field(y)");
     }
 
     #[test]
@@ -234,7 +235,7 @@ mod tests {
     #[test]
     fn the_grouping_is_in_the_summary() {
         let mut session = exec_args(&Command::group(), "level").unwrap();
-        assert_eq!(session.state.summary(), "Group: level");
+        assert_eq!(session.state.summary(), "Grouped by: level");
 
         // After what narrows the table, which the summary leads with.
         exec(&mut session, &Command::search(), "x").unwrap();

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Options, UserError,
     cmd::{
-        Column, Dispatcher,
+        Column, lookup_cmd, lookup_cmd_for_completion,
         parse::{parse, parse_for_completion},
         predicate::Predicate,
         quote,
@@ -106,9 +106,7 @@ pub(crate) type Started = (Arc<Mutex<Session>>, Option<Box<dyn Input>>);
 
 /// What a reread of the input found, for [`Session::input_changed`].
 ///
-/// Which of the two it is depends on the input rather than on what happened:
-/// files can be read again from the start, a command's output cannot. See
-/// [`Input::all_events`].
+/// Added to, unless the input was written again; see [`Input::rewritten`].
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is made per reread and moved once; boxing the model \
@@ -137,7 +135,6 @@ pub struct Session {
     entry_zero: Option<Snapshot>,
     history: History,
     pub model: Model,
-    commands: Dispatcher,
     /// The renderings already made from the model and a state, so that walking
     /// the history back and forth does not redraw each one from scratch.
     render_cache: Cache,
@@ -207,7 +204,6 @@ impl Session {
             state: showing.state,
             history,
             model,
-            commands: Dispatcher {},
             render_cache,
             out_file,
             reloader: None,
@@ -516,12 +512,7 @@ impl Session {
         let (before, was) = (&self.model.get_hash(), self.model.event_count());
         match reloaded {
             Reloaded::Whole(model) => self.model = model,
-            Reloaded::Added(events) => {
-                self.model.extend(events);
-                // Nothing else keeps the model's stored hash up to date, and
-                // the render cache is read against it; see [`Model::finish`].
-                self.model.finish();
-            }
+            Reloaded::Added(events) => self.model.extend(events),
         }
 
         let moved = &self.model.get_hash() != before;
@@ -538,7 +529,7 @@ impl Session {
                 total,
             }
         } else {
-            StatusMessage::Error(joined(&errors))
+            StatusMessage::Error(joined(&errors, "; "))
         };
         // After the message, which `set_content` keeps unless the table has
         // come out empty -- in which case saying so wins. The state is
@@ -605,7 +596,7 @@ impl Session {
         self.view_state.status.set_source(source);
         self.view_state.status.watching = self.is_watching();
         if !errors.is_empty() {
-            self.view_state.status.message = StatusMessage::Error(joined(&errors));
+            self.view_state.status.message = StatusMessage::Error(joined(&errors, "; "));
         }
     }
 
@@ -787,7 +778,7 @@ impl Session {
     /// The controller is handed what it can read -- the frames, and the state
     /// at the newest end of them -- rather than something it could run
     /// commands through.
-    fn refresh_sidebar(&mut self, view: &dyn View) {
+    pub(crate) fn refresh_sidebar(&mut self, view: &dyn View) {
         // Cleared before the side bar is asked, so that what the view has is
         // whatever this side bar has just said: one with no selection -- the
         // help -- would otherwise be drawn with the last one's.
@@ -913,11 +904,7 @@ impl Session {
 
         // The lookup is given the word alone, so what it says about the word
         // is put back where the word was typed.
-        let cmd = match self
-            .commands
-            .lookup_cmd(&command.name)
-            .map_err(|e| e.shift(command.name_position))
-        {
+        let cmd = match lookup_cmd(&command.name).map_err(|e| e.shift(command.name_position)) {
             Ok(cmd) => cmd,
             Err(e) => return self.fail(e, view),
         };
@@ -1029,13 +1016,11 @@ impl Session {
             }
         };
 
-        let command = match self
-            .commands
-            .lookup_cmd_for_completion(&parsed.name)
+        let command = match lookup_cmd_for_completion(&parsed.name)
             .map_err(|e| e.shift(parsed.name_position))
         {
             Ok(c) => c,
-            Err(UserError::InputError(e)) if !e.suggestions.is_empty() => {
+            Err(UserError::InputError(e)) if e.suggestions.is_some() => {
                 // Each name the word could have been, put back in the line
                 // in place of the word, behind the line as it stands.
                 let (position, len) = e.span();
@@ -1049,11 +1034,10 @@ impl Session {
                 return Completion::Suggestions(
                     [input.to_owned()]
                         .into_iter()
-                        // Past the label, which says how to read the list
-                        // rather than being one of the things in it.
                         .chain(
-                            e.suggestions[1..]
+                            e.suggestions
                                 .iter()
+                                .flat_map(|s| &s.1)
                                 .map(|s| format!("{prefix}{s}{trailing}{suffix}")),
                         )
                         .collect(),
@@ -1073,12 +1057,15 @@ impl Session {
 }
 
 /// Several problems as the one message the status bar has room for.
-fn joined(errors: &[Error]) -> String {
-    errors
-        .iter()
-        .map(Error::to_string)
+pub(crate) fn joined<T: fmt::Display>(
+    items: impl IntoIterator<Item = T>,
+    separator: &str,
+) -> String {
+    items
+        .into_iter()
+        .map(|item| item.to_string())
         .collect::<Vec<_>>()
-        .join("; ")
+        .join(separator)
 }
 
 /// Read everything the input has for us into a fresh [`Model`].
@@ -1199,13 +1186,13 @@ impl State {
             (Some(p), Some(t)) => Some(format!("Search: {}; filter: {p}", quote(t, '"'))),
         };
         let group = match &self.view {
-            ViewMode::Grouped(columns) => Some(join_columns(columns)),
+            ViewMode::Grouped(columns) => Some(joined(columns, ", ")),
             _ => None,
         };
         match (summary, group) {
             (None, None) => "Showing all events".to_owned(),
             (Some(s), None) => s,
-            (None, Some(g)) => format!("Group: {g}"),
+            (None, Some(g)) => format!("Grouped by: {g}"),
             (Some(s), Some(g)) => format!("{s}; group: {g}"),
         }
     }
@@ -1260,17 +1247,9 @@ impl fmt::Display for ViewMode {
         match self {
             ViewMode::Events => write!(f, "events"),
             ViewMode::Spans => write!(f, "spans"),
-            ViewMode::Grouped(columns) => write!(f, "grouped by {}", join_columns(columns)),
+            ViewMode::Grouped(columns) => write!(f, "grouped by {}", joined(columns, ", ")),
         }
     }
-}
-
-fn join_columns(columns: &[Column]) -> String {
-    columns
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// The direction a sort column is read in.
@@ -1567,8 +1546,8 @@ mod tests {
 
     #[test]
     fn events_which_only_arrived_are_added_to_what_is_already_there() {
-        // The other kind of reread, for an input which cannot be read again
-        // from the start; see `Input::all_events`.
+        // The usual kind of reread, of an input which was added to rather
+        // than written again; see `Input::rewritten`.
         let mut session = session();
         session.input_changed(Reloaded::Whole(model_of(&["one"])), Vec::new());
 

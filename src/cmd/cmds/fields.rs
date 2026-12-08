@@ -6,7 +6,7 @@ use std::{
 use crate::{
     UserError,
     cmd::{
-        Column, Command,
+        Column, Command, Shorthand,
         args::{ParsedArg, ParsedArgKind, shown},
         cmds::{complete_word, placeholder_arg},
         filter_line,
@@ -16,7 +16,7 @@ use crate::{
     input::InputSource,
     session::{
         Completion, History, Key, KeyPress, Scroll, Selection, Session, SidebarController,
-        SidebarOverflow, State, View,
+        SidebarOverflow, State, View, tree,
     },
 };
 
@@ -41,7 +41,7 @@ Within the field listing panel, use up and down cursor keys to move through the 
             signature: "fields [by event|span]? [FILTER]?",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: fields,
             complete_arg,
         }
@@ -153,7 +153,7 @@ fn fields(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> 
         None => Filter::None,
         Some(arg) => Filter::read(arg, by)?,
     };
-    let sidebar = FieldsSidebar::new(&session.model, by, filter);
+    let sidebar = FieldsSidebar::new(by, filter);
     session.view_state.show_sidebar(Box::new(sidebar));
     Ok(())
 }
@@ -249,9 +249,10 @@ struct Place {
 }
 
 impl FieldsSidebar {
-    fn new(model: &Model, by: By, filter: Filter) -> FieldsSidebar {
+    /// Empty until the refresh which follows the command that opened it.
+    fn new(by: By, filter: Filter) -> FieldsSidebar {
         FieldsSidebar {
-            listing: listing(model, by, &filter),
+            listing: Listing::default(),
             by,
             filter,
             filtered: Vec::new(),
@@ -1025,10 +1026,8 @@ fn every_alias<'b, 'a>(groups: &'b mut [SpanGroup<'a>]) -> Vec<&'b mut Alias<'a>
 /// them.
 fn spanned(model: &Model, filter: &Filter) -> Listing {
     let mut listing = Listing::default();
-    let groups = span_groups(model);
-    for (i, group) in groups.iter().enumerate() {
-        let last = i + 1 == groups.len();
-        draw(&mut listing, group, filter, "", "", last, &[]);
+    for group in span_groups(model).iter().filter_map(|g| drawn(g, filter)) {
+        draw(&mut listing, &group, "", "", false, &[]);
     }
     listing
 }
@@ -1039,46 +1038,57 @@ fn span_kept<'a>(group: &SpanGroup<'a>, filter: &Filter) -> Option<Vec<&'a str>>
     kept(group.fields.iter().copied(), &group.aliases, filter)
 }
 
-/// Whether the filter lists `group` or any group inside it, which is whether
-/// it is drawn.
-fn drawn(group: &SpanGroup, filter: &Filter) -> bool {
-    span_kept(group, filter).is_some() || group.children.iter().any(|g| drawn(g, filter))
+/// A group the filter lists, or lists a group inside: the fields it lists for
+/// the group's own sake, and the groups inside it which are drawn.
+struct Drawn<'g, 'a> {
+    group: &'g SpanGroup<'a>,
+    listed: Vec<&'a str>,
+    inside: Vec<Drawn<'g, 'a>>,
 }
 
-/// Draw `group` into the listing, and the groups inside it, if the filter
-/// leaves anything of them: `branch` in front of its first line, and `above`
+/// `group` as it is drawn, or `None` if the filter leaves nothing of it.
+fn drawn<'g, 'a>(group: &'g SpanGroup<'a>, filter: &Filter) -> Option<Drawn<'g, 'a>> {
+    let listed = span_kept(group, filter);
+    let inside: Vec<Drawn> = group
+        .children
+        .iter()
+        .filter_map(|g| drawn(g, filter))
+        .collect();
+    (listed.is_some() || !inside.is_empty()).then(|| Drawn {
+        group,
+        listed: listed.unwrap_or_default(),
+        inside,
+    })
+}
+
+/// Draw `group` into the listing, and the groups inside it: `branch` in front of its first line, and `above`
 /// in front of the rest, which is the tree from the levels above carried on
 /// down past it. `last` says whether it is the last drawn at its level.
 /// `key` is the fields of the groups it is inside, which are part of what
 /// makes it the group it is.
 fn draw(
     listing: &mut Listing,
-    group: &SpanGroup,
-    filter: &Filter,
+    drawn: &Drawn,
     above: &str,
     branch: &str,
     last: bool,
     key: &[String],
 ) {
-    if !drawn(group, filter) {
-        return;
-    }
-    let listed = span_kept(group, filter).unwrap_or_default();
-    let inside: Vec<&SpanGroup> = group.children.iter().filter(|g| drawn(g, filter)).collect();
+    let Drawn {
+        group,
+        listed,
+        inside,
+    } = drawn;
     // The tree carried on down past the group, so that its fields and the
     // rest of its label read as its own rather than as the start of the next
     // one: a line down the side of each level with more below it.
-    let below = match (branch, last) {
-        ("", _) => above.to_owned(),
-        (_, false) => format!("{above}│  "),
-        (_, true) => format!("{above}   "),
+    let below = match branch {
+        "" => above.to_owned(),
+        _ => format!("{above}{}", tree::rail(last)),
     };
     // And down from the group itself to the groups inside it, past its
     // fields.
-    let rail = match inside.is_empty() {
-        true => "   ",
-        false => "│  ",
-    };
+    let rail = tree::rail(inside.is_empty());
 
     let label = listing.lines.len();
     let mut columns = 0..0;
@@ -1107,7 +1117,7 @@ fn draw(
 
     let indent = format!("{below}{rail}");
     let mut fields = Vec::new();
-    for field in listed {
+    for &field in listed {
         fields.push(Pickable::field(
             listing.lines.len(),
             indent.chars().count(),
@@ -1140,11 +1150,7 @@ fn draw(
 
     for (i, child) in inside.iter().enumerate() {
         let last = i + 1 == inside.len();
-        let branch = match last {
-            true => "└─ ",
-            false => "├─ ",
-        };
-        draw(listing, child, filter, &below, branch, last, &key);
+        draw(listing, child, &below, tree::branch(last), last, &key);
     }
 }
 

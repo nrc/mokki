@@ -319,7 +319,11 @@ pub(crate) fn grouped_model() -> Model {
 #[cfg(test)]
 fn exec(session: &mut Session, command: &Command, args: &str) -> Result<(), UserError> {
     let args = crate::cmd::args::parse_args(args).expect("the arguments parse");
-    (command.exec)(session, args)
+    (command.exec)(session, args)?;
+    // As `handle_input` does after every line, which is what fills in a side
+    // bar a command has just opened.
+    session.refresh_sidebar(&crate::session::Blind::default());
+    Ok(())
 }
 
 /// Run `command` in a fresh [`session`]: the session it leaves behind.
@@ -328,6 +332,14 @@ fn exec_args(command: &Command, args: &str) -> Result<Session, UserError> {
     let mut session = session();
     exec(&mut session, command, args)?;
     Ok(session)
+}
+
+/// Fail on the first argument given to a command which takes none.
+fn no_args(args: &[ParsedArg]) -> Result<(), UserError> {
+    match args.first() {
+        Some(arg) => Err(arg.error(format!("Unexpected argument: {arg}"))),
+        None => Ok(()),
+    }
 }
 
 fn no_args_complete(
@@ -675,15 +687,6 @@ fn file_args(args: &[ParsedArg], verb: &str) -> Result<Vec<PathBuf>, UserError> 
 /// was opened is still closed by the name it was opened under.
 fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
-}
-
-/// The files a message names, as the status bar lists the input.
-fn file_list(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// A path as it has to be typed to be one argument; see [`typed`].

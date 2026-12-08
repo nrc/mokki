@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 use crate::{
     cmd::{
@@ -16,7 +16,8 @@ use crate::{
 
 /// Whether an event is drawn, and if it is, where the search and highlighted
 /// terms were found in it: `None` for an event left out, and no places at all
-/// for one shown with no term to find in it.
+/// for one shown with no term to find in it. `filter` is the state's own,
+/// read once for every event rather than again for each.
 ///
 /// The filter, the columns a `sort` line required and the search term narrow
 /// the table for reasons of their own, so an event has to pass all of them
@@ -34,13 +35,14 @@ pub(super) fn shown(
     event: &Event,
     nested: bool,
     state: &State,
+    filter: Option<&Filter>,
 ) -> Option<Vec<Found>> {
     let subject = match nested {
         true => Subject::Nested(event),
         false => Subject::Event(event),
     };
-    if let Some(predicate) = &state.filter
-        && !matches(model, subject, predicate)
+    if let Some(filter) = filter
+        && !passes(model, subject, filter)
     {
         return None;
     }
@@ -129,9 +131,9 @@ fn find_text(model: &Model, event: &Event, term: &str) -> Vec<Found> {
 /// Every place `term` is found in anything with columns and fields, an event
 /// or a span: `value` reads its value for a column, and `fields` are the
 /// fields as the log line wrote them. See [`find_text`].
-fn find_in(
+fn find_in<'a>(
     term: &str,
-    value: impl Fn(&Column) -> Option<ColumnValue>,
+    value: impl Fn(&Column) -> Option<ColumnValue<'a>>,
     fields: &Result<Vec<(String, Value)>, String>,
 ) -> Vec<Found> {
     // Every position in every text would be a match, which is no use to
@@ -146,7 +148,7 @@ fn find_in(
         let Some(value) = value(column) else {
             continue;
         };
-        let text = column.stringify(value);
+        let text = column.text(value);
         found.extend(occurrences(&text, term).map(|position| Found {
             column: column.clone(),
             position,
@@ -196,8 +198,8 @@ fn occurrences<'a>(text: &'a str, term: &'a str) -> impl Iterator<Item = usize> 
 /// Whether a span passes a filter, read as the spans view reads one: its
 /// path, its time and its fields, and the fields of the spans it is inside;
 /// see [`Subject::Span`].
-pub(super) fn span_matches(model: &Model, span: &Span, predicate: &Predicate) -> bool {
-    matches(model, Subject::Span(span), predicate)
+pub(super) fn span_matches(model: &Model, span: &Span, filter: &Filter) -> bool {
+    passes(model, Subject::Span(span), filter)
 }
 
 /// What a filter is read against.
@@ -217,6 +219,146 @@ enum Subject<'a> {
     Span(&'a Span),
 }
 
+/// A [`Predicate`] with its literals read once, as what they are compared
+/// with, rather than again for every event it is asked about.
+#[derive(Debug)]
+pub(super) enum Filter<'p> {
+    /// A column on its own asks whether the event has one: `span` is the
+    /// events inside a span, and `!span` the events outside every span.
+    Has(&'p Column),
+    /// A literal on its own, which is always there; or a comparison the
+    /// parser never builds, which nothing passes.
+    Const(bool),
+    Not(Box<Filter<'p>>),
+    And(Box<Filter<'p>>, Box<Filter<'p>>),
+    Or(Box<Filter<'p>>, Box<Filter<'p>>),
+    Compare(&'p Symbol, Operand<'p>, Operand<'p>),
+    /// `<<`, with the two ends of its range.
+    Within {
+        value: Operand<'p>,
+        start: Operand<'p>,
+        end: Operand<'p>,
+        inclusive: bool,
+    },
+}
+
+/// One side of a comparison.
+#[derive(Debug)]
+pub(super) enum Operand<'p> {
+    Column(&'p Column),
+    /// A literal: the value it compares as, and the text it reads as for
+    /// `>>`, `>>>` and `>><`.
+    Literal(ColumnValue<'p>, Cow<'p, str>),
+    /// A range anywhere but the right of `<<`, which reads as nothing.
+    Range,
+}
+
+impl<'p> Filter<'p> {
+    pub(super) fn new(predicate: &'p Predicate) -> Filter<'p> {
+        let new = |p| Box::new(Filter::new(p));
+        match predicate {
+            Predicate::Atom(Atom::Column(column)) => Filter::Has(column),
+            Predicate::Atom(_) => Filter::Const(true),
+            Predicate::Not(p) => Filter::Not(new(p)),
+            Predicate::Binary(lhs, Symbol::And, rhs) => Filter::And(new(lhs), new(rhs)),
+            Predicate::Binary(lhs, Symbol::Or, rhs) => Filter::Or(new(lhs), new(rhs)),
+            Predicate::Binary(lhs, op, rhs) => match (&**lhs, &**rhs) {
+                (Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
+                    // The column a literal is compared with, which is what it
+                    // is read as.
+                    let column = [lhs, rhs].into_iter().find_map(|atom| match atom {
+                        Atom::Column(column) => Some(column),
+                        _ => None,
+                    });
+                    let operand = |atom| Operand::new(atom, column, op);
+                    match (op, rhs) {
+                        (Symbol::Within, Atom::Range(range)) => Filter::Within {
+                            value: operand(lhs),
+                            start: operand(&range.start),
+                            end: operand(&range.end),
+                            inclusive: range.inclusive,
+                        },
+                        // The parser puts a range on the right of `<<` and
+                        // nothing else.
+                        (Symbol::Within, _) => Filter::Const(false),
+                        _ => Filter::Compare(op, operand(lhs), operand(rhs)),
+                    }
+                }
+                // The parser builds a comparison out of two atoms and
+                // nothing else.
+                _ => Filter::Const(false),
+            },
+        }
+    }
+}
+
+impl<'p> Operand<'p> {
+    /// `atom` as one side of `op`, the other side being `column` if either
+    /// is one.
+    ///
+    /// A filter is typed as text, so text is read as whatever it is compared
+    /// with: `level >= warn` and `time > 2026-08-24T07:04:38Z` are the useful
+    /// shapes. Text which does not read as one is left as text, which
+    /// compares with neither. Text compared with a span is read as a span
+    /// path; anywhere else `|>` is only two characters. In a span's path, a
+    /// level with a `|>` after it is a whole id, but for `>>` the last may be
+    /// the start of one: `span >> 'request |> q'`.
+    fn new(atom: &'p Atom, column: Option<&Column>, op: &Symbol) -> Operand<'p> {
+        let text = |s: &'p String| ColumnValue::String(Cow::Borrowed(s));
+        match atom {
+            Atom::Column(column) => Operand::Column(column),
+            Atom::Number(number) => {
+                Operand::Literal(ColumnValue::Number(*number), Cow::Owned(number.to_string()))
+            }
+            Atom::String(s) => match column {
+                Some(Column::Span) => {
+                    let path = span_path(s);
+                    let read = match op {
+                        Symbol::Contains => span_path_prefix(s),
+                        _ => path.clone(),
+                    };
+                    Operand::Literal(ColumnValue::String(Cow::Owned(path)), Cow::Owned(read))
+                }
+                Some(Column::Level) => Operand::Literal(
+                    s.parse().map_or_else(|_| text(s), ColumnValue::Level),
+                    Cow::Borrowed(s),
+                ),
+                Some(Column::Date | Column::Time) => Operand::Literal(
+                    parse_timestamp(s).map_or_else(|| text(s), ColumnValue::Timestamp),
+                    Cow::Borrowed(s),
+                ),
+                _ => Operand::Literal(text(s), Cow::Borrowed(s)),
+            },
+            // Compared by `<<` alone, which reads it without coming here.
+            Atom::Range(_) => Operand::Range,
+        }
+    }
+
+    /// What the operand is worth for a subject: what the column holds, or
+    /// what the literal says.
+    fn value<'a>(&'a self, model: &'a Model, subject: Subject<'a>) -> Option<ColumnValue<'a>> {
+        match self {
+            Operand::Column(column) => compared_value(model, column, subject),
+            Operand::Literal(value, _) => Some(value.reborrow()),
+            Operand::Range => None,
+        }
+    }
+
+    /// The text the operand reads as, for `>>`, `>>>` and `>><`. A column
+    /// reads as the text it is drawn with, which is not the text it compares
+    /// as: `time` is one instant and `09:00:00.000000` is how it looks. A span
+    /// is the exception, and reads as its path; see [`compared_value`].
+    fn text<'a>(&'a self, model: &'a Model, subject: Subject<'a>) -> Option<Cow<'a, str>> {
+        match self {
+            Operand::Column(column) => {
+                compared_value(model, column, subject).map(|v| column.text(v))
+            }
+            Operand::Literal(_, text) => Some(Cow::Borrowed(text)),
+            Operand::Range => None,
+        }
+    }
+}
+
 /// Whether an event, or a span, passes a filter.
 ///
 /// A test which cannot be answered is failed rather than errored: an event
@@ -224,80 +366,32 @@ enum Subject<'a> {
 /// included, and so does a comparison between two kinds of value which do
 /// not compare -- `level > 3`. `!` is how to ask for the events a test
 /// leaves out, since it turns those failures into passes.
-fn matches(model: &Model, subject: Subject, predicate: &Predicate) -> bool {
-    match predicate {
-        // A column on its own asks whether the event has one: `span` is
-        // the events inside a span, and `!span` the events outside every
-        // span. A literal is always there, so it is always true.
-        Predicate::Atom(atom) => match atom {
-            Atom::Column(column) => compared_value(model, column, subject).is_some(),
-            Atom::Number(_) | Atom::String(_) | Atom::Range(_) => true,
-        },
-        Predicate::Not(predicate) => !matches(model, subject, predicate),
-        Predicate::Binary(lhs, op, rhs) => match (op, &**lhs, &**rhs) {
-            (Symbol::And, ..) => matches(model, subject, lhs) && matches(model, subject, rhs),
-            (Symbol::Or, ..) => matches(model, subject, lhs) || matches(model, subject, rhs),
-            (op, Predicate::Atom(lhs), Predicate::Atom(rhs)) => {
-                compare(model, subject, op, lhs, rhs)
-            }
-            // The parser builds a comparison out of two atoms and nothing
-            // else, so there is no event this can be asked about.
-            _ => false,
-        },
-    }
-}
-
-/// Whether an event passes `lhs op rhs`.
-fn compare(model: &Model, subject: Subject, op: &Symbol, lhs: &Atom, rhs: &Atom) -> bool {
-    // Text compared with a span is read as a span path; anywhere else `|>`
-    // is only two characters.
-    let span = [lhs, rhs].contains(&&Atom::Column(Column::Span));
-    let atom_text = |atom| atom_text(model, atom, subject, span, true);
-    match op {
-        // `>>` reads the text a column is shown as, so what is on the screen
-        // is what is searched: `time >> 09:00` finds the events of an hour.
-        // In a span's path, a level with a `|>` after it is a whole id, but
-        // the last may be the start of one: `span >> 'request |> q'`.
-        Symbol::Contains => match (
-            self::atom_text(model, lhs, subject, span, false),
-            self::atom_text(model, rhs, subject, span, false),
-        ) {
-            (Some(text), Some(sought)) => text.contains(&sought),
-            _ => false,
-        },
-        // Read as `>>` reads, the text on the screen -- except a span's path,
-        // which is read a level at a time: `span >>> 'a |> b'` is `b` and
-        // everything inside it, and not `a |> bc` beside it, which is what
-        // the spans view's window takes it to be.
-        Symbol::StartsWith => match (atom_text(lhs), atom_text(rhs)) {
-            (Some(text), Some(sought)) if *lhs == Atom::Column(Column::Span) => text
-                .strip_prefix(&sought)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(SPAN_SEPARATOR)),
-            (Some(text), Some(sought)) => text.starts_with(&sought),
-            _ => false,
-        },
-        Symbol::EndsWith => match (atom_text(lhs), atom_text(rhs)) {
-            (Some(text), Some(sought)) => text.ends_with(&sought),
-            _ => false,
-        },
+fn passes(model: &Model, subject: Subject, filter: &Filter) -> bool {
+    match filter {
+        Filter::Has(column) => compared_value(model, column, subject).is_some(),
+        Filter::Const(passes) => *passes,
+        Filter::Not(filter) => !passes(model, subject, filter),
+        Filter::And(lhs, rhs) => passes(model, subject, lhs) && passes(model, subject, rhs),
+        Filter::Or(lhs, rhs) => passes(model, subject, lhs) || passes(model, subject, rhs),
+        Filter::Compare(op, lhs, rhs) => compare(model, subject, op, lhs, rhs),
         // Between the two ends as the ends compare with it, so each is read
         // as whatever the left side is -- `level << info..warn` is a range of
         // levels -- and an end which does not compare with it answers
         // nothing, as `level > 3` does.
-        Symbol::Within => {
-            let Atom::Range(range) = rhs else {
-                // The parser puts a range on the right of `<<` and nothing
-                // else.
+        Filter::Within {
+            value,
+            start,
+            end,
+            inclusive,
+        } => {
+            let Some(value) = value.value(model, subject) else {
                 return false;
             };
-            let Some(value) = atom_value(model, lhs, subject, span) else {
-                return false;
-            };
-            let bound = |end| value.compare(&atom_value(model, end, subject, span)?);
-            match (bound(&range.start), bound(&range.end)) {
+            let bound = |end: &Operand| value.compare(&end.value(model, subject)?);
+            match (bound(start), bound(end)) {
                 (Some(start), Some(end)) => {
                     start.is_ge()
-                        && match range.inclusive {
+                        && match inclusive {
                             true => end.is_le(),
                             false => end.is_lt(),
                         }
@@ -305,11 +399,29 @@ fn compare(model: &Model, subject: Subject, op: &Symbol, lhs: &Atom, rhs: &Atom)
                 _ => false,
             }
         }
+    }
+}
+
+/// Whether a subject passes `lhs op rhs`.
+fn compare(model: &Model, subject: Subject, op: &Symbol, lhs: &Operand, rhs: &Operand) -> bool {
+    let texts = || Some((lhs.text(model, subject)?, rhs.text(model, subject)?));
+    match op {
+        // `>>` reads the text a column is shown as, so what is on the screen
+        // is what is searched: `time >> 09:00` finds the events of an hour.
+        Symbol::Contains => texts().is_some_and(|(text, sought)| text.contains(&*sought)),
+        // Read as `>>` reads, the text on the screen -- except a span's path,
+        // which is read a level at a time: `span >>> 'a |> b'` is `b` and
+        // everything inside it, and not `a |> bc` beside it, which is what
+        // the spans view's window takes it to be.
+        Symbol::StartsWith => texts().is_some_and(|(text, sought)| match lhs {
+            Operand::Column(Column::Span) => text
+                .strip_prefix(&*sought)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(SPAN_SEPARATOR)),
+            _ => text.starts_with(&*sought),
+        }),
+        Symbol::EndsWith => texts().is_some_and(|(text, sought)| text.ends_with(&*sought)),
         symbol => {
-            let ordering = match (
-                atom_value(model, lhs, subject, span),
-                atom_value(model, rhs, subject, span),
-            ) {
+            let ordering = match (lhs.value(model, subject), rhs.value(model, subject)) {
                 (Some(lhs), Some(rhs)) => lhs.compare(&rhs),
                 _ => None,
             };
@@ -327,20 +439,6 @@ fn compare(model: &Model, subject: Subject, op: &Symbol, lhs: &Atom, rhs: &Atom)
     }
 }
 
-/// What an operand is worth for an event: what the column holds, or what
-/// the literal says -- as a span path, where `span` says it is compared with
-/// one.
-fn atom_value(model: &Model, atom: &Atom, subject: Subject, span: bool) -> Option<ColumnValue> {
-    match atom {
-        Atom::Column(column) => compared_value(model, column, subject),
-        Atom::Number(number) => Some(ColumnValue::Number(*number)),
-        Atom::String(string) if span => Some(ColumnValue::String(span_path(string))),
-        Atom::String(string) => Some(ColumnValue::String(string.clone())),
-        // Compared by `<<` alone, which reads it without coming here.
-        Atom::Range(_) => None,
-    }
-}
-
 /// What a column is worth in a comparison: what is drawn for it, except for
 /// a span, which is its whole path of ids.
 ///
@@ -351,14 +449,18 @@ fn atom_value(model: &Model, atom: &Atom, subject: Subject, span: bool) -> Optio
 ///
 /// A span or a nested event reads a field it does not carry from the spans
 /// it is inside; see [`Subject`].
-fn compared_value(model: &Model, column: &Column, subject: Subject) -> Option<ColumnValue> {
+fn compared_value<'a>(
+    model: &'a Model,
+    column: &Column,
+    subject: Subject<'a>,
+) -> Option<ColumnValue<'a>> {
     match (subject, column) {
-        (Subject::Span(span), Column::Span) => Some(ColumnValue::String(span.path.clone())),
+        (Subject::Span(span), Column::Span) => Some(ColumnValue::String(Cow::Borrowed(&span.path))),
         (Subject::Span(span), Column::Field(name)) => inherited(model, Some(span), name),
         (Subject::Span(span), column) => column.span_value(span),
         (Subject::Event(event) | Subject::Nested(event), Column::Span) => event
             .span
-            .map(|s| ColumnValue::String(model.span(s).path.clone())),
+            .map(|s| ColumnValue::String(Cow::Borrowed(&model.span(s).path))),
         (Subject::Nested(event), Column::Field(name)) => match event.field(name) {
             Some(value) => Some(field_value(value)),
             None => inherited(model, event.span.map(|s| model.span(s)), name),
@@ -369,7 +471,11 @@ fn compared_value(model: &Model, column: &Column, subject: Subject) -> Option<Co
 
 /// The field `name` of `span`, or of the nearest span it is inside which
 /// carries it.
-fn inherited<'a>(model: &'a Model, mut span: Option<&'a Span>, name: &str) -> Option<ColumnValue> {
+fn inherited<'a>(
+    model: &'a Model,
+    mut span: Option<&'a Span>,
+    name: &str,
+) -> Option<ColumnValue<'a>> {
     while let Some(s) = span {
         if let Some(value) = s.field(name) {
             return Some(field_value(value));
@@ -425,34 +531,9 @@ fn span_levels(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The text an operand reads as, for `>>`, `>>>` and `>><`. A column reads
-/// as the text it is drawn with, which is not the text it compares as: `time`
-/// is one instant and `09:00:00.000000` is how it looks. A span is the
-/// exception, and reads as its path; see [`compared_value`].
-///
-/// `ids` says whether text compared with a span is read as a whole path of
-/// ids, or as the start of one; see [`span_path_prefix`].
-fn atom_text(
-    model: &Model,
-    atom: &Atom,
-    subject: Subject,
-    span: bool,
-    ids: bool,
-) -> Option<String> {
-    match atom {
-        Atom::Column(column) => compared_value(model, column, subject).map(|v| column.stringify(v)),
-        Atom::Number(number) => Some(number.to_string()),
-        Atom::String(string) if span && ids => Some(span_path(string)),
-        Atom::String(string) if span => Some(span_path_prefix(string)),
-        Atom::String(string) => Some(string.clone()),
-        // Holds no text: `>>` and the rest are never written with one.
-        Atom::Range(_) => None,
-    }
-}
-
 /// A column value as one side of a comparison in a filter, where it is also
 /// what a literal says.
-impl ColumnValue {
+impl ColumnValue<'_> {
     /// How two values compare, or `None` when they do not compare at all.
     ///
     /// A filter is typed as text, so the text is read as whatever it is being
@@ -482,7 +563,7 @@ impl ColumnValue {
                 (thread.id? as f64).partial_cmp(number)
             }
             (ColumnValue::Thread(thread), ColumnValue::String(text)) => {
-                Some(Ord::cmp(thread.name.as_deref()?, text.as_str()))
+                Some(Ord::cmp(thread.name.as_deref()?, &**text))
             }
             // Two threads compare as the model orders them, by id and then by
             // name.

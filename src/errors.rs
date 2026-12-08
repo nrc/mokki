@@ -6,8 +6,6 @@ use crate::cmd::args::{ParsedArg, narrow, shift_positions};
 pub enum Error {
     #[display("expected either input files or a command line, but not both")]
     InconsistentOptions,
-    #[display("unknown option: `{0}`")]
-    UnknownOption(String),
     #[display("{0}")]
     #[from]
     Io(std::io::Error),
@@ -103,16 +101,13 @@ pub(crate) struct InputError {
     /// is a line nobody typed. See [`narrow`] for what happens to one anyway.
     position: u32,
     len: u32,
-    /// A label for the suggestions, followed by the suggestions themselves.
+    /// A label for the suggestions, and the suggestions themselves.
     ///
-    /// The label is the first element rather than a field of its own so that
-    /// the whole of this is one allocation: an error carries this everywhere
-    /// it goes, and most errors have nothing to suggest.
-    ///
-    /// Empty means there is nothing to suggest and no line to draw. A label
-    /// alone is not the same thing: it says the list under it is empty, which
-    /// is an answer, and is drawn.
-    pub(crate) suggestions: Vec<String>,
+    /// A label with an empty list is not the same as `None`: it says the list
+    /// is empty, which is an answer, and is drawn. Boxed to keep the error
+    /// small: it is the `Err` of most of the `Result`s in the crate, and most
+    /// errors have nothing to suggest.
+    pub(crate) suggestions: Option<Box<(String, Vec<String>)>>,
 }
 
 impl InputError {
@@ -122,7 +117,7 @@ impl InputError {
             message,
             position: narrow(position),
             len: narrow(len),
-            suggestions: Vec::new(),
+            suggestions: None,
         }
     }
 
@@ -142,7 +137,7 @@ impl InputError {
     /// Add suggestions to an error built without them, for the caller which
     /// has the span from somewhere else -- the argument the error is about.
     pub(crate) fn suggesting(mut self, label: &str, suggestions: Vec<String>) -> InputError {
-        self.suggestions = [label.to_owned()].into_iter().chain(suggestions).collect();
+        self.suggestions = Some(Box::new((label.to_owned(), suggestions)));
         self
     }
 
@@ -151,7 +146,7 @@ impl InputError {
     /// A label with an empty list is still worth showing -- it says the list
     /// is empty, which is an answer -- so it is shown on its own.
     pub(crate) fn suggestion_line(&self) -> Option<String> {
-        let (label, suggestions) = self.suggestions.split_first()?;
+        let (label, suggestions) = &**self.suggestions.as_ref()?;
         // The bullet either way: it is what sets the line apart from the
         // message above it, and a label with nothing under it is as much a
         // line of its own as a full list is.

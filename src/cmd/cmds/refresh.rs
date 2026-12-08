@@ -1,10 +1,7 @@
+use crate::session::joined;
 use crate::{
     UserError,
-    cmd::{
-        Command,
-        args::ParsedArg,
-        cmds::{file_list, run::start_command},
-    },
+    cmd::{Command, Shorthand, args::ParsedArg, cmds::run::start_command},
     input::InputSource,
     session::Session,
 };
@@ -18,7 +15,7 @@ impl Command {
             signature: "refresh",
             historic: false,
             state: None,
-            shorthand: crate::cmd::Shorthand::Abbrev,
+            shorthand: Shorthand::Abbrev,
             exec: refresh,
             complete_arg: super::no_args_complete,
         }
@@ -26,9 +23,7 @@ impl Command {
 }
 
 fn refresh(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    if let Some(arg) = args.first() {
-        return Err(arg.error(format!("Unexpected argument: {arg}")));
-    }
+    super::no_args(&args)?;
 
     let files = match session.input() {
         InputSource::None => return Ok(()),
@@ -51,10 +46,10 @@ fn refresh(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
     // Switched to the files it is already reading: that is what builds the
     // model again from scratch, and starts the watch over on them -- a file
     // which was replaced rather than written to is a new file to watch.
-    session
-        .view_state
-        .status
-        .set_message(format!("Refreshed {}", file_list(&files)));
+    session.view_state.status.set_message(format!(
+        "Refreshed {}",
+        joined(files.iter().map(|p| p.display()), ", ")
+    ));
     session.switch_input(InputSource::Files(files));
 
     Ok(())

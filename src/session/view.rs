@@ -207,10 +207,6 @@ impl Status {
         }
     }
 
-    pub fn title(&self) -> String {
-        "Sawmill".to_owned()
-    }
-
     /// What the session is showing, which is the bar's first line.
     pub fn summary(&self) -> &str {
         &self.summary
