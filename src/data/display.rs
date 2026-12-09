@@ -309,7 +309,7 @@ fn render(model: &Model, state: &State) -> Data {
     let filter = state
         .filter
         .as_ref()
-        .map(|p| Filter::new(p, &state.equivalences));
+        .map(|p| Filter::new(p, model, &state.equivalences));
     let filter = filter.as_ref();
     let kind = match &state.view {
         ViewMode::Events if state.histogram => {
@@ -1212,6 +1212,7 @@ fn events_under<'a>(model: &'a Model, span: &'a Span) -> Box<dyn Iterator<Item =
 fn asks_about_a_field(predicate: &Predicate) -> bool {
     match predicate {
         Predicate::Atom(atom) => matches!(atom, Atom::Column(Column::Field(_))),
+        Predicate::Out(_) => false,
         Predicate::Not(predicate) => asks_about_a_field(predicate),
         Predicate::Binary(lhs, _, rhs) => asks_about_a_field(lhs) || asks_about_a_field(rhs),
     }

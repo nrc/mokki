@@ -21,9 +21,11 @@ Options:
 ## Features
 
 - Sort, filter, group, and search data.
-- Histograms of events.
-- Group events by span in a tree of spans.
-- Show only relevant columns of data.
+- Summarize events and spans using histograms (`view ... hg`) or by coalescing (`squash`).
+- Outlier identification (`f out(...)`).
+- Group events by span in a tree of spans (`view spans`).
+- Show only relevant columns of data (`col`).
+- Correlate columns of data using equivalences (`col eq` and `col pr`).
 - Persisted sessions with rich history support.
 
 TODO:
@@ -31,4 +33,3 @@ TODO:
 - If attached to a loggee process, restart with managed parameters to control log output.
 - Support multiple logged processes.
 - Correlate logs from multiple files/processes.
-- Outlier identification, cluster identification

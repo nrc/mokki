@@ -1,10 +1,15 @@
-use std::{borrow::Cow, cmp::Ordering};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    fmt, ptr,
+};
 
 use crate::{
     cmd::{
         Column,
         args::Symbol,
-        predicate::{Atom, Predicate},
+        predicate::{Atom, Out, Predicate},
     },
     data::{
         display::{ColumnValue, field_value},
@@ -254,6 +259,10 @@ pub(super) enum Filter<'p> {
     And(Box<Filter<'p>>, Box<Filter<'p>>),
     Or(Box<Filter<'p>>, Box<Filter<'p>>),
     Compare(&'p Symbol, Operand<'p>, Operand<'p>),
+    /// `out(..)`, as the events it picks out of the model. An event is known
+    /// by its address, which is the same wherever in the model it is read
+    /// from, for as long as the model is borrowed.
+    Out(HashSet<*const Event>),
     /// `<<`, with the two ends of its range.
     Within {
         value: Operand<'p>,
@@ -275,10 +284,19 @@ pub(super) enum Operand<'p> {
 }
 
 impl<'p> Filter<'p> {
-    /// `equivalences` say which fields a field column also reads.
-    pub(super) fn new(predicate: &'p Predicate, equivalences: &'p Equivalences) -> Filter<'p> {
-        let new = |p| Box::new(Filter::new(p, equivalences));
+    /// `equivalences` say which fields a field column also reads, and `model`
+    /// is what `out(..)` picks its events from.
+    pub(super) fn new(
+        predicate: &'p Predicate,
+        model: &Model,
+        equivalences: &'p Equivalences,
+    ) -> Filter<'p> {
+        let new = |p| Box::new(Filter::new(p, model, equivalences));
         match predicate {
+            Predicate::Out(out) => Filter::Out(match outliers(model, out, equivalences) {
+                Outliers::Found(events, _) => events,
+                _ => HashSet::new(),
+            }),
             Predicate::Atom(Atom::Column(column)) => Filter::Has(column, equivalences),
             Predicate::Atom(_) => Filter::Const(true),
             Predicate::Not(p) => Filter::Not(new(p)),
@@ -401,6 +419,13 @@ fn passes(model: &Model, subject: Subject, filter: &Filter) -> bool {
         Filter::And(lhs, rhs) => passes(model, subject, lhs) && passes(model, subject, rhs),
         Filter::Or(lhs, rhs) => passes(model, subject, lhs) || passes(model, subject, rhs),
         Filter::Compare(op, lhs, rhs) => compare(model, subject, op, lhs, rhs),
+        // A span is no row of any column's values.
+        Filter::Out(events) => match subject {
+            Subject::Event(event) | Subject::Nested(event) => {
+                events.contains(&ptr::from_ref(event))
+            }
+            Subject::Span(_) => false,
+        },
         // Between the two ends as the ends compare with it, so each is read
         // as whatever the left side is -- `level << info..warn` is a range of
         // levels -- and an end which does not compare with it answers
@@ -566,6 +591,132 @@ fn span_levels(text: &str) -> impl Iterator<Item = &str> {
         let level = levels.next()?;
         Some(if one { level } else { level.trim() })
     })
+}
+
+/// The events `out(..)` picks out of a model, or why it picks none.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Outliers {
+    /// The outliers, by address -- see [`Filter::Out`] -- and how many events
+    /// had a value in the column to be picked from.
+    Found(HashSet<*const Event>, usize),
+    NoneFound,
+    /// More than half of the events, and how many were picked from: a column
+    /// with no usual value, rather than one with unusual events.
+    TooMany(usize, usize),
+}
+
+/// What the status bar says of an `out(..)`.
+impl fmt::Display for Outliers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outliers::Found(events, total) => write!(f, "{} of {total}", events.len()),
+            Outliers::NoneFound => f.write_str("no outliers found"),
+            Outliers::TooMany(count, total) => {
+                write!(f, "too many outliers ({count} of {total})")
+            }
+        }
+    }
+}
+
+/// The events of `model` which `out` picks out, from every event with a value
+/// in its column, whatever else the state leaves out.
+///
+/// A column whose every value is a number or a time is read as numbers, and
+/// any other as text; see [`by_deviation`] and [`by_frequency`].
+pub(crate) fn outliers(model: &Model, out: &Out, equivalences: &Equivalences) -> Outliers {
+    let (events, values): (Vec<&Event>, Vec<ColumnValue>) = model
+        .events()
+        .iter()
+        .filter_map(|e| Some((e, out.column.value(e, model, equivalences)?)))
+        .unzip();
+    let total = events.len();
+    let numbers: Option<Vec<f64>> = values
+        .iter()
+        .map(|v| match v {
+            ColumnValue::Number(n) => Some(*n),
+            ColumnValue::Timestamp(t) => Some(t.as_nanosecond() as f64),
+            _ => None,
+        })
+        .collect();
+    let picked = match numbers {
+        Some(numbers) => by_deviation(&numbers, out.n.unwrap_or(2.0)),
+        None => {
+            let texts: Vec<_> = values.into_iter().map(|v| out.column.text(v)).collect();
+            by_frequency(&texts, out.n.unwrap_or(80.0))
+        }
+    };
+
+    let outliers: HashSet<_> = events
+        .into_iter()
+        .zip(picked)
+        .filter(|(_, picked)| *picked)
+        .map(|(e, _)| ptr::from_ref(e))
+        .collect();
+    match outliers.len() {
+        0 => Outliers::NoneFound,
+        count if count * 2 > total => Outliers::TooMany(count, total),
+        _ => Outliers::Found(outliers, total),
+    }
+}
+
+/// Whether each value is more than `n` standard deviations from the mean.
+fn by_deviation(values: &[f64], n: f64) -> Vec<bool> {
+    // Measured from the first value: a time is around 1e18 nanoseconds, and
+    // summing a thousand of those would lose the milliseconds between them.
+    let origin = values.first().copied().unwrap_or_default();
+    let count = values.len() as f64;
+    let mean = values.iter().map(|v| v - origin).sum::<f64>() / count;
+    let deviation = (values
+        .iter()
+        .map(|v| (v - origin - mean).powi(2))
+        .sum::<f64>()
+        / count)
+        .sqrt();
+    values
+        .iter()
+        .map(|v| (v - origin - mean).abs() > n * deviation)
+        .collect()
+}
+
+/// Whether each text is uncommon: not among the most common texts which,
+/// together, are at least `percent` of them.
+///
+/// If that takes more than half of the distinct texts, there is nothing usual
+/// to stand out from, so their first 16 characters are tried instead, then
+/// their first 8 -- which is where a message with an id in it has its common
+/// part -- and then nothing is picked.
+fn by_frequency(texts: &[Cow<str>], percent: f64) -> Vec<bool> {
+    let wanted = percent / 100.0 * texts.len() as f64;
+    for length in [None, Some(16), Some(8)] {
+        let keys: Vec<&str> = texts
+            .iter()
+            .map(|t| match length.and_then(|n| t.char_indices().nth(n)) {
+                Some((end, _)) => &t[..end],
+                None => t,
+            })
+            .collect();
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for key in &keys {
+            *counts.entry(key).or_default() += 1;
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        // By text after count, so that a tie picks the same way every time.
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let mut covered = 0;
+        let common: HashSet<&str> = counts
+            .iter()
+            .map_while(|&(key, count)| {
+                ((covered as f64) < wanted).then(|| {
+                    covered += count;
+                    key
+                })
+            })
+            .collect();
+        if common.len() * 2 <= counts.len() {
+            return keys.iter().map(|k| !common.contains(k)).collect();
+        }
+    }
+    vec![false; texts.len()]
 }
 
 /// A column value as one side of a comparison in a filter, where it is also
@@ -1055,6 +1206,104 @@ mod tests {
             panic!("`nonesuch(count)` names no column");
         };
         assert_eq!(error.message(), "no column named `nonesuch(count)`");
+    }
+
+    /// An event with a message and, if there is one, a `count` field.
+    fn logged(message: &str, count: Option<&str>) -> String {
+        let count = count.map_or(String::new(), |c| format!(r#","count":{c}"#));
+        format!(r#"{{"level":"INFO","fields":{{"message":"{message}"{count}}}}}"#)
+    }
+
+    /// The model of events with these messages and no count.
+    fn said(messages: &[&str]) -> Model {
+        Model::from_lines(messages.iter().map(|m| logged(m, None)))
+    }
+
+    /// What the status bar says of `out(..)`, written as it is typed.
+    fn explained(model: &Model, out: &str) -> String {
+        let args = parse_args(out).unwrap();
+        let Predicate::Out(out) = Predicate::parse(&args, &Model::new()).unwrap() else {
+            panic!("`{out}` is no `out(..)`");
+        };
+        outliers(model, &out, &Equivalences::default()).to_string()
+    }
+
+    #[test]
+    fn a_number_is_an_outlier_more_than_n_deviations_from_the_mean() {
+        // Nine 10s and a 100: a mean of 19 and a deviation of 27, so the 100
+        // is three deviations out and the 10s a third of one. The event with
+        // no count is neither picked nor counted.
+        let mut lines: Vec<_> = (0..9)
+            .map(|i| logged(&format!("m{i}"), Some("10")))
+            .collect();
+        lines.push(logged("big", Some("100")));
+        lines.push(logged("none", None));
+        let model = Model::from_lines(lines);
+        assert_eq!(filtered(&model, "out(field(count))"), ["big"]);
+        assert_eq!(explained(&model, "out(field(count))"), "1 of 10");
+        assert_eq!(
+            explained(&model, "out(field(count), 4)"),
+            "no outliers found"
+        );
+    }
+
+    #[test]
+    fn a_time_is_read_as_a_number() {
+        let at = |s: u32, message: &str| {
+            format!(
+                r#"{{"timestamp":"2026-08-24T{:02}:{:02}:{:02}Z","level":"INFO","fields":{{"message":"{message}"}}}}"#,
+                s / 3600,
+                s / 60 % 60,
+                s % 60
+            )
+        };
+        let mut lines: Vec<_> = (0..9).map(|s| at(s, "early")).collect();
+        lines.push(at(3600, "late"));
+        let model = Model::from_lines(lines);
+        assert_eq!(filtered(&model, "out(time)"), ["late"]);
+    }
+
+    #[test]
+    fn a_text_is_an_outlier_outside_the_most_common_texts() {
+        let model = said(&[
+            "ok", "ok", "ok", "ok", "boom", "ok", "ok", "ok", "ok", "bang",
+        ]);
+        assert_eq!(filtered(&model, "out(message)"), ["boom", "bang"]);
+        assert_eq!(explained(&model, "out(message)"), "2 of 10");
+        // Every text is needed to cover all of them, which leaves none out.
+        assert_eq!(explained(&model, "out(message, 100)"), "no outliers found");
+    }
+
+    #[test]
+    fn texts_too_varied_to_have_common_ones_are_cut_to_their_start() {
+        // Every message is different, as one with an id in it is, but the
+        // first 16 characters of all but one of them are the same.
+        let mut messages: Vec<_> = (0..9).map(|i| format!("request handled id={i}")).collect();
+        messages.push("panic: something".to_owned());
+        let model = said(&messages.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(filtered(&model, "out(message)"), ["panic: something"]);
+
+        // And the first 8, when the id comes sooner.
+        let mut messages: Vec<_> = (0..9).map(|i| format!("request {i} handled")).collect();
+        messages.push("panic now".to_owned());
+        let model = said(&messages.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(filtered(&model, "out(message)"), ["panic now"]);
+
+        // With nothing in common even then, nothing is picked.
+        let model = said(&["a", "b", "c", "d"]);
+        assert_eq!(explained(&model, "out(message)"), "no outliers found");
+        assert!(filtered(&model, "out(message)").is_empty());
+    }
+
+    #[test]
+    fn more_than_half_of_the_events_are_too_many_to_be_outliers() {
+        let model = said(&["a", "a", "a", "a", "b", "b", "b", "c", "c", "c"]);
+        assert_eq!(
+            explained(&model, "out(message, 30)"),
+            "too many outliers (6 of 10)"
+        );
+        assert!(filtered(&model, "out(message, 30)").is_empty());
+        assert_eq!(filtered(&model, "!out(message, 30)").len(), 10);
     }
 
     #[test]

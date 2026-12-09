@@ -189,10 +189,12 @@ impl ViewState {
 /// matches nothing is told there is no frame 7.
 ///
 /// So is what `show` says, which is the answer to a question the user asked,
-/// and which the empty table explains nothing of.
+/// and which the empty table explains nothing of, and what a filter says of
+/// its `out(..)`, which may well be why the table is empty.
 fn message_for(content: &display::Data, message: StatusMessage) -> StatusMessage {
     match (content.is_empty_table(), &message) {
-        (true, StatusMessage::Error(_) | StatusMessage::Show(_)) | (false, _) => message,
+        (true, StatusMessage::Error(_) | StatusMessage::Show(_) | StatusMessage::Explain(_))
+        | (false, _) => message,
         (true, _) => StatusMessage::NoEvents,
     }
 }
@@ -250,6 +252,11 @@ impl Status {
         self.message = StatusMessage::Show(msg);
     }
 
+    /// Say what a filter's `out(..)` found; see [`StatusMessage::Explain`].
+    pub(crate) fn set_explained(&mut self, msg: String) {
+        self.message = StatusMessage::Explain(msg);
+    }
+
     /// What goes on the end of the message when it is too wide for the bar
     /// and is cut short, or `None` for a message the bar's edge clips.
     pub fn message_continued(&self) -> Option<&'static str> {
@@ -285,6 +292,8 @@ pub(crate) enum StatusMessage {
     /// no limit -- so a bar too narrow for it cuts it short and says where the
     /// whole of it is; see [`Status::message_continued`].
     Show(String),
+    /// What the `out(..)` of a filter picked out of the events.
+    Explain(String),
     Error(String),
     /// Every event was filtered out.
     NoEvents,
@@ -309,7 +318,9 @@ impl fmt::Display for StatusMessage {
                 write!(f, "Type `h` for help with commands, <ctrl> + `c` to exit")
             }
             StatusMessage::InitSidebar => write!(f, "<esc> to hide side bar"),
-            StatusMessage::Text(s) | StatusMessage::Show(s) => f.write_str(s),
+            StatusMessage::Text(s) | StatusMessage::Show(s) | StatusMessage::Explain(s) => {
+                f.write_str(s)
+            }
             StatusMessage::Error(s) => write!(f, "** Error: {s} **"),
             StatusMessage::NoEvents => write!(f, "No events found"),
             // The input was fully re-read.

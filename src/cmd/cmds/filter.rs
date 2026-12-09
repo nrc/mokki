@@ -6,7 +6,7 @@ use crate::{
         cmds::placeholder_arg,
         predicate::Predicate,
     },
-    data::model::Model,
+    data::{filter::outliers, model::Model},
     input::InputSource,
     session::{Completion, Session},
 };
@@ -51,6 +51,22 @@ impl Command {
                 state.filter = Some(Predicate::parse(&args, &session.model)?);
             }
 
+            let explained: Vec<String> = state
+                .filter
+                .iter()
+                .flat_map(Predicate::outs)
+                .map(|out| {
+                    let found = outliers(&session.model, out, &state.equivalences);
+                    format!("{out}: {found}")
+                })
+                .collect();
+            if !explained.is_empty() {
+                session
+                    .view_state
+                    .status
+                    .set_explained(explained.join(", "));
+            }
+
             Ok(())
         }
 
@@ -70,6 +86,7 @@ The grammar of predicates is:
 predicate ::= COL | cmp | `!` predicate
             | predicate `&` predicate
             | predicate `|` predicate
+            | out(COL, number?)
 cmp       ::= value op value | value `<<` range
 range     ::= literal `..` literal | literal `..=` literal
 value     ::= literal | COL
@@ -85,6 +102,7 @@ Where:
   - `group(ID)` - any field which is part of a group (`fields by event` lists IDs).
 - Any fragment may be wrapped in parentheses for precedence.
 - A `string` is a single word or a quoted string,
+- `out(COL, n)` computes the outliers of COL (which may not be a group), `n` is a numeric parameter to the outlier detection algorithm, the meaning depends on the type of the column.
 
 ## Operators
 
@@ -287,6 +305,18 @@ mod tests {
         assert!(
             !error.to_string().contains("can only come first"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn each_out_in_the_filter_is_explained_in_the_status_bar() {
+        // Every one in the filter, the part already set as well as the part
+        // just added.
+        let mut session = exec_args(&Command::filter(), "out(level)").unwrap();
+        exec(&mut session, &Command::filter(), "&= out(message, 50)").unwrap();
+        assert_eq!(
+            session.view_state.status.message(),
+            "out(level): no outliers found, out(message, 50): no outliers found"
         );
     }
 

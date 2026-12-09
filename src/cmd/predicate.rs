@@ -30,6 +30,38 @@ pub enum Predicate {
     /// is where that is checked, so a `Binary` built any other way has to
     /// check it too.
     Binary(Box<Predicate>, Symbol, Box<Predicate>),
+    /// `out(COL, n)`, true of the events which are outliers in a column.
+    Out(Out),
+}
+
+/// `out(COL, n)`: the events whose value in `column` is unusual among every
+/// event's. Which those are depends on every event in the model, so they are
+/// worked out when the filter is read against one; see
+/// [`outliers`](crate::data::filter::outliers).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Out {
+    pub column: Column,
+    /// The standard deviations from the mean for a column of numbers, or the
+    /// percentage of events the common values cover for one of text; `None`
+    /// for the default.
+    pub n: Option<f64>,
+}
+
+/// By the bits of `n`; see the `Hash` of [`Atom`].
+impl Hash for Out {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.column.hash(state);
+        self.n.map(f64::to_bits).hash(state);
+    }
+}
+
+impl fmt::Display for Out {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.n {
+            Some(n) => write!(f, "out({}, {n})", self.column),
+            None => write!(f, "out({})", self.column),
+        }
+    }
 }
 
 /// The leaf of a predicate.
@@ -169,6 +201,7 @@ impl fmt::Display for Predicate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Predicate::Atom(atom) => atom.write(f),
+            Predicate::Out(out) => write!(f, "{out}"),
             Predicate::Not(predicate) => {
                 f.write_str("!")?;
                 predicate.write_operand(f)
@@ -222,6 +255,20 @@ impl Predicate {
                 parts
             }
             predicate => vec![predicate],
+        }
+    }
+
+    /// Every `out(..)` in the predicate, left to right.
+    pub fn outs(&self) -> Vec<&Out> {
+        match self {
+            Predicate::Out(out) => vec![out],
+            Predicate::Atom(_) => Vec::new(),
+            Predicate::Not(p) => p.outs(),
+            Predicate::Binary(lhs, _, rhs) => {
+                let mut outs = lhs.outs();
+                outs.extend(rhs.outs());
+                outs
+            }
         }
     }
 
@@ -427,7 +474,10 @@ impl Predicate {
                 ))))
             }
             ParsedArgKind::Group(args) => Predicate::parse_operand(args, model),
-            // A call names a column or a group of them and nothing else:
+            ParsedArgKind::Call(name, args) if name.text == "out" => {
+                Predicate::out(arg, args, model).map(Operand::Predicate)
+            }
+            // Any other call names a column or a group of them:
             // `field(count)` and `group(foo)` are written that way, so a call
             // which is neither is an error rather than a string the way an
             // unknown word is -- nobody types parentheses by mistake.
@@ -446,6 +496,43 @@ impl Predicate {
             }
             ParsedArgKind::Pair(..) => Err(arg.error(format!("expected a predicate, found {arg}"))),
         }
+    }
+
+    /// `out(COL)` or `out(COL, n)`, `arg` being the whole call and `args`
+    /// what is inside its parentheses.
+    fn out(arg: &ParsedArg, args: &[ParsedArg], model: &Model) -> Result<Predicate, UserError> {
+        let (column, n) = match args {
+            [column] => (column, None),
+            [column, n] => (column, Some(n)),
+            _ => {
+                return Err(
+                    arg.error("`out` takes a column, and optionally a number after it".to_owned())
+                );
+            }
+        };
+        let column = match column_text(column).map(|(name, ..)| read_columns(&name, model)) {
+            Some(Ok(Named::Column(column))) => column,
+            Some(Ok(Named::Group(id, _))) => {
+                return Err(column.error(format!(
+                    "`out` takes a column, and not the group `{}`",
+                    args::shown(&id)
+                )));
+            }
+            Some(Err(message)) => return Err(column.error(message)),
+            None => return Err(column.error(format!("`out` takes a column, found {column}"))),
+        };
+        let n = match n {
+            None => None,
+            Some(n) => match n.unquoted().map(str::parse) {
+                Some(Ok(number)) => Some(number),
+                _ => {
+                    return Err(
+                        n.error(format!("`out` takes a number after its column, found {n}"))
+                    );
+                }
+            },
+        };
+        Ok(Predicate::Out(Out { column, n }))
     }
 
     /// `self op rhs`, for joining two predicates which were read separately --
@@ -481,8 +568,10 @@ impl Predicate {
     /// written anyway, so that reading a filter back needs nothing known about
     /// precedence.
     fn write_operand(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Predicate::Atom(atom) = self {
-            return atom.write(f);
+        match self {
+            Predicate::Atom(atom) => return atom.write(f),
+            Predicate::Out(out) => return write!(f, "{out}"),
+            _ => {}
         }
 
         f.write_str("(")?;
@@ -604,9 +693,13 @@ fn compares(symbol: &Symbol) -> bool {
 fn check_operand(symbol: &Symbol, side: &str, operand: &Predicate) -> Result<(), UserError> {
     match (compares(symbol), operand) {
         (true, Predicate::Atom(atom)) => check_compared(symbol, side, atom),
-        (false, Predicate::Not(_) | Predicate::Binary(..) | Predicate::Atom(Atom::Column(_))) => {
-            Ok(())
-        }
+        (
+            false,
+            Predicate::Not(_)
+            | Predicate::Binary(..)
+            | Predicate::Out(_)
+            | Predicate::Atom(Atom::Column(_)),
+        ) => Ok(()),
         (true, _) => Err(UserError::Other(format!(
             "`{symbol}` compares two columns, and its {side} side is a predicate"
         ))),
@@ -1571,6 +1664,56 @@ mod tests {
         assert_eq!(
             not_a_predicate("group(load)"),
             "no group of events with the id `load`"
+        );
+    }
+
+    #[test]
+    fn out_takes_a_column_and_a_number() {
+        assert_eq!(
+            predicate("out(level)"),
+            Predicate::Out(Out {
+                column: Column::Level,
+                n: None
+            })
+        );
+        assert_eq!(
+            predicate("!out(field(count), 3) & level"),
+            Predicate::and(
+                Predicate::Not(Box::new(Predicate::Out(Out {
+                    column: Column::Field("count".to_owned()),
+                    n: Some(3.0)
+                }))),
+                column(Column::Level)
+            )
+        );
+        for input in ["out(level)", "out(field(count), 1.5) | !out(message)"] {
+            assert_eq!(predicate(&predicate(input).to_string()), predicate(input));
+        }
+        assert_eq!(
+            predicate("out(level, 3) & level").to_string(),
+            "out(level, 3) & level"
+        );
+    }
+
+    #[test]
+    fn out_is_a_predicate_and_not_a_value() {
+        assert_eq!(
+            not_a_predicate("out(level) == 3"),
+            "`==` compares two columns, and its left side is a predicate"
+        );
+        assert_eq!(
+            not_a_predicate("out(nonesuch)"),
+            "no column named `nonesuch`"
+        );
+        assert_eq!(
+            not_a_predicate("out(level, many)"),
+            "`out` takes a number after its column, found atomic argument: `many`"
+        );
+        assert!(not_a_predicate("out()").contains("takes a column"));
+        assert!(not_a_predicate("out(level, 1, 2)").contains("takes a column"));
+        assert_eq!(
+            grouped("out(group(load))").unwrap_err(),
+            "`out` takes a column, and not the group `load`"
         );
     }
 
