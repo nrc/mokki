@@ -465,12 +465,12 @@ mod tests {
 
     #[test]
     fn keys_with_nothing_bound_to_them_are_ignored() {
-        // `up` is bound only while cycling, and `home` not at all.
+        // `up` is bound only while cycling, and `insert` not at all.
         let tui = typed(&[
             KeyCode::Char('a'),
             KeyCode::Up,
             KeyCode::F(12),
-            KeyCode::Home,
+            KeyCode::Insert,
         ]);
         assert_eq!(tui.prompt.input, "a");
         assert!(!tui.terminated());

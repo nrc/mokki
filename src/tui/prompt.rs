@@ -661,6 +661,8 @@ impl Prompt {
             KeyCode::Delete => self.delete(),
             KeyCode::Left => self.move_left(),
             KeyCode::Right => self.move_right(),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
             KeyCode::Enter => return Some(Action::Submit(self.take_line())),
             // Back and forth through the lines already run. The caller has the
             // session, which is where the anchor comes from, so the keys go
@@ -806,6 +808,19 @@ mod tests {
             press(&mut prompt, KeyCode::Right);
         }
         assert_eq!(prompt.cursor, 2);
+    }
+
+    #[test]
+    fn home_and_end_move_the_cursor_to_either_end_of_the_line() {
+        let mut prompt = prompt();
+        type_str(&mut prompt, "héllo");
+
+        press(&mut prompt, KeyCode::Home);
+        assert_eq!(prompt.cursor, 0);
+
+        // A byte index, so the two-byte `é` makes the end 6 rather than 5.
+        press(&mut prompt, KeyCode::End);
+        assert_eq!(prompt.cursor, 6);
     }
 
     #[test]
