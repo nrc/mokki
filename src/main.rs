@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use sawmill::{Options, run_tui};
+use mokki::{Options, run_tui};
 
 /// A tool for displaying, processing, and querying logs and traces.
 #[derive(Parser)]
@@ -77,7 +77,7 @@ mod tests {
 
     /// Parse a command line as the binary would, argv[0] included.
     fn options(args: &[&str]) -> Options {
-        let mut argv = vec!["sawmill"];
+        let mut argv = vec!["mokki"];
         argv.extend_from_slice(args);
         Options::from(Args::parse_from(argv))
     }
@@ -142,8 +142,8 @@ mod tests {
     #[test]
     fn the_command_line_is_rejoined_with_spaces() {
         // The shell has already split and unquoted the arguments, so a quoted
-        // argument comes back as plain words: `sawmill 'echo  a b'` and
-        // `sawmill echo a b` are the same command line by the time we see it.
+        // argument comes back as plain words: `mokki 'echo  a b'` and
+        // `mokki echo a b` are the same command line by the time we see it.
         let opts = options(&["echo", "a b"]);
         assert_eq!(opts.cmd_line.as_deref(), Some("echo a b"));
     }

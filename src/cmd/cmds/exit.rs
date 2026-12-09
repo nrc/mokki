@@ -9,7 +9,7 @@ impl Command {
         Command {
             name: "exit",
             aliases: &["quit"],
-            help: "Exit Sawmill.
+            help: "Exit Mokki.
 
 `ctrl` + `c` is a shortcut.
 ",

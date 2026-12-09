@@ -1,11 +1,11 @@
-# Sawmill - a tool for processing logs
+# Mokki - a tool for processing logs
 
 Currently just a TUI, but designed to support multiple frontends. Can run a program and process its stdout, or process log files. Processes the output of [tracing](https://docs.rs/tracing/latest/tracing/) in [JSON format](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/fmt/format/struct.Json.html).
 
-Usage (substitute `cargo run --` for sawmill if running using Cargo):
+Usage (substitute `cargo run --` for mokki if running using Cargo):
 
 ```
-sawmill [OPTIONS] [text]...
+mokki [OPTIONS] [text]...
 
 Arguments:
   [text]...  Input filenames if -f is given, otherwise a command line string

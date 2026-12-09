@@ -1,4 +1,4 @@
-# Sawmill
+# Mokki
 
 A terminal tool for displaying, processing, and querying logs and traces. Input is
 newline-delimited JSON from `tracing_subscriber::fmt().json()`, read either from files

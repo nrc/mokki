@@ -344,7 +344,7 @@ impl Tui {
         // three lines the bar is tall, so wrapping a long one would push the
         // lines below it off the bar altogether. A line too wide for the
         // screen is truncated instead.
-        let block = panel_block().title("Sawmill");
+        let block = panel_block().title("Mokki");
         let text = self.status_text(&shown.status, block.inner(screen.status_bar).width);
         frame.render_widget(Paragraph::new(text).block(block), screen.status_bar);
         self.draw_main(frame, screen.main_panel, &shown.content, shown.layout);
@@ -581,8 +581,8 @@ mod tests {
         // The status bar is not in the ring, so it keeps its plain title
         // whatever has the focus.
         for drawn in [&input, &side, &main] {
-            assert!(drawn.contains("Sawmill"), "{drawn}");
-            assert!(!drawn.contains("> Sawmill <"), "{drawn}");
+            assert!(drawn.contains("Mokki"), "{drawn}");
+            assert!(!drawn.contains("> Mokki <"), "{drawn}");
         }
     }
     #[test]
@@ -665,7 +665,7 @@ mod tests {
         let (tui, session) = bound();
         let full_width = drawn(&tui, 40, 16);
         // The status bar wears the session's own title.
-        assert!(full_width.contains("Sawmill"), "{full_width}");
+        assert!(full_width.contains("Mokki"), "{full_width}");
         // Only the status bar and the side bar are labelled, so the borders
         // around the main panel and the command input carry no text at all.
         // Looked for along the borders alone rather than anywhere on the

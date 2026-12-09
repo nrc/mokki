@@ -12,7 +12,7 @@ mod tui;
 pub use errors::Error;
 use errors::{InputError, UserError, unless_errors};
 
-const DEFAULT_SESSION_FILE: &str = "sawmill-session.json";
+const DEFAULT_SESSION_FILE: &str = "mokki-session.json";
 
 pub fn run_tui(opts: Options) -> Result<(), Error> {
     // Nothing which can fail on startup may run once the TUI has the terminal,
@@ -98,7 +98,7 @@ impl TempDir {
         // go on at the same time, and each wants a directory to itself.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "sawmill-test-{}-{}",
+            "mokki-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

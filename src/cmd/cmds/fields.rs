@@ -35,7 +35,7 @@ With no arguments, this command lists the names of all available fields. Using a
 `by span`: groups fields by spans.
 `by current`: shows the fields of the currently selected span or event. Shortcut: `f` in the spans view.
 
-`FILTER`: list only the fields whose names contain this text. If there is a `by` clause then a group whose span or event contains the filter is shown with all its fields. A group id can be used as a filter to show that specific group of fields. It must be unquoted and contain a dot; use `.0` for ids without a dot and `foo.0` for an id without a number.
+`FILTER`: list only the fields whose names contain this text. If there is a `by` clause then a group whose span or event contains the filter is shown with all its fields. A group id can be used as a filter to show that specific group of fields. It must be unquoted and contain a dot; use `.0` for ids without a dot.
 
 Within the field listing panel, use `up` and `down` to move through the list, and `right` or `left` to move into or out of a group. Use `space` or `enter` to add or remove a field or group to the main filter, and `+` (or `=`) or `-` to show or hide a field (or group of fields) as columns.
 ",

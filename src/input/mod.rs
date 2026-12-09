@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn input_files_are_named_and_opened() {
-        let path = std::env::temp_dir().join(format!("sawmill-source-{}.log", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mokki-source-{}.log", std::process::id()));
         fs::write(&path, LINE).unwrap();
 
         let source = InputSource::Files(vec![path.clone()]);
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn unreadable_files_are_reported_rather_than_opened() {
-        let missing = std::env::temp_dir().join("sawmill-no-such-file.log");
+        let missing = std::env::temp_dir().join("mokki-no-such-file.log");
         // `Box<dyn Input>` is not `Debug`, so the error comes out by pattern
         // rather than through `unwrap_err`.
         let Err(error) = InputSource::Files(vec![missing.clone()]).open() else {
