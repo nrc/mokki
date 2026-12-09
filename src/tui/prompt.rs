@@ -375,6 +375,14 @@ impl Prompt {
             // Nothing to offer, which is what an empty list would say too.
             Completion::None => {}
             Completion::Suggestions(candidates) => {
+                // The first candidate is the line as typed, so a list of two
+                // is one completion: it is taken rather than cycled, so that
+                // the next tab carries on from it instead of going back.
+                if let [_, only] = candidates.as_slice() {
+                    self.completed_space = only.ends_with(' ');
+                    self.set_input(only.clone());
+                    return;
+                }
                 if candidates.len() < 2 {
                     return;
                 }
@@ -898,7 +906,8 @@ mod tests {
         // at the end of that one is not the completion's to take back.
         let mut cycled = prompt();
         type_str(&mut cycled, "sort ");
-        cycled.complete_with(suggestions(&["sort ", "sort time "]));
+        cycled.complete_with(suggestions(&["sort ", "sort time ", "sort date "]));
+        press(&mut cycled, KeyCode::Tab);
         press(&mut cycled, KeyCode::Tab);
         assert_eq!(cycled.input, "sort ");
         press(&mut cycled, KeyCode::Char(','));
@@ -943,10 +952,11 @@ mod tests {
         assert_eq!(prompt.input, "help");
         // Ready to keep typing where the completion left off.
         assert_eq!(prompt.cursor, 4);
-        // The cycle stays open on the one completion, so tab goes back to
-        // what was typed without esc having to.
-        press(&mut prompt, KeyCode::Down);
-        assert_eq!(prompt.input, "he");
+        // Taken rather than cycled: the next tab asks for what comes after
+        // it instead of going back to what was typed.
+        assert!(prompt.cycle.is_none());
+        let next = prompt.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(next, Some(Action::Complete(line)) if line == "help"));
     }
 
     #[test]

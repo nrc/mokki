@@ -3,7 +3,7 @@ use crate::{
     cmd::{
         CmdState, Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::{by_prefix, complete_word, typed_word},
+        cmds::{by_prefix, column_tree, complete_word, navigate::SPANS, typed_word},
         predicate::Predicate,
     },
     data::{filter::span_path, model::Model},
@@ -130,22 +130,46 @@ fn expected() -> String {
 }
 
 fn complete_arg(
-    _model: &Model,
+    model: &Model,
     _input: &InputSource,
-    _before: &[ParsedArg],
-    index: usize,
+    before: &[ParsedArg],
+    _index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    let words = HISTOGRAM.iter().map(|w| w.to_string());
-    match index {
-        0 => complete_word(
-            typed_word(arg),
+    let typed = typed_word(arg);
+    // `hg` is the same word as `histogram`, so it is offered only once the
+    // typed word has gone past what `histogram` starts with.
+    let histogram = HISTOGRAM
+        .into_iter()
+        .filter(|w| typed.is_some_and(|t| w.starts_with(t)))
+        .take(1);
+    let is_histogram = |a: &ParsedArg| a.unquoted().is_some_and(|t| HISTOGRAM.contains(&t));
+    match before {
+        // Nothing comes after `histogram`.
+        _ if before.iter().any(is_histogram) => Completion::None,
+        [] => complete_word(
+            typed,
             ViewMode::SWITCHABLE
                 .iter()
                 .map(|m| m.to_string())
-                .chain(words),
+                .chain(histogram.map(str::to_owned)),
         ),
-        1 => complete_word(typed_word(arg), words),
+        [mode] if matches!(parse_mode(mode), Ok(ViewMode::Spans)) => {
+            let paths = match column_tree::complete(model, &SPANS, 0, arg) {
+                Completion::Suggestions(paths) => paths,
+                _ => Vec::new(),
+            };
+            let histogram = match complete_word(typed, histogram) {
+                Completion::Suggestions(words) => words,
+                _ => Vec::new(),
+            };
+            paths
+                .into_iter()
+                .chain(histogram)
+                .collect::<Vec<_>>()
+                .into()
+        }
+        [_] | [_, _] => complete_word(typed, histogram),
         _ => Completion::None,
     }
 }
@@ -283,11 +307,37 @@ mod tests {
             let args = crate::cmd::args::parse_args(typed).unwrap();
             complete_arg(&Model::new(), &InputSource::None, &[], 0, args.first())
         };
+        // `hg` spells the same word, so it is offered only once `histogram`
+        // is out of reach.
         assert_eq!(
             complete("").suggestions(),
-            ["events ", "spans ", "histogram ", "hg "]
+            ["events ", "spans ", "histogram "]
         );
         assert_eq!(complete("s").suggestions(), ["spans "]);
+        assert_eq!(complete("hg").suggestions(), ["hg "]);
+    }
+
+    #[test]
+    fn a_span_path_is_offered_after_spans_and_histogram_after_any_mode() {
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"m"},"spans":[{"name":"outer"}]}"#,
+        ]);
+        let complete = |line: &str| {
+            let mut args = crate::cmd::args::parse_args(line).unwrap();
+            let arg = (!line.ends_with(' '))
+                .then(|| args.pop())
+                .flatten()
+                .map(|a| ParsedArg { closed: false, ..a });
+            complete_arg(&model, &InputSource::None, &args, args.len(), arg.as_ref())
+        };
+        let paths = complete("spans ");
+        let paths = paths.suggestions();
+        assert_eq!(paths.last().unwrap(), "histogram ");
+        assert!(paths.iter().any(|p| p.starts_with("outer")), "{paths:?}");
+        assert_eq!(complete("events ").suggestions(), ["histogram "]);
+        // After a path, and nothing after `histogram`.
+        assert_eq!(complete("spans outer ").suggestions(), ["histogram "]);
+        assert_eq!(complete("spans histogram "), Completion::None);
     }
 
     #[test]

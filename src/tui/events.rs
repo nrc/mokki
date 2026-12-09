@@ -519,8 +519,7 @@ mod tests {
     #[test]
     fn tab_asks_the_session_for_completions() {
         // End to end, through the session: `he` names `help` and nothing
-        // else, so the prompt shows it. The line as it stands is the
-        // candidate behind it, which is what the `2/2` counts.
+        // else, so the prompt takes it, with no cycle to count through.
         let mut tui = tui();
         type_str(&mut tui, "he");
         tui.handle_event(press(KeyCode::Tab));
@@ -530,7 +529,7 @@ mod tests {
         assert_eq!((tui.prompt.input.as_str(), tui.prompt.cursor), ("help ", 5));
         let drawn = drawn(&tui, 40, 16);
         assert!(drawn.contains("> help"), "{drawn}");
-        assert!(drawn.contains("1/2"), "{drawn}");
+        assert!(!drawn.contains("1/2"), "{drawn}");
     }
     #[test]
     fn tab_shows_the_first_of_several_completions_in_the_prompt() {

@@ -254,8 +254,21 @@ fn no_such_cmd(cmd: &str) -> UserError {
     .into()
 }
 
+/// The words a typed command word could be finished as, each command's
+/// spelled the way [`Command::completion_names`] picks.
+pub(crate) fn completion_words(cmd: &str) -> Vec<&'static str> {
+    completion_cmds(cmd)
+        .into_iter()
+        .flat_map(|c| c.completion_names(cmd))
+        .collect()
+}
+
 fn ambiguous_cmd(cmd: &str, matched: &[&Command]) -> UserError {
-    let names = matched.iter().map(|c| c.name.to_owned()).collect();
+    let names = matched
+        .iter()
+        .flat_map(|c| c.completion_names(cmd))
+        .map(str::to_owned)
+        .collect();
     InputError::with_suggestions(
         0,
         cmd.chars().count(),
@@ -931,6 +944,99 @@ mod tests {
         assert_eq!(
             completions("columns +tim"),
             ["columns +tim", "columns +time "]
+        );
+    }
+
+    #[test]
+    fn a_column_typed_without_a_sign_is_offered_with_each_sign() {
+        // Rather than having the typed word replaced by a bare `+`, which
+        // threw away what the user had typed.
+        assert_eq!(
+            completions("columns ti"),
+            ["columns ti", "columns +time ", "columns -time "]
+        );
+        // The keywords as well, for a word which starts one.
+        assert!(completions("columns e").contains(&"columns eq ".to_owned()));
+    }
+
+    #[test]
+    fn the_rest_of_an_equivalence_is_completed_with_field_names() {
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"a","count":3,"req.id":1}}"#,
+        ]);
+        let offered = |line| completion_over(&model, line).suggestions().to_vec();
+        assert_eq!(
+            offered("columns eq co"),
+            ["columns eq co", "columns eq count "]
+        );
+        assert_eq!(
+            offered("columns eq count "),
+            ["columns eq count ", "columns eq count == "]
+        );
+        assert_eq!(
+            offered("columns eq count == co"),
+            ["columns eq count == co", "columns eq count == count "]
+        );
+        // A struct is what is in front of a dot, so only a dotted field has one.
+        assert_eq!(offered("columns pr "), ["columns pr ", "columns pr req "]);
+    }
+
+    #[test]
+    fn a_lone_sort_column_is_followed_by_the_bang() {
+        assert_eq!(completions("sort time "), ["sort time ", "sort time !"]);
+        assert_eq!(completion("sort time ! "), Completion::None);
+        assert_eq!(completion("sort (time) "), Completion::None);
+    }
+
+    #[test]
+    fn a_search_term_is_followed_by_with_context_but_a_highlight_is_not() {
+        assert_eq!(
+            completions("search db "),
+            ["search db ", "search db with-context "]
+        );
+        assert_eq!(completion("highlight db "), Completion::None);
+    }
+
+    #[test]
+    fn show_offers_only_the_commands_with_state_to_show() {
+        // `help` and `history` start with `h` as well, and have none.
+        assert_eq!(completions("show h"), ["show h", "show highlight "]);
+        // `reset` closes a command's side bar, so it offers every command.
+        assert!(completions("reset h").contains(&"reset help ".to_owned()));
+    }
+
+    #[test]
+    fn fields_offers_by_and_what_follows_it() {
+        assert_eq!(completions("fields b"), ["fields b", "fields by "]);
+        assert_eq!(
+            completions("fields by "),
+            [
+                "fields by ",
+                "fields by event ",
+                "fields by span ",
+                "fields by current "
+            ]
+        );
+        // Only once: a second `by` is an error.
+        assert_eq!(completion("fields by event b"), Completion::None);
+    }
+
+    #[test]
+    fn a_filter_is_completed_with_its_joins_and_columns() {
+        assert_eq!(completions("filter &"), ["filter &", "filter &= "]);
+        // The predicate's placeholder after a join, as in an empty line.
+        assert_eq!(
+            completion("filter &= "),
+            Completion::Placeholder("filter &= <PREDICATE>".to_owned(), 11)
+        );
+        assert_eq!(completions("filter le"), ["filter le", "filter level "]);
+        assert_eq!(
+            completions("filter level >= 3 & ti"),
+            ["filter level >= 3 & ti", "filter level >= 3 & time "]
+        );
+        assert_eq!(
+            completion_over(&with_fields(), "filter f(co").suggestions(),
+            ["filter f(co", "filter field(count) "]
         );
     }
 

@@ -1,15 +1,16 @@
 use crate::session::joined;
-use std::fs;
+use std::{fs, path::Path};
 
 use crate::{
     UserError,
     cmd::{
         Command, Shorthand,
-        args::ParsedArg,
-        cmds::{file_args, same_file},
+        args::{ParsedArg, ParsedArgKind},
+        cmds::{file_args, same_file, typed as typed_text, typed_path},
     },
+    data::model::Model,
     input::InputSource,
-    session::Session,
+    session::{Completion, Session},
 };
 
 impl Command {
@@ -31,11 +32,54 @@ If currently reading process output, will switch to only reading from files.
             state: None,
             shorthand: Shorthand::Abbrev,
             exec: open,
-            // Nothing to offer: the files which could be opened are every file
-            // there is.
-            complete_arg: super::no_args_complete,
+            complete_arg,
         }
     }
+}
+
+/// The files and directories the typed path could be finished as, read from
+/// the directory it is in. A directory is finished with its `/` and no space,
+/// so that the next tab goes on into it; that keeps it quoted, and a quoted
+/// argument at the end of the line is still the one being typed.
+///
+/// A name starting with `.` is offered only once the `.` has been typed, as a
+/// shell does.
+fn complete_arg(
+    _model: &Model,
+    _input: &InputSource,
+    _before: &[ParsedArg],
+    _index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
+    let typed = match arg.map(|a| &a.kind) {
+        None => "",
+        Some(ParsedArgKind::Atom(a)) => a.text.as_str(),
+        Some(_) => return Completion::None,
+    };
+    let (dir, start) = match typed.rfind('/') {
+        Some(i) => typed.split_at(i + 1),
+        None => ("", typed),
+    };
+    let Ok(entries) = fs::read_dir(if dir.is_empty() { "." } else { dir }) else {
+        return Completion::None;
+    };
+
+    let mut found: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.starts_with(start) || (name.starts_with('.') && !start.starts_with('.')) {
+                return None;
+            }
+            let path = format!("{dir}{name}");
+            Some(match entry.path().is_dir() {
+                true => typed_text(&format!("{path}/")),
+                false => format!("{} ", typed_path(Path::new(&path))),
+            })
+        })
+        .collect();
+    found.sort();
+    found.into()
 }
 
 fn open(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
@@ -93,7 +137,7 @@ mod tests {
 
     use super::*;
     use crate::TempDir;
-    use crate::{cmd::cmds::exec, data::model::Model};
+    use crate::cmd::cmds::exec;
 
     /// `open` with `args` in a session reading `source`: what the session is
     /// reading afterwards, and what the line says in the status bar.
@@ -113,6 +157,45 @@ mod tests {
             .map(|p| format!("'{}'", p.display()))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// What tab offers for `typed`, the path being typed.
+    fn completed(typed: &str) -> Completion {
+        let arg = crate::cmd::args::parse_args(&crate::cmd::quote(typed, '\''))
+            .unwrap()
+            .pop()
+            .map(|a| ParsedArg { closed: false, ..a });
+        complete_arg(&Model::new(), &InputSource::None, &[], 0, arg.as_ref())
+    }
+
+    #[test]
+    fn open_is_completed_with_the_files_in_the_typed_directory() {
+        let dir = TempDir::new();
+        dir.write("a.log", "");
+        dir.write("b.log", "");
+        dir.write(".hidden", "");
+        std::fs::create_dir(dir.path("logs")).unwrap();
+        let root = dir.path("").display().to_string();
+
+        // A directory keeps its quote open-ended with no space, so the next
+        // tab goes on into it; a hidden file waits for its `.`.
+        assert_eq!(
+            completed(&root).suggestions(),
+            [
+                format!("'{root}a.log' "),
+                format!("'{root}b.log' "),
+                format!("'{root}logs/'"),
+            ]
+        );
+        assert_eq!(
+            completed(&format!("{root}a")).suggestions(),
+            [format!("'{root}a.log' ")]
+        );
+        assert_eq!(
+            completed(&format!("{root}.")).suggestions(),
+            [format!("'{root}.hidden' ")]
+        );
+        assert_eq!(completed(&format!("{root}x")), Completion::None);
     }
 
     #[test]

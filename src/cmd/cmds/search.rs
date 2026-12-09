@@ -3,7 +3,7 @@ use crate::{
     cmd::{
         CmdState, Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::placeholder_arg,
+        cmds::{complete_word, placeholder_arg, typed_word},
     },
     data::model::Model,
     input::InputSource,
@@ -122,14 +122,18 @@ pub(super) fn term(args: &[ParsedArg], what: &str) -> Result<Option<String>, Use
     }
 }
 
-pub(super) fn complete_arg(
+fn complete_arg(
     _model: &Model,
     _input: &InputSource,
     _before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    placeholder_arg(index, arg, "<TERM?>")
+    match index {
+        // `w` is the same word, so only the whole one is offered.
+        1 => complete_word(typed_word(arg), &WITH_CONTEXT[..1]),
+        _ => placeholder_arg(index, arg, "<TERM?>"),
+    }
 }
 
 #[cfg(test)]

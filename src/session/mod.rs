@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Options, UserError,
     cmd::{
-        Column, lookup_cmd, lookup_cmd_for_completion,
+        Column, completion_words, lookup_cmd, lookup_cmd_for_completion,
         parse::{parse, parse_for_completion},
         predicate::Predicate,
         quote,
@@ -1074,40 +1074,46 @@ impl Session {
             }
         };
 
-        let command = match lookup_cmd_for_completion(&parsed.name)
-            .map_err(|e| e.shift(parsed.name_position))
-        {
-            Ok(c) => c,
-            Err(UserError::InputError(e)) if e.suggestions.is_some() => {
-                // Each name the word could have been, put back in the line
-                // in place of the word, behind the line as it stands.
-                let (position, len) = e.span();
-                let prefix: String = input.chars().take(position).collect();
-                let suffix: String = input.chars().skip(position + len).collect();
-                // A word at the end of the line is finished by naming it, so
-                // it is followed by the space its arguments come after. One
-                // with the rest of a line behind it is already followed by
-                // whatever the user typed there.
-                let trailing = if suffix.is_empty() { " " } else { "" };
-                return Completion::Suggestions(
-                    [input.to_owned()]
-                        .into_iter()
-                        .chain(
-                            e.suggestions
-                                .iter()
-                                .flat_map(|s| &s.1)
-                                .map(|s| format!("{prefix}{s}{trailing}{suffix}")),
-                        )
-                        .collect(),
-                );
-            }
-            Err(e) => {
+        // Once the word is followed by the rest of the line, it names the
+        // command the line would run -- `h se` is `help`'s argument, though
+        // `h` starts `history` too -- and a word which would run nothing is
+        // offered the names it could be finished as, as a word still being
+        // typed is.
+        let finished = !input.ends_with(parsed.name.as_str());
+        let found = match finished {
+            true => lookup_cmd(&parsed.name).ok(),
+            false => lookup_cmd_for_completion(&parsed.name).ok(),
+        };
+        let Some(command) = found else {
+            let words = completion_words(&parsed.name);
+            if words.is_empty() {
                 self.view_state.status.set_message(format!(
-                    "Error parsing user input for completion: {}",
-                    e.message()
+                    "Error parsing user input for completion: no command matches `{}`",
+                    parsed.name
                 ));
                 return Completion::None;
             }
+            // Each name put back in the line in place of the word, behind the
+            // line as it stands. A word at the end of the line is finished by
+            // naming it, so it is followed by the space its arguments come
+            // after; one with the rest of a line behind it is already followed
+            // by whatever the user typed there.
+            let prefix: String = input.chars().take(parsed.name_position).collect();
+            let suffix: String = input
+                .chars()
+                .skip(parsed.name_position + parsed.name.chars().count())
+                .collect();
+            let trailing = if suffix.is_empty() { " " } else { "" };
+            return Completion::Suggestions(
+                [input.to_owned()]
+                    .into_iter()
+                    .chain(
+                        words
+                            .into_iter()
+                            .map(|w| format!("{prefix}{w}{trailing}{suffix}")),
+                    )
+                    .collect(),
+            );
         };
 
         command.completions(&self.model, &self.history.input, &parsed, input)
@@ -3029,7 +3035,25 @@ mod tests {
         );
         assert_eq!(
             session.complete("close a").suggestions(),
-            ["close a", "close a.log "]
+            ["close a", "close a.log ", "close all "]
+        );
+    }
+
+    #[test]
+    fn a_finished_command_word_completes_the_arguments_of_the_command_it_runs() {
+        // `h` runs `help`, though it starts `history` and `highlight` too: once
+        // the line has gone past it, it is `help`'s argument being typed.
+        let mut session = session();
+        assert_eq!(
+            session.complete("h sea").suggestions(),
+            ["h sea", "h search "]
+        );
+        // A word which runs nothing -- `clear` has to be typed in full -- is
+        // offered the names it could be finished as, rather than having
+        // arguments completed for a line which would not run.
+        assert_eq!(
+            session.complete("cle x").suggestions(),
+            ["cle x", "clear x"]
         );
     }
 

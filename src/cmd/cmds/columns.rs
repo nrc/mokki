@@ -4,7 +4,10 @@ use crate::{
     cmd::{
         CmdState, Column, Command, Shorthand,
         args::{ParsedArg, ParsedArgKind, shown},
-        cmds::{Named, column_candidates, parse_columns, parse_signed_columns, split_sign},
+        cmds::{
+            Named, column_candidates, complete_word, parse_columns, parse_signed_columns,
+            split_sign, typed as typed_text, typed_word,
+        },
         column_text,
     },
     data::{equivalence::Equivalences, model::Model},
@@ -52,12 +55,12 @@ If used with no arguments, resets the displayed columns. If used with `eq` or `p
 fn complete_arg(
     model: &Model,
     _input: &InputSource,
-    _before: &[ParsedArg],
+    before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    if index > 0 {
-        return Completion::None;
+    if let Some(keyword) = before.first().and_then(ParsedArg::unquoted) {
+        return complete_equivalence(model, keyword, index, arg);
     }
 
     let arg = match arg.map(|a| &a.kind) {
@@ -82,17 +85,56 @@ fn complete_arg(
     };
 
     // A bare name is none of the forms an argument takes, so what is offered
-    // for one is the start of each of them: a sign or a paren, which the rest
-    // of the argument follows without a space.
+    // for nothing typed is the start of each of them: a sign or a paren, which
+    // the rest of the argument follows without a space. A name half typed
+    // without a sign is offered with each sign, rather than replaced by one.
     match split_sign(arg) {
-        ("", _) => Completion::Suggestions(
-            ["+", "-", "("]
-                .into_iter()
-                .chain(["eq ", "pr "].into_iter().filter(|s| s.starts_with(arg)))
-                .map(str::to_owned)
-                .collect(),
-        ),
+        ("", "") => ["+", "-", "(", "eq ", "pr "]
+            .map(str::to_owned)
+            .to_vec()
+            .into(),
+        ("", _) => column_candidates(&format!("+{arg}"))
+            .into_iter()
+            .chain(column_candidates(&format!("-{arg}")))
+            .chain(
+                [EQ, PR]
+                    .into_iter()
+                    .filter(|s| s.starts_with(arg))
+                    .map(|s| format!("{s} ")),
+            )
+            .collect::<Vec<_>>()
+            .into(),
         _ => column_candidates(arg).into(),
+    }
+}
+
+const EQ: &str = "eq";
+const PR: &str = "pr";
+
+/// The rest of `eq FIELD == FIELD`, or the `STRUCT` of `pr STRUCT`, after
+/// `keyword` as the first argument.
+fn complete_equivalence(
+    model: &Model,
+    keyword: &str,
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
+    let typed = typed_word(arg);
+    let fields = model.field_names();
+    match (keyword, index) {
+        (EQ, 1 | 3) => complete_word(typed, fields.iter().map(|f| typed_text(f))),
+        (EQ, 2) => complete_word(typed, ["=="]),
+        // A struct is the part of a dotted field name in front of a dot.
+        (PR, 1) => {
+            let mut structs: Vec<String> = fields
+                .iter()
+                .flat_map(|f| f.match_indices('.').map(|(i, _)| typed_text(&f[..i])))
+                .collect();
+            structs.sort();
+            structs.dedup();
+            complete_word(typed, structs)
+        }
+        _ => Completion::None,
     }
 }
 
@@ -102,7 +144,7 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
     if let Some(first) = args.first()
         && let ParsedArgKind::Atom(a) = &first.kind
         && !a.quoted
-        && (a.text == "eq" || a.text == "pr")
+        && (a.text == EQ || a.text == PR)
     {
         return equivalence(&mut state.equivalences, first, &a.text, &args[1..]);
     }
@@ -309,7 +351,7 @@ mod tests {
         assert_eq!(
             error.suggestion_line(),
             Some(
-                "- expected one of: `+COL`, `-COL`, `(COL,*)`, `eq FIELD == FIELD`, `pr STRUCT`"
+                "- expected one of: `+COL`, `-COL`, `((COL,)*)`, `eq FIELD == FIELD`, `pr STRUCT`"
                     .to_owned()
             )
         );

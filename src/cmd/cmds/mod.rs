@@ -255,8 +255,14 @@ fn by_prefix<T: Clone>(
 
 /// The names an argument which names a command could be finished as, for
 /// `help`, `show` and `reset`, with `extra` -- the other words the argument
-/// can be -- offered after them.
-fn complete_command_name(index: usize, arg: Option<&ParsedArg>, extra: &[&str]) -> Completion {
+/// can be -- offered after them. With `stateful`, only the commands which set
+/// some of the state, which are all `show` has anything to say about.
+fn complete_command_name(
+    index: usize,
+    arg: Option<&ParsedArg>,
+    extra: &[&str],
+    stateful: bool,
+) -> Completion {
     if index > 0 {
         return Completion::None;
     }
@@ -273,6 +279,7 @@ fn complete_command_name(index: usize, arg: Option<&ParsedArg>, extra: &[&str]) 
     // the argument names a command, and both spellings reach the same one.
     COMMANDS
         .iter()
+        .filter(|c| !stateful || c.state.is_some())
         .flat_map(|c| c.completion_names(arg))
         .chain(extra.iter().copied().filter(|w| w.starts_with(arg)))
         .map(|c| format!("{c} "))

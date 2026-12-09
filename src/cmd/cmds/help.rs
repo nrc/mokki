@@ -38,7 +38,7 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    complete_command_name(index, arg, &[])
+    complete_command_name(index, arg, &[], false)
 }
 
 fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {

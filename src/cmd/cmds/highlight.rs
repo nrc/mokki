@@ -3,10 +3,12 @@ use crate::{
     cmd::{
         CmdState, Command, Shorthand,
         args::ParsedArg,
-        cmds::search::{complete_arg, term},
+        cmds::{placeholder_arg, search::term},
         quote,
     },
-    session::Session,
+    data::model::Model,
+    input::InputSource,
+    session::{Completion, Session},
 };
 
 impl Command {
@@ -37,6 +39,16 @@ With no argument, resets the highlighted term.
             complete_arg,
         }
     }
+}
+
+fn complete_arg(
+    _model: &Model,
+    _input: &InputSource,
+    _before: &[ParsedArg],
+    index: usize,
+    arg: Option<&ParsedArg>,
+) -> Completion {
+    placeholder_arg(index, arg, "<TERM?>")
 }
 
 fn highlight(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {

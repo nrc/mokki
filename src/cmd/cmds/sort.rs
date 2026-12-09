@@ -46,10 +46,20 @@ With no columns as arguments, displays the current sort order. With a `()` argum
 fn complete_arg(
     model: &Model,
     _input: &InputSource,
-    _before: &[ParsedArg],
+    before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
+    // A lone column can be followed by the `!` which marks it.
+    if let ([column], None) = (before, arg)
+        && match &column.kind {
+            ParsedArgKind::Atom(a) => !a.quoted && !is_bang(a),
+            ParsedArgKind::Call(..) => true,
+            _ => false,
+        }
+    {
+        return Completion::Suggestions(vec!["!".to_owned()]);
+    }
     if index > 0 {
         return Completion::None;
     }

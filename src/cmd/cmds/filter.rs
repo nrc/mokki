@@ -3,7 +3,7 @@ use crate::{
     cmd::{
         CmdState, Command, Shorthand,
         args::{ParsedArg, ParsedArgKind, Symbol},
-        cmds::placeholder_arg,
+        cmds::{column_candidates, complete_field_call, placeholder_arg},
         predicate::Predicate,
     },
     data::{filter::outliers, model::Model},
@@ -142,15 +142,38 @@ In the spans view, an event is treated as if it has all of its spans' fields (th
     }
 }
 
-// todo completions for predicates
+/// The placeholder in an empty place for the predicate; `&=` or `|=` for a
+/// first word started with `&` or `|`; and otherwise a column or a field for
+/// the word being typed.
 fn complete_arg(
-    _model: &Model,
+    model: &Model,
     _input: &InputSource,
-    _before: &[ParsedArg],
+    before: &[ParsedArg],
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    placeholder_arg(index, arg, "<PREDICATE>")
+    let joined = before
+        .first()
+        .and_then(ParsedArg::unquoted)
+        .is_some_and(|w| matches!(w.parse(), Ok(Symbol::AndEq | Symbol::OrEq)));
+    let Some(arg) = arg else {
+        return match (index, joined) {
+            (0, _) | (1, true) => placeholder_arg(0, None, "<PREDICATE>"),
+            _ => Completion::None,
+        };
+    };
+    match &arg.kind {
+        ParsedArgKind::Atom(a) if !a.quoted => match a.text.as_str() {
+            "&" | "|" if index == 0 => vec![format!("{}= ", a.text)].into(),
+            typed => column_candidates(typed)
+                .into_iter()
+                .filter(|c| !c.starts_with(['+', '-']))
+                .collect::<Vec<_>>()
+                .into(),
+        },
+        ParsedArgKind::Call(name, args) => complete_field_call(model, name, args).into(),
+        _ => Completion::None,
+    }
 }
 
 #[cfg(test)]

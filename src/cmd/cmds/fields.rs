@@ -8,7 +8,7 @@ use crate::{
     cmd::{
         Column, Command, Shorthand,
         args::{ParsedArg, ParsedArgKind, shown},
-        cmds::{complete_word, id_label, placeholder_arg},
+        cmds::{complete_word, id_label, placeholder_arg, typed_word},
         filter_line,
         predicate::{Atom, Predicate},
     },
@@ -86,9 +86,9 @@ fn by_word(word: &str) -> Option<By> {
     }
 }
 
-/// The name of an argument, or nothing but the shape of one: `event` or
-/// `span` after `by`, if that is how the argument starts, and the placeholder
-/// for the filter in an empty first place.
+/// The name of an argument, or nothing but the shape of one: `by` for a word
+/// it starts, `event`, `span` or `current` after `by`, and the placeholder for
+/// the filter in an empty first place.
 fn complete_arg(
     _model: &Model,
     _input: &InputSource,
@@ -96,12 +96,15 @@ fn complete_arg(
     index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
-    // Only a word the typed one is the start of: `events` finished as
-    // `event` would take a letter away.
-    if let Some(typed) = arg.and_then(ParsedArg::unquoted)
-        && before.last().and_then(ParsedArg::unquoted) == Some(BY)
-        && let words @ Completion::Suggestions(_) =
-            complete_word(Some(typed), [EVENT, SPAN, CURRENT])
+    let typed = typed_word(arg);
+    if before.last().and_then(ParsedArg::unquoted) == Some(BY) {
+        return complete_word(typed, [EVENT, SPAN, CURRENT]);
+    }
+    // Only once a word is started: an empty place is the filter's, whose
+    // placeholder says so.
+    if arg.is_some()
+        && !before.iter().any(|a| a.unquoted() == Some(BY))
+        && let words @ Completion::Suggestions(_) = complete_word(typed, [BY])
     {
         return words;
     }

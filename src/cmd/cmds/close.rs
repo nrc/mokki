@@ -94,28 +94,36 @@ fn close(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     Ok(())
 }
 
-/// The files which are open, as they have to be typed, starting with whatever
-/// has been typed of one.
+/// The files which are open and not yet named, as they have to be typed,
+/// starting with whatever has been typed of one; and `all` in the first place.
 fn complete_arg(
     _model: &Model,
     input: &InputSource,
-    _before: &[ParsedArg],
-    _index: usize,
+    before: &[ParsedArg],
+    index: usize,
     arg: Option<&ParsedArg>,
 ) -> Completion {
     let InputSource::Files(files) = input else {
         return Completion::None;
     };
-    let typed = match arg.map(|a| &a.kind) {
-        None => "",
-        Some(ParsedArgKind::Atom(a)) => a.text.as_str(),
+    let (typed, quoted) = match arg.map(|a| &a.kind) {
+        None => ("", false),
+        Some(ParsedArgKind::Atom(a)) => (a.text.as_str(), a.quoted),
         Some(_) => return Completion::None,
     };
+    // `all` goes on its own, and nothing goes after it.
+    if before.iter().any(|a| a.unquoted() == Some(ALL)) {
+        return Completion::None;
+    }
+    let named = file_args(before, "close").unwrap_or_default();
 
+    let all = (index == 0 && !quoted && ALL.starts_with(typed)).then(|| format!("{ALL} "));
     files
         .iter()
         .filter(|f| f.display().to_string().starts_with(typed))
+        .filter(|f| !named.iter().any(|n| same_file(f, n)))
         .map(|f| format!("{} ", typed_path(f)))
+        .chain(all)
         .collect::<Vec<_>>()
         .into()
 }
@@ -263,7 +271,8 @@ mod tests {
             .last()
             .cloned()
             .map(|a| ParsedArg { closed: false, ..a });
-        complete_arg(&Model::new(), source, &[], 0, arg.as_ref())
+        let before = &args[..args.len().saturating_sub(1)];
+        complete_arg(&Model::new(), source, before, before.len(), arg.as_ref())
     }
 
     #[test]
@@ -271,10 +280,21 @@ mod tests {
         let source = files(&["a.log", "ab.log", "b.log"]);
         assert_eq!(
             completed(&source, "").suggestions(),
-            ["a.log ", "ab.log ", "b.log "]
+            ["a.log ", "ab.log ", "b.log ", "all "]
         );
-        assert_eq!(completed(&source, "a").suggestions(), ["a.log ", "ab.log "]);
+        assert_eq!(
+            completed(&source, "a").suggestions(),
+            ["a.log ", "ab.log ", "all "]
+        );
         assert_eq!(completed(&source, "c"), Completion::None);
+    }
+
+    #[test]
+    fn a_file_already_named_is_not_offered_again() {
+        // Closing it twice is an error, and `all` goes on its own.
+        let source = files(&["a.log", "ab.log", "b.log"]);
+        assert_eq!(completed(&source, "a.log a").suggestions(), ["ab.log "]);
+        assert_eq!(completed(&source, "all a"), Completion::None);
     }
 
     #[test]
@@ -284,7 +304,7 @@ mod tests {
         let source = files(&["logs/a.log", "all", "it's.log"]);
         assert_eq!(
             completed(&source, "").suggestions(),
-            ["'logs/a.log' ", "'all' ", "\"it's.log\" "]
+            ["'logs/a.log' ", "'all' ", "\"it's.log\" ", "all "]
         );
     }
 
