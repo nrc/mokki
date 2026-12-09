@@ -23,10 +23,11 @@ impl Command {
 `COL`: the name of a column, `field(NAME)`, or `group(ID)`.
 
 With no argument, resets grouping.
+
 ",
                 available_columns!()
             ),
-            signature: "group [COL]*",
+            signature: "group [COL+]",
             historic: true,
             state: Some(CmdState {
                 show: |state| match &state.view {

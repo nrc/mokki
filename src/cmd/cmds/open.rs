@@ -17,11 +17,12 @@ impl Command {
         Command {
             name: "open",
             aliases: &[],
-            help: "Open a file containing log data.
+            help: "Open one or more files containing log data.
 
 `FILE`: a path; use quotes for a path with escapes.
 
-If currently reading process output, will switch to only reading from files.",
+If currently reading process output, will switch to only reading from files.
+",
             signature: "open FILE+",
             // Which files are read is not something to walk back through: the
             // frames are what was shown, and they are shown from whatever the

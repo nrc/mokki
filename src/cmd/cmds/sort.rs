@@ -20,17 +20,17 @@ impl Command {
             help: concat!(
                 "Set the sort order of rows.
 
-`COL`: the name of a column to include in the sort.
+`COL`: the name of a column to include in the sort or `field(NAME)` or `group(ID)`.
+`+`: indicates ascending order (the default).
+`-`: indicates descending order.
+`!`: filter out rows where the column is missing.
 
-`+` indicates ascending order (the default), `-` indicates descending order.
-Use `!` after a column name to filter out rows where the column is missing.
-
-With no columns as arguments, displays the current sort order.
+With no columns as arguments, displays the current sort order. With a `()` argument, resets the sort order.
 
 ",
                 available_columns!()
             ),
-            signature: "sort [[+|-]?COL[!]? | ([+|-]?COL[!]?,*)]",
+            signature: "sort [[+ | -] COL[!] | `(` ([+|-] COL[!],)* `)`]",
             historic: true,
             state: Some(CmdState {
                 show: show_state,

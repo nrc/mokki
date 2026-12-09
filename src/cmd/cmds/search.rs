@@ -28,18 +28,16 @@ impl Command {
             aliases: &[],
             help: "(`) Search all data of all events.
 
-TERM: the text to search for (optionally quoted).
-`with-context` N (or `w` N): show N events before and after each found event (default for N is 5 in events view and 1 in spans view).
+`TERM`: the text to search for (optionally quoted).
+`with-context [N]` (or `w [N]`): show N rows before and after each found event (default for N is 5 in events view and 1 in spans view).
 
-Shows any event with the search term in any column (shown or not), and in any
-of the fields the event carries, whether or not a `field(NAME)` column has been
-asked for.
+Shows any event with the search term in any column (shown or not), and in any of the fields the event carries, whether or not a `field(NAME)` column has been asked for.
 
 With no argument, drops the search term and shows all events.
 
 Backtick (`) is a shorthand for search. The rest of the input is treated as the search term.
 ",
-            signature: "search [TERM]? [with-context N?]",
+            signature: "search [TERM [with-context [N]]]",
             historic: true,
             state: Some(CmdState {
                 show: |state| match state.search_text() {

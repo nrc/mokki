@@ -131,13 +131,13 @@ const DESCRIPTION_COLUMN: usize = NAME_WIDTH + 2;
 
 fn help_msg() -> (String, Bold) {
     let mut bold = Vec::new();
-    let mut result = "Use `ctrl + tab` to cycle focus between panels, or `f1` for the main panel, `f2` for the command panel, and `f3` for the side panel.
+    let mut result = "Use `ctrl` + `tab` to cycle focus between panels (+ `shift` to cycle in reverse), or `f1` for the main panel, `f2` for the command panel, and `f3` for the side panel (if open).
 
 Use `tab` for autocomplete.
 
-Use `shift` + `up`/`down` to browse history.
+Use `up`/`down` in the command panel to recall previous lines, and and `shift` + `up`/`down` to browse history.
 
-Use `up`/`down` to scroll; `PageUp`, `PageDown`, `Home`, and `End` have the usual scrolling behavior.
+Use `up`/`down` in the main and side panels to scroll; `page up`, `page down`, `home`, and `end` have the usual scrolling behavior.
 
 In the spans view, `left` and `right` are used to collapse or open sub-trees (through three possible states). Use with `shift` to apply the same state to all nested spans. `tab` opens the current span and every other span with the same name. `shift` + `tab` opens the current span, every span with the same name, and any nested spans.
 
@@ -145,15 +145,19 @@ In the navigation side panel, `left` and `right` are used to collapse or open su
 
 In the fields side panel, `left` and `right` are used to step out or in to a group.
 
-Main panel short cuts:
+`esc` closes the side panel.
 
-- `q`: quit,
-- `h`: show help,
-- ```: search,
-- `f`: show fields of selected span or event (span view only),
-- `s`: un-squash or re-squash a squashed span or event (span view only).
+Main panel shortcuts:
 
-Commands:\n\n".to_owned();
+- `q`: quit.
+- `h`: show help.
+- ```: search.
+- `f`: show fields of selected span or event (spans view only).
+- `s`: un-squash or re-squash a squashed span or event (spans view only).
+
+Commands:
+
+".to_owned();
     for (c, line_break) in COMMANDS.iter().zip(&super::CMD_HELP_BREAKS) {
         if let Some(p) = shortest_prefix(c, c.name) {
             // After the backtick.

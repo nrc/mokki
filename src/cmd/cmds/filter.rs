@@ -80,6 +80,8 @@ impl Command {
 
 Using `&=` or `|=` adds the predicate to the filter already set; the default is to replace it. E.g., `filter &= level >= warn` keeps the events the current filter keeps and which are at least warnings.
 
+With no predicate, clears the current filter.
+
 The grammar of predicates is:
 
 ```
@@ -98,19 +100,19 @@ Where:
 
 - `COL` is one of:
   - the name of a column,
-  - `field(NAME)` - to identify a custom field (accepts prefixes),
-  - `group(ID)` - any field which is part of a group (`fields by event` lists IDs).
+  - `field(NAME)` - to identify a custom field (`f` or any other prefix can be used instead of `field`),
+  - `group(ID)` - any field which is part of a group (`fields by event` lists IDs; also allows prefixes of `group`).
 - Any fragment may be wrapped in parentheses for precedence.
-- A `string` is a single word or a quoted string,
-- `out(COL, n)` computes the outliers of COL (which may not be a group), `n` is a numeric parameter to the outlier detection algorithm, the meaning depends on the type of the column.
+- A `string` is a single word or a quoted string.
+- `out(COL, n)` computes the outliers of `COL` (which may not be a group), `n` is a numeric parameter to the outlier detection algorithm, the meaning of which depends on the type of the column.
 
 ## Operators
 
-- `==`, `!=`, `<`, `>`, `<=`, and `>=` have their usual meanings,
-- `>>` is the 'contains' operator - true if the rhs is a substring of the lhs,
-- `>>>` is 'starts with' - true if the rhs is a prefix of the lhs,
-- `>><` is 'ends with' - true if the rhs is a suffix of the lhs,
-- `<<` is 'within' - true if the lhs is within the rhs which must be a range,
+- `==`, `!=`, `<`, `>`, `<=`, and `>=` have their usual meanings.
+- `>>` is the 'contains' operator - true if the rhs is a substring of the lhs.
+- `>>>` is 'starts with' - true if the rhs is a prefix of the lhs.
+- `>><` is 'ends with' - true if the rhs is a suffix of the lhs.
+- `<<` is 'within' - true if the lhs is within the rhs which must be a range.
 - `..` and `..=` define ranges, exclusive or inclusive of the upper limit.
 
 A `COL` as an expression with no operators is true if there is any value in that column for an event.
@@ -124,7 +126,7 @@ In the spans view, an event is treated as if it has all of its spans' fields (th
 ",
                 available_columns!()
             ),
-            signature: "filter [`&=` | `|=`]? [PREDICATE]",
+            signature: "filter [[&= | |=] PREDICATE]",
             historic: true,
             state: Some(CmdState {
                 show: |state| match &state.filter {

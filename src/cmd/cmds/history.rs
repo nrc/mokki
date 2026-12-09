@@ -27,7 +27,10 @@ impl Command {
             aliases: &[],
             help: "Show and navigate session history.
 
-`FRAME`: jump to a frame in history",
+`FRAME`: jump to a frame in history.
+
+In the history side panel, use number keys to jump to a frame.
+",
             signature: "history [FRAME]",
             historic: false,
             state: None,

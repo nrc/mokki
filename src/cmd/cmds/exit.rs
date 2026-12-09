@@ -11,7 +11,8 @@ impl Command {
             aliases: &["quit"],
             help: "Exit Sawmill.
 
-`ctrl + c` is a shortcut.",
+`ctrl` + `c` is a shortcut.
+",
             signature: "exit",
             historic: false,
             state: None,

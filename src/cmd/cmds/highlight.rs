@@ -19,9 +19,10 @@ impl Command {
 `TERM`: the text to highlight (optionally quoted).
 
 Highlights the term like `search`, but does not filter events.
+
 With no argument, resets the highlighted term.
 ",
-            signature: "highlight [TERM]?",
+            signature: "highlight [TERM]",
             historic: true,
             state: Some(CmdState {
                 // Quoted as `search` quotes its term, and for the same reason.

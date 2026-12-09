@@ -19,7 +19,7 @@ impl Command {
             help: "Change the view mode.
 
 `MODE`: `events` or `spans`.
-`PATH`: Only available in `spans` mode. The path to a span used as the root of the span tree. E.g., `outer |> inner.1`. See `navigate spans` for finding id paths to spans. Adds `span >>> PATH` to the current filter.
+`PATH`: only available in `spans` mode. The path to a span used as the root of the span tree. E.g., `outer |> inner.1`. See `navigate spans` for finding id paths to spans. Adds `span >>> PATH` to the current filter (replacing any existing `span >>> ...`).
 `histogram` or `hg`: show counts by value for each column, instead of events.
 ",
             signature: "view [MODE] [PATH] [histogram]",

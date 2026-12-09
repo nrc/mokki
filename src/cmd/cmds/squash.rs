@@ -15,7 +15,7 @@ impl Command {
         Command {
             name: "squash",
             aliases: &[],
-            help: "Coallesce similar adjacent rows.
+            help: "Coalesce similar adjacent rows.
 
 `spans` or `events`: squash only spans or events. Both by default.
 

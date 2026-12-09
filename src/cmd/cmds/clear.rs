@@ -11,7 +11,8 @@ impl Command {
             aliases: &[],
             help: "Clear the session.
 
-Includes command state and history (but not inputs).",
+Includes command state and history (but not inputs).
+",
             signature: "clear",
             historic: false,
             state: None,

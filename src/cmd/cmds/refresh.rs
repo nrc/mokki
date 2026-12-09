@@ -11,7 +11,10 @@ impl Command {
         Command {
             name: "refresh",
             aliases: &[],
-            help: "Re-read all inputs and rebuild all internal data. Any processes being run are killed and re-started.",
+            help: "Re-read all inputs and rebuild all internal data.
+
+Any processes being run are killed and re-started.
+",
             signature: "refresh",
             historic: false,
             state: None,

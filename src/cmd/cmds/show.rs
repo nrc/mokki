@@ -18,9 +18,9 @@ impl Command {
             help: "Show the state a command has set.
 
 `COMMAND`: the command whose state to show.
-`all` shows the state of all commands.
+`all`: shows the state of all commands (the default if there is no argument).
 ",
-            signature: "show [COMMAND | all]?",
+            signature: "show [COMMAND | all]",
             historic: false,
             state: None,
             shorthand: Shorthand::Abbrev,

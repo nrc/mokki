@@ -20,20 +20,20 @@ impl Command {
             help: concat!(
                 "Manage the displayed columns.
 
-`COL`: the name of a column.
+`COL`: the name of a column or `field(NAME)` or `group(ID)`.
 
-`+COL`: shows a column,
-`-COL`: hides a column,
-`(COL,*)`: sets the displayed columns.
+`+COL`: shows a column.
+`-COL`: hides a column.
+`((COL,)*)`: sets the displayed columns.
 `eq FIELD1 == FIELD2`: treats two field names as equivalent.
-`pr STRUCT`: treat fields `STRUCT.f` and `f` as equivalent for any `f`.
+`pr STRUCT`: treats fields `STRUCT.f` and `f` as equivalent for any `f`.
 
-If used with no arguments, resets the displayed columns. If used with `eq` or `pr` with nothing after it, clears the equivalences or projections.
+If used with no arguments, resets the displayed columns. If used with `eq` or `pr` with nothing after it, clears the equivalences or projections. Use `reset columns` to clear all three.
 
 ",
                 available_columns!()
             ),
-            signature: "columns [+COL | -COL | (COL,*) | eq FIELD == FIELD | pr STRUCT ]",
+            signature: "columns [+COL | -COL | `(` (COL,)* `)` | eq FIELD1 == FIELD2 | pr STRUCT]",
             historic: true,
             state: Some(CmdState {
                 show: show_state,
@@ -128,7 +128,7 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
                             [
                                 "`+COL`",
                                 "`-COL`",
-                                "`(COL,*)`",
+                                "`((COL,)*)`",
                                 "`eq FIELD == FIELD`",
                                 "`pr STRUCT`",
                             ]

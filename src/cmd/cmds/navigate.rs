@@ -19,20 +19,17 @@ impl Command {
         Command {
             name: "navigate",
             aliases: &[],
-            help: "Open a sidebar listing the spans, the source files, the targets or the threads of the events.
+            help: "Open a side panel listing the spans, the source files, the targets or the threads of the events.
 
-spans: the spans the events are in. Each span has an id: the first 8 characters of its name and a number, counted from 0 among the spans whose names start with the same 8, in the order they were first seen -- `request.0`, `request.1`. Where no other span's name starts the same, the id is drawn without its `.0`, as the start of the name in bold; otherwise it is drawn in bold in brackets after the name. A span's path is the ids of the spans it is inside and its own, joined by ` |> `, so it has to be quoted: `navigate spans 'serve.0 |> request.1'`. An id typed without a number is the one numbered 0: `'serve |> request'` is `serve.0 |> request.0`. PREFIX lists only the spans whose path starts with it. Each span is drawn inside the span it was opened in, in alphabetical order of id. The events outside every span are listed first, as `<no span>`, which is added to the filter as `!span`.
+`spans`: the spans the events are in. Each span has an id: the first 8 characters of its name and a number, counted from 0 among the spans whose names start with the same 8, in the order they were first seen - `request.0`, `request.1`. Where no other span's name starts the same, the id is drawn without its `.0`, as the start of the name in bold; otherwise it is drawn in bold in brackets after the name. A span's path is the ids of the spans it is inside and its own, joined by ` |> `, so it has to be quoted: `navigate spans 'serve.0 |> request.1'`. An id typed without a number is the one numbered 0: `'serve |> request'` is `serve.0 |> request.0`. `PREFIX` lists only the spans whose path starts with it. Each span is drawn inside the span it was opened in, in alphabetical order of id. The events outside every span are listed first, as `<no span>`, which is added to the filter as `!span`.
+`dirs`, or `fs`: the source files of the events, drawn as a tree of directories. `PREFIX` lists only the files which start with it. A path with a `/` in it has to be quoted: `navigate dirs 'src/data'`.
+`targets`: the targets of the events, drawn as a tree of modules. `PREFIX` lists only the targets which start with it. A module path needs no quotes: `navigate targets app::db`.
+`threads`: the threads of the events, as a list rather than a tree, in the order of their ids. A thread is listed by its name, or by its id where it has none; threads with the same name are one line. `PREFIX` lists only the threads which start with it. The events on no thread are listed first, as `<no thread>`, which is added to the filter as `!thread`.
 
-dirs, or fs: the source files of the events, drawn as a tree of directories. PREFIX lists only the files which start with it. A path with a `/` in it has to be quoted: `navigate dirs 'src/data'`.
-
-targets: the targets of the events, drawn as a tree of modules. PREFIX lists only the targets which start with it. A module path needs no quotes: `navigate targets app::db`.
-
-threads: the threads of the events, as a list rather than a tree, in the order of their ids. A thread is listed by its name, or by its id where it has none; threads with the same name are one line. PREFIX lists only the threads which start with it. The events on no thread are listed first, as `<no thread>`, which is added to the filter as `!thread`.
-
-Each of these may be shortened to any prefix of it which is not the start of another, but not quoted: `t` could be `targets` or `threads`. In a tree, every level above a value is listed too. Up and down move through the list, and left and right collapse and expand a level, one at a time; a collapsed level is marked `▸`. enter or space adds the selected value to the filter, or takes it out again. A value with others inside it is added as `span >>> 'name'` (or `filename`, or `target`), taking out the ones inside it; adding a value takes out the levels above it. The values in the filter are ORed together, and ANDed with the rest of the filter. The ones already in it are shown in bold.
+Each of these may be shortened to any prefix of it which is not the start of another, but not quoted: `t` could be `targets` or `threads`. In a tree, every level above a value is listed too. `up` and `down` move through the list, and `left` and `right` collapse and expand a level, one at a time; a collapsed level is marked `▸`. `enter` or `space` adds the selected value to the filter, or takes it out again. A value with others inside it is added as `span >>> 'name'` (or `filename`, or `target`), taking out the ones inside it; adding a value takes out the levels above it. The values in the filter are ORed together, and ANDed with the rest of the filter. The ones already in it are shown in bold.
 ",
-            signature: "navigate spans|dirs|fs|targets|threads [PREFIX]?",
-            // Opening the side bar changes nothing to walk back to; a value
+            signature: "navigate (spans | dirs | fs | targets | threads) [PREFIX]",
+            // Opening the side panel changes nothing to walk back to; a value
             // picked in it is a `filter` line, which is.
             historic: false,
             state: None,

@@ -18,10 +18,11 @@ impl Command {
             aliases: &[],
             help: "Close one or more files.
 
-The file will no longer be watched, and its events will be removed.
+Files will no longer be watched, and their events will be removed.
 
-`FILE`: the path of a file to close; use quotes if escapes are required. Use `all` to close all open files.",
-            signature: "close [FILE+ | all]",
+`FILE`: the path of a file to close; use quotes for a path with escapes. Use `all` to close all open files.
+",
+            signature: "close (FILE+ | all)",
             historic: false,
             state: None,
             shorthand: Shorthand::Abbrev,

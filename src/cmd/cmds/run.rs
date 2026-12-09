@@ -20,14 +20,11 @@ impl Command {
             aliases: &[],
             help: "Run a command and read the events it logs, in place of the current input.
 
-COMMAND: the command line to run, passed to `sh -c`. Quote anything which is not a plain word, such
-as `-`, `.`, `/` or `$`: `run cargo run '--bin server'`. The quotes are taken off before the line
-is run, so quote the whole line to give the shell quotes of its own: `run \"echo 'a b'\"`.
+`DIR`: the working directory for the command, defaults to the current directory.
+`COMMAND`: the command line to run, passed to `sh -c`. Quote anything which is not a plain word, such as `-`, `.`, `/` or `$`: `run cargo run '--bin server'`. The quotes are taken off before the line is run, so quote the whole line to give the shell quotes of its own: `run \"echo 'a b'\"`.
 
-DIR: the working directory for the command in, defaults to the current directory.
-
-Stops reading the files or command currently being read, and opens the `stdout` side bar to show
-what the command prints.",
+Stops reading the files or command currently being read, and opens the `stdout` side panel to show what the command prints.
+",
             signature: "run [dir: DIR] COMMAND",
             // Which input is read is not something to walk back through, as
             // for `open`.

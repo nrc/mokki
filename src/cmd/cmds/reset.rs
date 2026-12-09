@@ -21,7 +21,7 @@ impl Command {
 
 Input history is not reset. To reset history, use `clear`.
 ",
-            signature: "reset [COMMAND | all]",
+            signature: "reset (COMMAND | all)",
             historic: true,
             state: None,
             shorthand: Shorthand::None,

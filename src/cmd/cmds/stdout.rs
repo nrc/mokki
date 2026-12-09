@@ -15,12 +15,14 @@ impl Command {
         Command {
             name: "stdout",
             aliases: &[],
-            help: "Show output from a running sub-process.
+            help: "Show output from a sub-process.
 
-`out`: show stdout.
+`out`: show stdout (other than tracing output).
 `err`: show stderr.
-No argument: show stdout and stderr.",
-            signature: "stdout [out | err]?",
+
+With no arguments, shows both stdout and stderr.
+",
+            signature: "stdout [out | err]",
             // Opens a side bar and leaves the state alone, as `help` does.
             historic: false,
             state: None,
