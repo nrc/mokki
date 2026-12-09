@@ -8,7 +8,7 @@ use crate::{
     cmd::{
         Column, Command, Shorthand,
         args::{ParsedArg, ParsedArgKind, shown},
-        cmds::{complete_word, placeholder_arg},
+        cmds::{complete_word, id_label, placeholder_arg},
         filter_line,
         predicate::{Atom, Predicate},
     },
@@ -121,7 +121,7 @@ fn parse_args(args: &[ParsedArg]) -> Result<(By, Option<&ParsedArg>), UserError>
             // One argument too many, like a second filter -- rather than the
             // filter, which unquoted it never is.
             if by != By::All {
-                return Err(arg.error(format!("Unexpected argument: {arg}")));
+                return Err(arg.unexpected());
             }
             match tail {
                 [word, tail @ ..] if let Some(word) = word.unquoted().and_then(by_word) => {
@@ -146,7 +146,7 @@ fn parse_args(args: &[ParsedArg]) -> Result<(By, Option<&ParsedArg>), UserError>
 
         match &arg.kind {
             ParsedArgKind::Atom(_) if filter.is_none() => filter = Some(arg),
-            _ => return Err(arg.error(format!("Unexpected argument: {arg}"))),
+            _ => return Err(arg.unexpected()),
         }
     }
 
@@ -182,7 +182,7 @@ impl Filter {
     /// a number after it can have, and only by event or by span.
     fn read(arg: &ParsedArg, by: By) -> Result<Filter, UserError> {
         let ParsedArgKind::Atom(atom) = &arg.kind else {
-            return Err(arg.error(format!("Unexpected argument: {arg}")));
+            return Err(arg.unexpected());
         };
         if atom.quoted || !atom.text.contains('.') {
             return Ok(Filter::Text(atom.text.clone()));
@@ -379,18 +379,16 @@ impl SidebarController for FieldsSidebar {
     }
 
     fn title(&self) -> String {
-        match (self.by, &self.filter) {
-            (By::Current, Filter::None) => "Fields of selected".to_owned(),
-            (By::Current, filter @ Filter::Text(_)) => {
-                format!("Fields of selected >> `{filter}`")
-            }
-            (By::All, Filter::None) => "Fields".to_owned(),
-            (By::Event, Filter::None) => "Fields by event".to_owned(),
-            (By::Span, Filter::None) => "Fields by span".to_owned(),
-            (By::All, filter) => format!("Fields >> `{filter}`"),
-            (By::Event, filter @ Filter::Text(_)) => format!("Fields by event >> `{filter}`"),
-            (By::Span, filter @ Filter::Text(_)) => format!("Fields by span >> `{filter}`"),
-            (_, filter @ Filter::Id(..)) => format!("Fields of `{filter}`"),
+        let name = match self.by {
+            By::All => "Fields",
+            By::Event => "Fields by event",
+            By::Span => "Fields by span",
+            By::Current => "Fields of selected",
+        };
+        match &self.filter {
+            Filter::None => name.to_owned(),
+            filter @ Filter::Text(_) => format!("{name} >> `{filter}`"),
+            filter @ Filter::Id(..) => format!("Fields of `{filter}`"),
         }
     }
 
@@ -567,11 +565,6 @@ const MESSAGE_FIELD: &str = "message";
 /// The names out of `names` which hold `filter`, in the order they are given
 /// in -- which is alphabetical, so the list reads the same however the events
 /// arrived -- except [`MESSAGE_FIELD`].
-fn matching<'a>(names: &'a [String], filter: &'a str) -> impl Iterator<Item = &'a str> {
-    holding(names.iter().map(String::as_str), filter)
-}
-
-/// [`matching`], over names borrowed from elsewhere.
 fn holding<'a>(
     names: impl IntoIterator<Item = &'a str>,
     filter: &str,
@@ -647,21 +640,16 @@ impl Alias<'_> {
     /// The line of the label this alias shows, and the parts of it in bold:
     /// the id, or, when it is numbered, the id and its number in brackets
     /// after the message.
-    fn line(&self) -> (String, Vec<Range<usize>>) {
+    fn line(&self) -> (String, Range<usize>) {
         let label = match self.messages[0] {
             Some(message) => label_line(message),
             None => NO_MESSAGE.to_owned(),
         };
+        // The id is letters and digits at the front of the message, which
+        // neither cutting it nor writing back its escapes changes.
         match self.number {
-            // The id is letters and digits at the front of the message, which
-            // neither cutting it nor writing back its escapes changes.
-            None => (label, std::iter::once(0..self.id.chars().count()).collect()),
-            Some(number) => {
-                let id = format!("{}.{number}", self.id);
-                let at = label.chars().count() + 2;
-                let bold = at..at + id.chars().count();
-                (format!("{label} [{id}]"), std::iter::once(bold).collect())
-            }
+            None => id_label(label, self.id.to_owned(), true),
+            Some(number) => id_label(label, format!("{}.{number}", self.id), false),
         }
     }
 }
@@ -849,7 +837,7 @@ pub(super) fn group_fields<'a>(model: &'a Model, id: &str) -> Result<Vec<&'a str
 
     let fields: std::collections::BTreeSet<&str> = chosen
         .iter()
-        .flat_map(|group| matching(group.fields, ""))
+        .flat_map(|group| holding(group.fields.iter().map(String::as_str), ""))
         .collect();
     if fields.is_empty() {
         return Err(format!("the group `{}` has no fields", shown(id)));
@@ -916,6 +904,58 @@ impl Pickable {
     }
 }
 
+impl Listing {
+    /// Draw a group, picked by `key` and toggling `fields`: a label of its
+    /// `aliases`, a line each, and the `listed` fields under it. `fronts` is
+    /// what goes in front of the label's first line, in front of the rest of
+    /// it, and in front of each field.
+    fn push_group<'a>(
+        &mut self,
+        fields: impl Iterator<Item = &'a str>,
+        aliases: &[Alias],
+        listed: &[&str],
+        (first, rest, indent): (&str, &str, &str),
+        key: Vec<String>,
+    ) {
+        let label = self.lines.len();
+        let mut columns = 0..0;
+        for (i, alias) in aliases.iter().enumerate() {
+            let (line, bold) = alias.line();
+            let front = if i == 0 { first } else { rest };
+            let at = front.chars().count();
+            if i == 0 {
+                columns = at..at + line.chars().count();
+            }
+            self.bold
+                .push((self.lines.len(), at + bold.start..at + bold.end));
+            self.lines.push(format!("{front}{line}"));
+            // The rest of the messages with this id say nothing the id does
+            // not, however much else they differ by.
+            if alias.messages.len() > 1 {
+                self.lines.push(format!("{indent}..."));
+            }
+        }
+        let labels = label..self.lines.len();
+
+        let inside = listed
+            .iter()
+            .map(|field| {
+                let pickable = Pickable::field(self.lines.len(), indent.chars().count(), field);
+                self.lines.push(format!("{indent}{}", shown(field)));
+                pickable
+            })
+            .collect();
+        self.entries.push(Pickable {
+            key,
+            line: label,
+            columns,
+            lines: labels,
+            fields: fields.map(str::to_owned).collect(),
+            inside,
+        });
+    }
+}
+
 fn listing(model: &Model, by: By, filter: &Filter, current: Option<CurrentSelection>) -> Listing {
     match (by, current) {
         (By::All, _) => flat(model, filter),
@@ -973,40 +1013,13 @@ fn grouped<'a>(groups: impl IntoIterator<Item = Group<'a>>, filter: &Filter) -> 
             continue;
         };
 
-        let label = listing.lines.len();
-        for alias in &group.aliases {
-            let (line, parts) = alias.line();
-            let at = listing.lines.len();
-            listing
-                .bold
-                .extend(parts.into_iter().map(|part| (at, part)));
-            listing.lines.push(line);
-            // The rest of the messages with this id say nothing the id does
-            // not, however much else they differ by.
-            if alias.messages.len() > 1 {
-                listing.lines.push(format!("{FIELD_INDENT}..."));
-            }
-        }
-        let labels = label..listing.lines.len();
-        let mut inside = Vec::new();
-        for field in fields {
-            inside.push(Pickable::field(
-                listing.lines.len(),
-                FIELD_INDENT.len(),
-                field,
-            ));
-            listing
-                .lines
-                .push(format!("{FIELD_INDENT}{}", shown(field)));
-        }
-        listing.entries.push(Pickable {
-            key: group.fields.to_vec(),
-            line: label,
-            columns: 0..listing.lines[label].chars().count(),
-            lines: labels,
-            fields: matching(group.fields, "").map(str::to_owned).collect(),
-            inside,
-        });
+        listing.push_group(
+            holding(group.fields.iter().map(String::as_str), ""),
+            &group.aliases,
+            &fields,
+            ("", "", FIELD_INDENT),
+            group.fields.to_vec(),
+        );
     }
     listing
 }
@@ -1224,42 +1237,6 @@ fn draw(
     // fields.
     let rail = tree::rail(inside.is_empty());
 
-    let label = listing.lines.len();
-    let mut columns = 0..0;
-    for (i, alias) in group.aliases.iter().enumerate() {
-        let (line, parts) = alias.line();
-        let front = match i {
-            0 => format!("{above}{branch}"),
-            _ => below.clone(),
-        };
-        let at = front.chars().count();
-        if i == 0 {
-            columns = at..at + line.chars().count();
-        }
-        let n = listing.lines.len();
-        listing.bold.extend(
-            parts
-                .into_iter()
-                .map(|part| (n, at + part.start..at + part.end)),
-        );
-        listing.lines.push(format!("{front}{line}"));
-        if alias.messages.len() > 1 {
-            listing.lines.push(format!("{below}{rail}..."));
-        }
-    }
-    let labels = label..listing.lines.len();
-
-    let indent = format!("{below}{rail}");
-    let mut fields = Vec::new();
-    for &field in listed {
-        fields.push(Pickable::field(
-            listing.lines.len(),
-            indent.chars().count(),
-            field,
-        ));
-        listing.lines.push(format!("{indent}{}", shown(field)));
-    }
-
     let mut key = key.to_vec();
     // Fields hold no newline once written back, so one tells the levels
     // apart.
@@ -1271,16 +1248,17 @@ fn draw(
             .collect::<Vec<_>>()
             .join("\n"),
     );
-    listing.entries.push(Pickable {
-        key: key.clone(),
-        line: label,
-        columns,
-        lines: labels,
-        fields: holding(group.fields.iter().copied(), "")
-            .map(str::to_owned)
-            .collect(),
-        inside: fields,
-    });
+    listing.push_group(
+        holding(group.fields.iter().copied(), ""),
+        &group.aliases,
+        listed,
+        (
+            &format!("{above}{branch}"),
+            &below,
+            &format!("{below}{rail}"),
+        ),
+        key.clone(),
+    );
 
     for (i, child) in inside.iter().enumerate() {
         let last = i + 1 == inside.len();

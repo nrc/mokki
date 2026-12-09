@@ -89,6 +89,9 @@ Worth knowing before touching commands:
   them runs.
 - A `-` is part of a word only between two word characters (`with-context`); anywhere
   else a leading `-` is a sign, so `a>-1` is `a`, `>`, `-1`.
+- `id_label` (`cmds/mod.rs`) draws an id beside a name for both `fields` and
+  `navigate`; `session::tree::is_inside` is the one check for a path being inside
+  another, a level at a time.
 
 Worth knowing before touching the search:
 

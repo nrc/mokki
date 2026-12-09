@@ -75,6 +75,15 @@ pub fn and_above<'a>(path: &'a str, separator: &'a str) -> impl Iterator<Item = 
     std::iter::successors(Some(path), move |p| Some(p.rsplit_once(separator)?.0))
 }
 
+/// Whether `path` is inside `parent`, however deep, but not `parent` itself.
+///
+/// A level at a time rather than by the text: `app::dbx` starts with
+/// `app::db` and is not inside it.
+pub fn is_inside(path: &str, parent: &str, separator: &str) -> bool {
+    path.strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with(separator))
+}
+
 /// A side bar which draws paths as a tree, one to a line, and moves a
 /// selection through them.
 ///

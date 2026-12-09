@@ -177,6 +177,19 @@ fn scroll_page(key: KeyPress, view: &dyn View) {
     }
 }
 
+/// What is drawn for something known by `name` and `id`, and the characters
+/// of it in bold: the name, with the id in bold where it is the start of the
+/// name, or else with the id in bold in brackets after it. For `fields`' groups
+/// and `navigate`'s spans.
+fn id_label(name: String, id: String, id_is_prefix: bool) -> (String, Range<usize>) {
+    let width = id.chars().count();
+    if id_is_prefix {
+        return (name, 0..width);
+    }
+    let at = name.chars().count() + 2;
+    (format!("{name} [{id}]"), at..at + width)
+}
+
 /// The word `show` and `reset` read as every command there is, and `close` as
 /// every file -- unquoted, and the whole of the line: `close 'all'` closes a
 /// file called `all`.
@@ -339,7 +352,7 @@ fn exec_args(command: &Command, args: &str) -> Result<Session, UserError> {
 /// Fail on the first argument given to a command which takes none.
 fn no_args(args: &[ParsedArg]) -> Result<(), UserError> {
     match args.first() {
-        Some(arg) => Err(arg.error(format!("Unexpected argument: {arg}"))),
+        Some(arg) => Err(arg.unexpected()),
         None => Ok(()),
     }
 }

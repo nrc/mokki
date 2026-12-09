@@ -301,12 +301,11 @@ impl Tui {
             self.spans_synced = false;
             return;
         };
-        let session = self.session.lock().expect("session lock poisoned");
-        let Some(fold) = session.sidebar_span_fold() else {
+        let fold = self.session().sidebar_span_fold();
+        let Some(fold) = fold else {
             self.spans_synced = false;
             return;
         };
-        drop(session);
         let joined = !self.spans_synced;
         self.spans_synced = true;
         match moved {
@@ -316,7 +315,7 @@ impl Tui {
             None => return self.span_nav.follow(&tree, &fold),
         }
         let fold = self.span_nav.fold(&tree);
-        let mut session = self.session.lock().expect("session lock poisoned");
+        let mut session = self.session();
         session.set_sidebar_span_fold(&fold, self);
         // The side bar's text has changed under what was taken to draw.
         self.invalidate(session.view_state());

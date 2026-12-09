@@ -20,7 +20,7 @@ use crate::{
         json::Level,
         model::{Event, EventId, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
     },
-    session::{CurrentSelection, Order, State, ViewMode},
+    session::{CurrentSelection, Order, State, ViewMode, tree::is_inside},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -548,12 +548,10 @@ impl Ranges {
         for value in values {
             match value {
                 None => missing += 1,
-                Some(ColumnValue::Number(n)) => numbers.push(*n),
-                Some(ColumnValue::Timestamp(t)) => {
-                    time = true;
-                    numbers.push(t.as_microsecond() as f64);
+                Some(value) => {
+                    time |= matches!(value, ColumnValue::Timestamp(_));
+                    numbers.push(value.as_number()?);
                 }
-                Some(_) => return None,
             }
         }
         numbers.sort_by(f64::total_cmp);
@@ -601,11 +599,9 @@ impl Ranges {
 
     /// Which range a value is in, counted from the first.
     fn bucket<'a>(&self, value: ColumnValue<'a>) -> ColumnValue<'a> {
-        let n = match value {
-            ColumnValue::Timestamp(t) => t.as_microsecond() as f64,
-            ColumnValue::Number(n) => n,
-            _ => unreachable!("only numbers and times are grouped by range"),
-        };
+        let n = value
+            .as_number()
+            .expect("only numbers and times are grouped by range");
         ColumnValue::Number(((n - self.min) / self.size).floor())
     }
 
@@ -768,10 +764,10 @@ fn sizes(smallest: f64, span: f64) -> Vec<f64> {
 /// however deep, and the root's every event on show.
 fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[Column]) -> Tree {
     let window = state.filter.as_ref().and_then(Predicate::span_window);
-    let all = state
-        .histogram
-        .then(|| shown_events(model, state, filter, true, model.events()));
-    let bins = all.as_ref().map(|all| bins(model, state, columns, all));
+    let bins = state.histogram.then(|| {
+        let all = shown_events(model, state, filter, true, model.events());
+        bins(model, state, columns, &all)
+    });
     let bins = bins.as_deref();
     let children = match &window {
         // A path is ids, so it is one span's at most.
@@ -805,10 +801,15 @@ fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[C
         ),
         found: Vec::new(),
         name_found: Vec::new(),
-        events: match (bins, &all) {
-            (Some(bins), Some(all)) => histogram(model, &state.equivalences, bins, all),
-            _ => table(model, state, filter, columns, true, unspanned),
-        },
+        events: node_events(
+            model,
+            state,
+            filter,
+            columns,
+            bins,
+            model.events(),
+            unspanned,
+        ),
         children,
         count: 0,
         spans: Vec::new(),
@@ -830,12 +831,12 @@ fn windows(model: &Model, spans: &[SpanId], path: &str) -> Vec<SpanId> {
         .iter()
         .flat_map(|&id| {
             let span_path = &model.span(id).path;
-            match path.strip_prefix(span_path.as_str()) {
-                Some("") => vec![id],
-                Some(rest) if rest.starts_with(SPAN_SEPARATOR) => {
-                    windows(model, model.span(id).children(), path)
-                }
-                _ => Vec::new(),
+            if path == span_path {
+                vec![id]
+            } else if is_inside(path, span_path, SPAN_SEPARATOR) {
+                windows(model, model.span(id).children(), path)
+            } else {
+                Vec::new()
             }
         })
         .collect()
@@ -869,16 +870,7 @@ fn span_nodes(
     let (to_read, sort) = columns_to_read(columns, &state.sort);
     let mut spans: Vec<(SpanId, Vec<Option<ColumnValue>>)> = spans
         .iter()
-        .map(|&id| {
-            let span = model.span(id);
-            (
-                id,
-                to_read
-                    .iter()
-                    .map(|c| c.span_value(span, &state.equivalences))
-                    .collect(),
-            )
-        })
+        .map(|&id| (id, span_values(model.span(id), &to_read, state)))
         .collect();
     spans.sort_by(|(_, a), (_, b)| compare_rows(a, b, &sort));
 
@@ -886,21 +878,15 @@ fn span_nodes(
         .into_iter()
         .filter_map(|(id, values)| {
             let span = model.span(id);
-            let events = match bins {
-                Some(bins) => {
-                    let events =
-                        shown_events(model, state, filter, true, events_under(model, span));
-                    histogram(model, &state.equivalences, bins, &events)
-                }
-                None => table(
-                    model,
-                    state,
-                    filter,
-                    columns,
-                    true,
-                    span.events().iter().map(|&e| model.event(e)),
-                ),
-            };
+            let events = node_events(
+                model,
+                state,
+                filter,
+                columns,
+                bins,
+                events_under(model, span),
+                own_events(model, span),
+            );
             let children = span_nodes(model, state, filter, columns, bins, span.children());
             let (searched, found) = span_found(span, state);
             if events.rows.is_empty()
@@ -1003,13 +989,7 @@ fn squashed_node(
         .flat_map(|n| std::mem::take(&mut n.children))
         .collect();
     let (to_read, sort) = columns_to_read(columns, &state.sort);
-    let sort_values = |node: &SpanNode| -> Vec<Option<ColumnValue>> {
-        let span = model.span(node.spans[0]);
-        to_read
-            .iter()
-            .map(|c| c.span_value(span, &state.equivalences))
-            .collect()
-    };
+    let sort_values = |node: &SpanNode| span_values(model.span(node.spans[0]), &to_read, state);
     children.sort_by(|a, b| compare_rows(&sort_values(a), &sort_values(b), &sort));
     let children = squash_nodes(model, state, filter, columns, bins, children);
 
@@ -1022,25 +1002,21 @@ fn squashed_node(
         .collect();
     let spans: Vec<&Span> = ids.iter().map(|&id| model.span(id)).collect();
 
-    let cells: Vec<(String, bool)> = columns
-        .iter()
-        .map(|c| {
+    let (cells, found) = squashed_cells(
+        columns,
+        |_, c| {
             let values: Vec<_> = spans
                 .iter()
                 .map(|s| c.span_value(s, &state.equivalences))
                 .collect();
             squashed_cell(c, &values.iter().collect::<Vec<_>>())
-        })
-        .collect();
-    let found = first
-        .found
-        .into_iter()
-        .filter(|(i, _)| cells[*i].1)
-        .collect();
+        },
+        first.found,
+    );
     let row = span_row(
         spans.iter().filter_map(|s| s.first_time()).min(),
         spans.iter().filter_map(|s| s.last_time()).max(),
-        cells.into_iter().map(|(cell, _)| cell).collect(),
+        cells,
         columns,
     );
 
@@ -1057,27 +1033,15 @@ fn squashed_node(
         false => Vec::new(),
     };
 
-    let events = match bins {
-        Some(bins) => {
-            let under = spans.iter().flat_map(|s| events_under(model, s));
-            histogram(
-                model,
-                &state.equivalences,
-                bins,
-                &shown_events(model, state, filter, true, under),
-            )
-        }
-        None => table(
-            model,
-            state,
-            filter,
-            columns,
-            true,
-            spans
-                .iter()
-                .flat_map(|s| s.events().iter().map(|&e| model.event(e))),
-        ),
-    };
+    let events = node_events(
+        model,
+        state,
+        filter,
+        columns,
+        bins,
+        spans.iter().flat_map(|s| events_under(model, s)),
+        spans.iter().flat_map(|s| own_events(model, s)),
+    );
 
     SpanNode {
         id: first.id,
@@ -1200,12 +1164,68 @@ fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
 /// Every event in a span or in the spans inside it. Boxed because it recurses.
 fn events_under<'a>(model: &'a Model, span: &'a Span) -> Box<dyn Iterator<Item = &'a Event> + 'a> {
     Box::new(
-        span.events().iter().map(|&e| model.event(e)).chain(
+        own_events(model, span).chain(
             span.children()
                 .iter()
                 .flat_map(|&c| events_under(model, model.span(c))),
         ),
     )
+}
+
+/// The events recorded directly in a span, and not in any span inside it.
+fn own_events<'a>(model: &'a Model, span: &'a Span) -> impl Iterator<Item = &'a Event> + 'a {
+    span.events().iter().map(|&e| model.event(e))
+}
+
+/// A node's table: a histogram of those of `under` -- every event inside it,
+/// however deep -- which are on show, or else a table of its `own` events.
+fn node_events<'a>(
+    model: &Model,
+    state: &State,
+    filter: Option<&Filter>,
+    columns: &[Column],
+    bins: Option<&[Bins]>,
+    under: impl IntoIterator<Item = &'a Event>,
+    own: impl IntoIterator<Item = &'a Event>,
+) -> Table {
+    match bins {
+        Some(bins) => histogram(
+            model,
+            &state.equivalences,
+            bins,
+            &shown_events(model, state, filter, true, under),
+        ),
+        None => table(model, state, filter, columns, true, own),
+    }
+}
+
+/// A span's value for each of `columns`, to sort siblings by.
+fn span_values<'a>(
+    span: &'a Span,
+    columns: &[Column],
+    state: &State,
+) -> Vec<Option<ColumnValue<'a>>> {
+    columns
+        .iter()
+        .map(|c| c.span_value(span, &state.equivalences))
+        .collect()
+}
+
+/// The cells of rows squashed into one, `cell` giving each column's and
+/// whether every row shares it, and those of `found` -- the first row's
+/// marks -- which are in a cell every row shares.
+fn squashed_cells(
+    columns: &[Column],
+    cell: impl Fn(usize, &Column) -> (String, bool),
+    found: Vec<(usize, Range<usize>)>,
+) -> (Vec<String>, Vec<(usize, Range<usize>)>) {
+    let cells: Vec<(String, bool)> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| cell(i, c))
+        .collect();
+    let found = found.into_iter().filter(|(i, _)| cells[*i].1).collect();
+    (cells.into_iter().map(|(cell, _)| cell).collect(), found)
 }
 
 /// Whether a filter asks about a field anywhere in it.
@@ -1374,20 +1394,18 @@ fn squashed_row<'a, 'v: 'a>(
         false => String::new(),
     };
     let shift = count.chars().count();
-    let cells: Vec<(String, bool)> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| squashed_cell(c, &rows.clone().map(|r| &r[i]).collect::<Vec<_>>()))
-        .collect();
+    let (mut row, found) = squashed_cells(
+        columns,
+        |i, c| squashed_cell(c, &rows.clone().map(|r| &r[i]).collect::<Vec<_>>()),
+        found,
+    );
     let found = found
         .into_iter()
-        .filter(|(i, _)| cells[*i].1)
         .map(|(i, r)| match i {
             0 => (i, r.start + shift..r.end + shift),
             _ => (i, r),
         })
         .collect();
-    let mut row: Vec<String> = cells.into_iter().map(|(cell, _)| cell).collect();
     if let Some(first) = row.first_mut() {
         first.insert_str(0, &count);
     }
@@ -1658,6 +1676,16 @@ impl ColumnValue<'_> {
             ColumnValue::Level(l) => ColumnValue::Level(*l),
             ColumnValue::Number(n) => ColumnValue::Number(*n),
             ColumnValue::Thread(t) => ColumnValue::Thread(t),
+        }
+    }
+
+    /// A number, or a time as microseconds, for what reads a column of either
+    /// as numbers: grouping by range, and picking outliers.
+    pub(super) fn as_number(&self) -> Option<f64> {
+        match self {
+            ColumnValue::Number(n) => Some(*n),
+            ColumnValue::Timestamp(t) => Some(t.as_microsecond() as f64),
+            _ => None,
         }
     }
 }

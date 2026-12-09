@@ -51,7 +51,7 @@ fn reset(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
             )));
         }
         [arg] => state_of(arg)?,
-        [_, arg, ..] => return Err(arg.error(format!("Unexpected argument: {arg}"))),
+        [_, arg, ..] => return Err(arg.unexpected()),
     };
 
     match of {

@@ -107,7 +107,7 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
         return equivalence(&mut state.equivalences, first, &a.text, &args[1..]);
     }
     if let Some(extra) = args.get(1) {
-        return Err(extra.error(format!("Unexpected argument: {extra}")));
+        return Err(extra.unexpected());
     }
     match args.first() {
         None => state.columns = State::default().columns,
@@ -176,7 +176,7 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
                 let mut cols: Vec<Column> = Vec::new();
                 for a in args {
                     let Some((name, pos, width)) = column_text(a) else {
-                        return Err(a.error(format!("Unexpected argument: {a}")));
+                        return Err(a.unexpected());
                     };
                     match parse_columns(&session.model, &name, pos, width)? {
                         Named::Column(col) => cols.push(col),
@@ -195,7 +195,7 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
                 state.columns = cols;
             }
             ParsedArgKind::Pair(_) | ParsedArgKind::Path(_) => {
-                return Err(arg.error(format!("Unexpected argument: {arg}")));
+                return Err(arg.unexpected());
             }
         },
     }
@@ -229,7 +229,7 @@ fn equivalence(
             .add_projection(name(s)?)
             .map_err(UserError::Other)?,
         (_, [_, extra, ..]) => {
-            return Err(extra.error(format!("Unexpected argument: {extra}")));
+            return Err(extra.unexpected());
         }
     }
     Ok(())

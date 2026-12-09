@@ -17,7 +17,7 @@ use crate::{
         json::Level,
         model::{Event, Model, SPAN_SEPARATOR, Span, Value, parse_timestamp},
     },
-    session::State,
+    session::{State, tree::is_inside},
 };
 
 /// Whether an event is drawn, and if it is, where the search and highlighted
@@ -466,9 +466,9 @@ fn compare(model: &Model, subject: Subject, op: &Symbol, lhs: &Operand, rhs: &Op
         // everything inside it, and not `a |> bc` beside it, which is what
         // the spans view's window takes it to be.
         Symbol::StartsWith => texts().is_some_and(|(text, sought)| match lhs {
-            Operand::Column(Column::Span, _) => text
-                .strip_prefix(&*sought)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(SPAN_SEPARATOR)),
+            Operand::Column(Column::Span, _) => {
+                text == sought || is_inside(&text, &sought, SPAN_SEPARATOR)
+            }
             _ => text.starts_with(&*sought),
         }),
         Symbol::EndsWith => texts().is_some_and(|(text, sought)| text.ends_with(&*sought)),
@@ -630,14 +630,7 @@ pub(crate) fn outliers(model: &Model, out: &Out, equivalences: &Equivalences) ->
         .filter_map(|e| Some((e, out.column.value(e, model, equivalences)?)))
         .unzip();
     let total = events.len();
-    let numbers: Option<Vec<f64>> = values
-        .iter()
-        .map(|v| match v {
-            ColumnValue::Number(n) => Some(*n),
-            ColumnValue::Timestamp(t) => Some(t.as_nanosecond() as f64),
-            _ => None,
-        })
-        .collect();
+    let numbers: Option<Vec<f64>> = values.iter().map(ColumnValue::as_number).collect();
     let picked = match numbers {
         Some(numbers) => by_deviation(&numbers, out.n.unwrap_or(2.0)),
         None => {
@@ -661,8 +654,8 @@ pub(crate) fn outliers(model: &Model, out: &Out, equivalences: &Equivalences) ->
 
 /// Whether each value is more than `n` standard deviations from the mean.
 fn by_deviation(values: &[f64], n: f64) -> Vec<bool> {
-    // Measured from the first value: a time is around 1e18 nanoseconds, and
-    // summing a thousand of those would lose the milliseconds between them.
+    // Measured from the first value: a time is around 1e15 microseconds, and
+    // summing a thousand of those would lose the microseconds between them.
     let origin = values.first().copied().unwrap_or_default();
     let count = values.len() as f64;
     let mean = values.iter().map(|v| v - origin).sum::<f64>() / count;

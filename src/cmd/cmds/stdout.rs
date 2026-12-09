@@ -38,7 +38,7 @@ fn stdout(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> 
     let pipe = match args.as_slice() {
         [] => None,
         [arg] => Some(pipe(arg)?),
-        [_, arg, ..] => return Err(arg.error(format!("Unexpected argument: {arg}"))),
+        [_, arg, ..] => return Err(arg.unexpected()),
     };
 
     // Said rather than shown as an empty panel, which would read as a command

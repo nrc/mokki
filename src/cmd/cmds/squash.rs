@@ -79,7 +79,7 @@ fn squash(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> 
             };
             by_prefix(arg, text, &KINDS, "`spans` or `events`")?
         }
-        [_, extra, ..] => return Err(extra.error(format!("Unexpected argument: {extra}"))),
+        [_, extra, ..] => return Err(extra.unexpected()),
     };
     Ok(())
 }

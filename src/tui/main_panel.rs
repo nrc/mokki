@@ -98,14 +98,7 @@ impl Tui {
                     })
                     .collect();
                 let widths = self.laid_out((layout, false), || {
-                    let mut widths: Vec<usize> = Vec::new();
-                    for (_, table) in groups {
-                        widths.resize(widths.len().max(table.widths.len()), 0);
-                        for (width, &w) in widths.iter_mut().zip(&table.widths) {
-                            *width = (*width).max(w);
-                        }
-                    }
-                    widths
+                    display::widest(groups.iter().flat_map(|(_, table)| &table.rows))
                 });
                 self.draw_table(frame, area, &content.headers, &widths, &lines)
             }

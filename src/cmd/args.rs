@@ -257,6 +257,11 @@ impl ParsedArg {
             None => UserError::Other(message),
         }
     }
+
+    /// The error for an argument a command has no place for.
+    pub(crate) fn unexpected(&self) -> UserError {
+        self.error(format!("Unexpected argument: {self}"))
+    }
 }
 
 /// Tests look at the atoms of a line wherever they are in it.

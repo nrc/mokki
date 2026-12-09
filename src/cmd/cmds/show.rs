@@ -44,7 +44,7 @@ fn show(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let of = match args.as_slice() {
         [] => StateOf::All,
         [arg] => state_of(arg)?,
-        [_, arg, ..] => return Err(arg.error(format!("Unexpected argument: {arg}"))),
+        [_, arg, ..] => return Err(arg.unexpected()),
     };
 
     let status = &mut session.view_state.status;

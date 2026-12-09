@@ -5,7 +5,7 @@ use crate::{
     cmd::{
         Column,
         args::{ParsedArg, ParsedArgKind, Symbol, shown},
-        cmds::{typed, typed_target},
+        cmds::{id_label, typed, typed_target},
         filter_line,
         predicate::{Atom, Predicate},
     },
@@ -15,7 +15,7 @@ use crate::{
     },
     session::{
         Completion, History, Session, State, View,
-        tree::{TreeSidebar, TreeSource, and_above, with_ancestors},
+        tree::{self, TreeSidebar, TreeSource, and_above, with_ancestors},
     },
 };
 
@@ -128,13 +128,10 @@ pub(super) fn open(
 ) -> Result<(), UserError> {
     let prefix = match args.first() {
         None => None,
-        Some(arg) => Some(
-            axis.prefix(arg)
-                .ok_or_else(|| arg.error(format!("Unexpected argument: {arg}")))?,
-        ),
+        Some(arg) => Some(axis.prefix(arg).ok_or_else(|| arg.unexpected())?),
     };
     if let Some(a) = args.get(1) {
-        return Err(a.error(format!("Unexpected argument: {a}")));
+        return Err(a.unexpected());
     }
 
     session
@@ -306,17 +303,10 @@ impl TreeSource for ColumnTree {
 /// the id in bold in brackets after it where it is drawn with its number -- as
 /// `fields by event` draws the id of a group.
 fn label(id: &str, name: &str) -> (String, Range<usize>) {
-    let id_is_prefix = id == id_prefix(name);
     // Written out a character at a time, so the id written out is the start
     // of the name written out -- and a newline in either is not a second
     // line of the side bar.
-    let (id, name) = (shown(id), shown(name));
-    if id_is_prefix {
-        return (name, 0..id.chars().count());
-    }
-    let at = name.chars().count() + 2;
-    let bold = at..at + id.chars().count();
-    (format!("{name} [{id}]"), bold)
+    id_label(shown(name), shown(id), id == id_prefix(name))
 }
 
 /// `column == "name"`, `"name" == column` or `column >>> "name"`: the value it
@@ -365,14 +355,8 @@ fn value_is(axis: &Axis, model: &Model, op: Symbol, value: &str) -> Predicate {
 }
 
 /// Whether `path` is inside `parent`, however deep; never, in a flat list.
-///
-/// A level at a time rather than by the text: `app::dbx` starts with
-/// `app::db` and is not inside it.
 fn is_inside(path: &str, parent: &str, separator: Option<&str>) -> bool {
-    separator.is_some_and(|separator| {
-        path.strip_prefix(parent)
-            .is_some_and(|rest| rest.starts_with(separator))
-    })
+    separator.is_some_and(|separator| tree::is_inside(path, parent, separator))
 }
 
 /// The filter with `value` put into it, or taken out of it if it is there
