@@ -7,7 +7,7 @@ or from a command's output as it runs.
 ## Commands
 
 ```
-cargo test                       # about 1050 tests
+cargo test                       # about 1180 tests
 cargo clippy --all-targets
 cargo +nightly fmt
 cargo run -- -f a.log b.log      # read files
@@ -152,9 +152,6 @@ The line is read, parsed, dispatched and drawn: `filter`, `search`, `highlight`,
 table in `ViewMode::Grouped`: a table per group of events sharing a value, or a range of
 values, for each column grouped by. `squash` (`State::squash`) folds adjacent rows which are
 alike into one row starting `[n] `.
-
-`cargo build` prints two `unexpected cfg` warnings, which come from the `errare` derive
-rather than from this crate.
 
 Some of `Model` is built but not yet read outside its tests -- the directory tree,
 `by_thread`, and the event lists of files. These are for parts not yet reached.
