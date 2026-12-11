@@ -822,7 +822,6 @@ mod tests {
         assert_eq!(
             finished(&model, "gr("),
             [
-                "group(bare) ",
                 "group(foo.1) ",
                 "group(foo.2) ",
                 "group(load) ",

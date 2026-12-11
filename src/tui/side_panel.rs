@@ -9,7 +9,7 @@ use ratatui::widgets::Paragraph;
 
 use super::events::Focus;
 use super::screen::{panel_block, panel_title};
-use super::wrap::{Fitted, kept, truncate, wrap_lines};
+use super::wrap::{Fitted, broken_lines, kept, truncate, wrap_lines};
 use super::{SideBar, Tui, centred, scrolled, styled_line};
 use crate::session::{Scroll, Selection, SidebarOverflow};
 
@@ -25,39 +25,48 @@ impl Tui {
         // `inner`, so that width is the columns the text really gets.
         let block = panel_block().title(panel_title(&side_bar.title, self.focus == Focus::Side));
         let inner = block.inner(area);
-        let (text, bold) = match side_bar.overflow {
-            SidebarOverflow::Wrap { indent } => {
-                let fitted = wrap_lines(&side_bar.text, inner.width, indent);
-                let bold = wrapped_bold(&fitted, &side_bar.bold);
-                let lines: Vec<String> = fitted.into_iter().map(|f| f.text).collect();
-                (lines.join("\n"), bold)
+        let fitted = match side_bar.overflow {
+            SidebarOverflow::Wrap { indent } => wrap_lines(&side_bar.text, inner.width, indent),
+            SidebarOverflow::Truncate => {
+                broken_lines(&side_bar.text, inner.width, &side_bar.breaks)
             }
+        };
+        let rows: Vec<&str> = fitted.iter().map(|f| f.text.as_str()).collect();
+        let rows = rows.join("\n");
+        let bold = wrapped_bold(&fitted, &side_bar.bold);
+        let (text, bold) = match side_bar.overflow {
+            SidebarOverflow::Wrap { .. } => (rows, bold),
             SidebarOverflow::Truncate => (
-                truncate(&side_bar.text, inner.width),
-                truncated_bold(&side_bar.text, inner.width, &side_bar.bold),
+                truncate(&rows, inner.width),
+                truncated_bold(&rows, inner.width, &bold),
             ),
         };
+        let marked: Vec<usize> = fitted
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| side_bar.marked.contains(&f.line))
+            .map(|(row, _)| row)
+            .collect();
         let lines = text.lines().count();
         self.side_extent.set((lines, inner.height));
 
         // Clamped again here, and not only where the keys move it: the
         // side bar can be replaced by a shorter one while the scroll stays
         // where it was, which would otherwise leave the panel empty.
-        let selection = self.sidebar_selection.borrow();
-        let offset = match selection.as_ref() {
+        let selection = self
+            .sidebar_selection
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |s| fitted_selection(&fitted, s));
+        let offset = match selection.first() {
             Some(selection) => centred(selection.line, inner.height, lines),
             None => self.side_offset(side_bar.tails, lines, inner.height),
         };
         let offset = u16::try_from(offset).unwrap_or(u16::MAX);
         frame.render_widget(
-            Paragraph::new(highlighted(
-                &text,
-                selection.as_ref(),
-                &side_bar.marked,
-                &bold,
-            ))
-            .block(block)
-            .scroll((offset, 0)),
+            Paragraph::new(highlighted(&text, &selection, &marked, &bold))
+                .block(block)
+                .scroll((offset, 0)),
             area,
         );
     }
@@ -107,7 +116,7 @@ impl Tui {
 /// ever cut from.
 fn highlighted(
     text: &str,
-    selection: Option<&Selection>,
+    selection: &[Selection],
     marked: &[usize],
     bold: &[(usize, Range<usize>)],
 ) -> Vec<Line<'static>> {
@@ -116,7 +125,7 @@ fn highlighted(
     text.lines()
         .enumerate()
         .map(|(i, line)| {
-            let selected = selection.filter(|s| s.line == i);
+            let selected = selection.iter().find(|s| s.line == i);
             let line = match (selected, bold.get(&i)) {
                 (None, None) => Line::raw(line.to_owned()),
                 (selected, bold) => styled_line(
@@ -151,6 +160,35 @@ fn wrapped_bold(fitted: &[Fitted], bold: &[(usize, Range<usize>)]) -> Vec<(usize
     moved
 }
 
+/// The selection, written against the side bar's lines, moved onto the rows
+/// of `fitted` it is drawn on: the one its first column is on, and those after
+/// it which a line broken in the middle of it carries on onto.
+fn fitted_selection(fitted: &[Fitted], selection: &Selection) -> Vec<Selection> {
+    let columns = &selection.columns;
+    let rows: Vec<(usize, &Fitted)> = fitted
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.line == selection.line)
+        .collect();
+    let Some(first) = rows.iter().rposition(|(_, f)| f.start <= columns.start) else {
+        return Vec::new();
+    };
+    rows[first..]
+        .iter()
+        .enumerate()
+        .take_while(|(i, (_, f))| *i == 0 || f.start < columns.end)
+        .map(|(_, &(row, f))| {
+            let end = f.start + f.text.chars().count() - f.indent;
+            let shift = |at: usize| (at + f.indent).saturating_sub(f.start);
+            let from = shift(columns.start.max(f.start));
+            Selection {
+                line: row,
+                columns: from..shift(columns.end.min(end)).max(from),
+            }
+        })
+        .collect()
+}
+
 /// The bold parts of lines, gathered by the line each is on.
 fn by_line(bold: &[(usize, Range<usize>)]) -> HashMap<usize, Vec<Range<usize>>> {
     let mut lines: HashMap<usize, Vec<Range<usize>>> = HashMap::new();
@@ -183,7 +221,7 @@ mod tests {
     use ratatui::style::Modifier;
 
     use super::*;
-    use crate::session::{Key, KeyPress, Session, SidebarController, View};
+    use crate::session::{Breaks, Key, KeyPress, Session, SidebarController, View};
     use crate::tui::test_utils::*;
 
     /// A side bar which tails its text, as the output of a command does, with
@@ -409,12 +447,7 @@ mod tests {
             line: 0,
             columns: 2..6,
         };
-        let lines = highlighted(
-            "abcdefgh\nij",
-            Some(&selection),
-            &[],
-            &[(0, 0..4), (1, 1..9)],
-        );
+        let lines = highlighted("abcdefgh\nij", &[selection], &[], &[(0, 0..4), (1, 1..9)]);
         assert_eq!(
             styled(&lines[0]),
             (
@@ -444,7 +477,7 @@ mod tests {
             line: 1,
             columns: 0..1,
         };
-        let lines = highlighted("a\nb\nc", Some(&selection), &[1, 2], &[]);
+        let lines = highlighted("a\nb\nc", &[selection], &[1, 2], &[]);
         assert!(!lines[0].style.add_modifier.contains(Modifier::BOLD));
         assert!(lines[1].style.add_modifier.contains(Modifier::BOLD));
         assert!(lines[2].style.add_modifier.contains(Modifier::BOLD));
@@ -489,6 +522,53 @@ mod tests {
         let wrapped = side_panel(&tui, 100, 18);
         assert_eq!(wrapped[0], "   1 > filter level == info");
         assert_eq!(wrapped[1], "  and more");
+    }
+    #[test]
+    fn a_list_line_with_breaks_is_broken_at_them_and_the_selection_follows() {
+        // The selection is written against the side bar's lines, so once a
+        // line is broken in two, the ones under it are drawn a row further
+        // down than they are numbered.
+        let tui = tui();
+        tui.shown.borrow_mut().side_bar = Some(SideBar {
+            title: "list".to_owned(),
+            text: "one\n├─ aaaaaaaa, bbbbbbbb, cccccccc, dddddddd\ntwo".to_owned(),
+            overflow: SidebarOverflow::Truncate,
+            marked: Vec::new(),
+            bold: Vec::new(),
+            breaks: vec![Breaks {
+                line: 1,
+                at: vec![13, 23, 33],
+                prefix: "│  ".to_owned(),
+            }],
+            tails: false,
+        });
+        let select = |line, columns| {
+            tui.set_sidebar_selection(Some(Selection { line, columns }));
+        };
+
+        // A screen 100 wide leaves the side panel's text 29 columns.
+        select(1, 3..11);
+        assert_eq!(
+            side_panel(&tui, 100, 18),
+            [
+                "one",
+                "├─ aaaaaaaa, bbbbbbbb,",
+                "│  cccccccc, dddddddd",
+                "two"
+            ]
+        );
+        assert_eq!(selected(&tui, 100, 18), "aaaaaaaa");
+        select(1, 23..31);
+        assert_eq!(selected(&tui, 100, 18), "cccccccc");
+        // The whole line, on both rows it is drawn on, without the space it
+        // was broken at.
+        select(1, 3..43);
+        assert_eq!(
+            selected(&tui, 100, 18),
+            "aaaaaaaa, bbbbbbbb,cccccccc, dddddddd"
+        );
+        select(2, 0..3);
+        assert_eq!(selected(&tui, 100, 18), "two");
     }
     #[test]
     fn the_next_side_bar_starts_at_the_top_of_its_own_text() {
@@ -598,6 +678,7 @@ mod tests {
                 overflow: SidebarOverflow::WRAP,
                 marked: Vec::new(),
                 bold: Vec::new(),
+                breaks: Vec::new(),
                 tails: false,
             })
         );

@@ -44,7 +44,7 @@ mod view;
 
 pub use history::History;
 pub use view::{
-    Key, KeyPress, Scroll, Selection, SidebarOverflow, Status, View, ViewState, ViewWaker,
+    Breaks, Key, KeyPress, Scroll, Selection, SidebarOverflow, Status, View, ViewState, ViewWaker,
 };
 
 use view::{PersistedViewState, StatusMessage};
@@ -1477,8 +1477,8 @@ pub trait SidebarController: Send {
     /// the selection: the things in a list which are chosen, where the
     /// selection is the one the keys are on.
     ///
-    /// Counted in the lines as written, so it is only for a side bar whose
-    /// lines are cut short rather than wrapped. None by default.
+    /// Counted in the lines as written, and drawn on every row the view
+    /// fits each into. None by default.
     fn marked(&self) -> Vec<usize> {
         Vec::new()
     }
@@ -1489,6 +1489,13 @@ pub trait SidebarController: Send {
     /// Counted in the lines as written, and followed onto whatever lines the
     /// view wraps them into. None by default.
     fn bold(&self) -> Vec<(usize, Range<usize>)> {
+        Vec::new()
+    }
+
+    /// Where lines of [`display`](Self::display) too wide for the panel are
+    /// broken rather than cut short. Only for [`SidebarOverflow::Truncate`],
+    /// and none by default.
+    fn breaks(&self) -> Vec<Breaks> {
         Vec::new()
     }
 

@@ -359,6 +359,21 @@ impl SidebarOverflow {
     };
 }
 
+/// Where a line of a side bar which is cut short ([`SidebarOverflow::Truncate`])
+/// may be broken instead, when it is too wide for the panel: a list entry made
+/// of several items, which must each stay whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Breaks {
+    /// Which line, counted from the start of the text.
+    pub line: usize,
+    /// The columns of the line a continuation may start at, in order. Spaces
+    /// left at the end of the row before are dropped.
+    pub at: Vec<usize>,
+    /// What each continuation starts with, so that it reads as part of the
+    /// line above -- the tree the line hangs from, carried on down.
+    pub prefix: String,
+}
+
 /// The row of a side bar's text which is shown as selected.
 ///
 /// The columns are a range of the line as [`SidebarController::display`] wrote

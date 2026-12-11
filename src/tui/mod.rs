@@ -43,7 +43,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::data::display::{self, DataKind};
 use crate::session::{
-    CurrentSelection, Scroll, Selection, Session, SidebarOverflow, Status, View, ViewState,
+    Breaks, CurrentSelection, Scroll, Selection, Session, SidebarOverflow, Status, View, ViewState,
     ViewWaker,
 };
 
@@ -197,6 +197,7 @@ impl Shown {
                 overflow: side_bar.overflow(),
                 marked: side_bar.marked(),
                 bold: side_bar.bold(),
+                breaks: side_bar.breaks(),
                 tails: side_bar.tails(),
             }),
             input_message: state.input_message.clone(),
@@ -219,6 +220,9 @@ struct SideBar {
     marked: Vec<usize>,
     /// The parts of lines drawn in bold; see [`SidebarController::bold`].
     bold: Vec<(usize, Range<usize>)>,
+    /// Where its lines are broken rather than cut short; see
+    /// [`SidebarController::breaks`].
+    breaks: Vec<Breaks>,
     /// Whether it starts at the end of its text; see
     /// [`SidebarController::tails`].
     tails: bool,
@@ -913,6 +917,11 @@ mod tests {
             // Past the end of the line as well as in it, and no less so
             // once the line is wrapped or cut.
             bold: vec![(0, 2..40), (3, 0..1)],
+            breaks: vec![Breaks {
+                line: 0,
+                at: vec![5, 9],
+                prefix: "| ".to_owned(),
+            }],
             tails: false,
         };
         // Both ways of fitting the text, and the panel pinned to the end of a

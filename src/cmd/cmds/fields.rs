@@ -15,7 +15,7 @@ use crate::{
     data::model::Model,
     input::InputSource,
     session::{
-        Completion, CurrentSelection, History, Key, KeyPress, Scroll, Selection, Session,
+        Breaks, Completion, CurrentSelection, History, Key, KeyPress, Scroll, Selection, Session,
         SidebarController, SidebarOverflow, State, View, joined, tree,
     },
 };
@@ -322,11 +322,6 @@ impl FieldsSidebar {
         let Some(entry) = self.entry(self.place) else {
             return;
         };
-        // A group whose events carry nothing but a message, or whose spans
-        // carry no fields: nothing to toggle.
-        if entry.fields.is_empty() {
-            return;
-        }
         // Toggled against the state on the screen, which is the one a line
         // runs from -- in the middle of a walk through the history too -- and
         // run as a line rather than set directly, so that it is a frame in
@@ -346,7 +341,6 @@ impl FieldsSidebar {
             return;
         };
         let line = match &entry.fields[..] {
-            [] => return,
             [field] => format!("columns {sign}{}", Column::Field(field.clone())),
             fields => {
                 let shown = &session.state.columns;
@@ -443,9 +437,8 @@ impl SidebarController for FieldsSidebar {
     }
 
     /// One field or label to a line, so a long one is cut short rather than
-    /// wrapped into what would read as another -- and so that the selection
-    /// and the marks, which count the lines as written, land where they
-    /// should.
+    /// wrapped into what would read as another -- except a label of several
+    /// names, which is broken between them; see [`Listing::push_group`].
     fn overflow(&self) -> SidebarOverflow {
         SidebarOverflow::Truncate
     }
@@ -455,22 +448,24 @@ impl SidebarController for FieldsSidebar {
         true
     }
 
-    /// Every line of an entry whose fields are all in the filter: a field, or
-    /// a group's label.
+    /// The line of every entry whose fields are all in the filter: a field,
+    /// or a group's label.
     fn marked(&self) -> Vec<usize> {
         self.listing
             .entries
             .iter()
             .flat_map(|entry| std::iter::once(entry).chain(&entry.inside))
-            .filter(|entry| {
-                !entry.fields.is_empty() && entry.fields.iter().all(|f| self.filtered.contains(f))
-            })
-            .flat_map(|entry| entry.lines.clone())
+            .filter(|entry| entry.fields.iter().all(|f| self.filtered.contains(f)))
+            .map(|entry| entry.line)
             .collect()
     }
 
     fn bold(&self) -> Vec<(usize, Range<usize>)> {
         self.listing.bold.clone()
+    }
+
+    fn breaks(&self) -> Vec<Breaks> {
+        self.listing.breaks.clone()
     }
 
     fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View) {
@@ -644,15 +639,20 @@ impl Alias<'_> {
     /// the id, or, when it is numbered, the id and its number in brackets
     /// after the message.
     fn line(&self) -> (String, Range<usize>) {
-        let label = match self.messages[0] {
-            Some(message) => label_line(message),
-            None => NO_MESSAGE.to_owned(),
-        };
+        let label = self.text();
         // The id is letters and digits at the front of the message, which
         // neither cutting it nor writing back its escapes changes.
         match self.number {
             None => id_label(label, self.id.to_owned(), true),
             Some(number) => id_label(label, format!("{}.{number}", self.id), false),
+        }
+    }
+
+    /// The first message, as a label shows it.
+    fn text(&self) -> String {
+        match self.messages[0] {
+            Some(message) => label_line(message),
+            None => NO_MESSAGE.to_owned(),
         }
     }
 }
@@ -669,8 +669,8 @@ const NO_MESSAGE: &str = "<no message>";
 /// events with no message come after every message -- in their label, and as
 /// a group of their own.
 ///
-/// Numbered from every group rather than those a filter leaves, so that a
-/// group's id is the same whatever is being looked for.
+/// Numbered from every group with fields rather than those a filter leaves, so
+/// that a group's id is the same whatever is being looked for.
 fn groups(model: &Model) -> Vec<Group<'_>> {
     let mut groups: Vec<(Vec<Option<&str>>, &[String])> = Vec::new();
     // Where each set of fields is in `groups`, so a model with a kind for
@@ -704,10 +704,17 @@ fn groups(model: &Model) -> Vec<Group<'_>> {
     number(
         groups
             .iter_mut()
+            .filter(|group| has_fields(group.fields.iter().map(String::as_str)))
             .flat_map(|group| &mut group.aliases)
             .collect(),
     );
     groups
+}
+
+/// Whether a group carrying `fields` has any to pick. One with none takes no
+/// id, and is listed only for the groups inside it to hang from.
+fn has_fields<'a>(fields: impl IntoIterator<Item = &'a str>) -> bool {
+    holding(fields, "").next().is_some()
 }
 
 /// The aliases of a group whose messages, or names, are `messages`: one for
@@ -853,6 +860,7 @@ pub(super) fn group_fields<'a>(model: &'a Model, id: &str) -> Result<Vec<&'a str
 pub(super) fn group_ids(model: &Model) -> Vec<String> {
     groups(model)
         .iter()
+        .filter(|group| has_fields(group.fields.iter().map(String::as_str)))
         .flat_map(|group| &group.aliases)
         .map(|alias| match alias.number {
             Some(number) => format!("{}.{number}", alias.id),
@@ -867,6 +875,7 @@ pub(super) fn group_ids(model: &Model) -> Vec<String> {
 struct Listing {
     lines: Vec<String>,
     bold: Vec<(usize, Range<usize>)>,
+    breaks: Vec<Breaks>,
     entries: Vec<Pickable>,
 }
 
@@ -880,12 +889,9 @@ struct Pickable {
     /// or by span, the fields of a group and of each group it is inside, a
     /// level to a string.
     key: Vec<String>,
-    /// The line the selection is drawn on, and the columns of it.
+    /// The line it is drawn on, and the columns of it the selection covers.
     line: usize,
     columns: Range<usize>,
-    /// Every line it is drawn on, which are marked while it is in the filter:
-    /// a group's label can take several.
-    lines: Range<usize>,
     /// What picking it toggles in the filter: a field, or all of a group's.
     fields: Vec<String>,
     /// By event or by span, the fields listed under a group, which right moves
@@ -900,7 +906,6 @@ impl Pickable {
             key: vec![name.to_owned()],
             line,
             columns: indent..indent + shown(name).chars().count(),
-            lines: line..line + 1,
             fields: vec![name.to_owned()],
             inside: Vec::new(),
         }
@@ -909,9 +914,10 @@ impl Pickable {
 
 impl Listing {
     /// Draw a group, picked by `key` and toggling `fields`: a label of its
-    /// `aliases`, a line each, and the `listed` fields under it. `fronts` is
-    /// what goes in front of the label's first line, in front of the rest of
-    /// it, and in front of each field.
+    /// `aliases`, on one line which may be broken between them, and the
+    /// `listed` fields under it. `fronts` is what goes in front of the label,
+    /// in front of where it is broken, and in front of each field. A group
+    /// with no fields is drawn with no ids, and cannot be picked.
     fn push_group<'a>(
         &mut self,
         fields: impl Iterator<Item = &'a str>,
@@ -920,25 +926,33 @@ impl Listing {
         (first, rest, indent): (&str, &str, &str),
         key: Vec<String>,
     ) {
-        let label = self.lines.len();
-        let mut columns = 0..0;
+        let fields: Vec<String> = fields.map(str::to_owned).collect();
+        let line = self.lines.len();
+        let mut label = first.to_owned();
+        let mut at = Vec::new();
         for (i, alias) in aliases.iter().enumerate() {
-            let (line, bold) = alias.line();
-            let front = if i == 0 { first } else { rest };
-            let at = front.chars().count();
-            if i == 0 {
-                columns = at..at + line.chars().count();
+            if i > 0 {
+                label.push_str(", ");
+                at.push(label.chars().count());
             }
-            self.bold
-                .push((self.lines.len(), at + bold.start..at + bold.end));
-            self.lines.push(format!("{front}{line}"));
-            // The rest of the messages with this id say nothing the id does
-            // not, however much else they differ by.
-            if alias.messages.len() > 1 {
-                self.lines.push(format!("{indent}..."));
+            if fields.is_empty() {
+                label.push_str(&alias.text());
+                continue;
             }
+            let (text, bold) = alias.line();
+            let start = label.chars().count();
+            self.bold.push((line, start + bold.start..start + bold.end));
+            label.push_str(&text);
         }
-        let labels = label..self.lines.len();
+        let columns = first.chars().count()..label.chars().count();
+        self.lines.push(label);
+        if !at.is_empty() {
+            self.breaks.push(Breaks {
+                line,
+                at,
+                prefix: rest.to_owned(),
+            });
+        }
 
         let inside = listed
             .iter()
@@ -948,14 +962,15 @@ impl Listing {
                 pickable
             })
             .collect();
-        self.entries.push(Pickable {
-            key,
-            line: label,
-            columns,
-            lines: labels,
-            fields: fields.map(str::to_owned).collect(),
-            inside,
-        });
+        if !fields.is_empty() {
+            self.entries.push(Pickable {
+                key,
+                line,
+                columns,
+                fields,
+                inside,
+            });
+        }
     }
 }
 
@@ -1001,18 +1016,17 @@ fn flat(model: &Model, filter: &Filter) -> Listing {
 }
 
 /// The listing of `fields by event`: for each group `filter` leaves, a label
-/// of the group's messages, one to a line, and the fields under it.
+/// of the group's messages, and the fields under it.
 ///
-/// A group is left out when none of its fields hold a filter of text and its
-/// label does not either; when its label does, all its fields are listed.
-/// Picking a group picks all its fields, whether or not the filter lists them.
+/// A group is left out when it has no fields, or none of them hold a filter of
+/// text and its label does not either; when its label does, all its fields
+/// are listed. Picking a group picks all its fields, whether or not the filter
+/// lists them.
 fn grouped<'a>(groups: impl IntoIterator<Item = Group<'a>>, filter: &Filter) -> Listing {
     let mut listing = Listing::default();
     for group in groups {
-        // A group whose events carry nothing but a message has no fields to
-        // list, but is still listed when it is looked for, by its label.
         let names = group.fields.iter().map(String::as_str);
-        let Some(fields) = kept(names, &group.aliases, filter) else {
+        let Some(fields) = kept(names, &group.aliases, filter).filter(|f| !f.is_empty()) else {
             continue;
         };
 
@@ -1103,18 +1117,21 @@ fn gather<'a>(
         .collect()
 }
 
-/// Every alias of every group in the tree, in the order the tree is listed in.
+/// Every alias of every group with fields in the tree, in the order the tree
+/// is listed in.
 fn every_alias<'b, 'a>(groups: &'b mut [SpanGroup<'a>]) -> Vec<&'b mut Alias<'a>> {
     let mut aliases = Vec::new();
     for group in groups {
-        aliases.extend(&mut group.aliases);
+        if has_fields(group.fields.iter().copied()) {
+            aliases.extend(&mut group.aliases);
+        }
         aliases.extend(every_alias(&mut group.children));
     }
     aliases
 }
 
 /// The listing of `fields by span`: each group the filter leaves, drawn in a
-/// tree with a label of its spans' names, one to a line, and its fields under
+/// tree with a label of its spans' names, and its fields under
 /// it.
 ///
 /// A group is left out as [`grouped`] leaves one out, except that the groups
@@ -1183,9 +1200,10 @@ fn alone<'a>(aliases: &[Alias<'a>], message: Option<&'a str>) -> Vec<Alias<'a>> 
 }
 
 /// The fields of `group` the filter lists, if it lists the group for its own
-/// sake rather than only for the groups inside it to hang from; see [`kept`].
+/// sake rather than only for the groups inside it to hang from, which a group
+/// with no fields is only ever listed for; see [`kept`].
 fn span_kept<'a>(group: &SpanGroup<'a>, filter: &Filter) -> Option<Vec<&'a str>> {
-    kept(group.fields.iter().copied(), &group.aliases, filter)
+    kept(group.fields.iter().copied(), &group.aliases, filter).filter(|f| !f.is_empty())
 }
 
 /// A group the filter lists, or lists a group inside: the fields it lists for
@@ -1324,8 +1342,8 @@ mod tests {
             listed(model(), "message").1,
             "No fields containing `message`."
         );
-        // Events which carry nothing else still make a group, with only its
-        // label to show.
+        // Events which carry nothing else make no group: there would be
+        // nothing in it to pick.
         let model = || {
             Model::from_lines([
                 r#"{"level":"INFO","fields":{"message":"bare"}}"#,
@@ -1333,9 +1351,11 @@ mod tests {
             ])
         };
         assert_eq!(listed(model(), "").1, "count");
-        assert_eq!(listed(model(), "by event").1, "bare\ncounted\n  count");
-        assert_eq!(listed(model(), "by event bar").1, "bare");
-        assert_eq!(listed(model(), "by event bare.0").1, "bare");
+        assert_eq!(listed(model(), "by event").1, "counted\n  count");
+        assert_eq!(
+            listed(model(), "by event bar").1,
+            "No fields or messages containing `bar`."
+        );
     }
 
     #[test]
@@ -1415,7 +1435,7 @@ mod tests {
             listed(kinds(), "by event"),
             (
                 "Fields by event".to_owned(),
-                "a [a.1]\nb\n  count\n  route\na [a.2]\n<no message> [.1]\n  elapsed_ms\n<no message> [.2]\n  count"
+                "a [a.1], b\n  count\n  route\na [a.2], <no message> [.1]\n  elapsed_ms\n<no message> [.2]\n  count"
                     .to_owned()
             )
         );
@@ -1473,7 +1493,7 @@ mod tests {
         // of the numbers; `food` is one group's alone, and left as it is.
         assert_eq!(
             listed(ids(), "by event").1,
-            "[tag] z [.1]\nfoo two [foo.1]\n  y\nfoo one [foo.2]\nfoodies\n  x\n<no message> [.2]\n  z"
+            "[tag] z [.1], foo two [foo.1]\n  y\nfoo one [foo.2], foodies\n  x\n<no message> [.2]\n  z"
         );
         // A numbered id is bold in the brackets, number and all, and not in
         // the message; one with no number is bold where the message starts.
@@ -1489,11 +1509,11 @@ mod tests {
         // are gathered by id, not by being next to each other.
         let model = Model::from_lines(
             ["foo", "foob", "foo~"]
-                .map(|m| format!(r#"{{"level":"INFO","fields":{{"message":"{m}"}}}}"#))
+                .map(|m| format!(r#"{{"level":"INFO","fields":{{"message":"{m}","x":1}}}}"#))
                 .iter()
                 .map(String::as_str),
         );
-        assert_eq!(listed(model, "by event").1, "foo\n  ...\nfoob");
+        assert_eq!(listed(model, "by event").1, "foo, foob\n  x");
     }
 
     #[test]
@@ -1502,18 +1522,18 @@ mod tests {
         assert_eq!(listed(ids(), "by event foo.1").0, "Fields of `foo.1`");
         assert_eq!(
             groups("by event foo.1"),
-            "[tag] z [.1]\nfoo two [foo.1]\n  y"
+            "[tag] z [.1], foo two [foo.1]\n  y"
         );
         assert_eq!(groups(".2 by event"), "<no message> [.2]\n  z");
         // Naught is every group with the id, numbered or not.
         assert_eq!(
             groups("by event foo.0"),
-            "[tag] z [.1]\nfoo two [foo.1]\n  y\nfoo one [foo.2]\nfoodies\n  x"
+            "[tag] z [.1], foo two [foo.1]\n  y\nfoo one [foo.2], foodies\n  x"
         );
-        assert_eq!(groups("by event food.0"), "foo one [foo.2]\nfoodies\n  x");
+        assert_eq!(groups("by event food.0"), "foo one [foo.2], foodies\n  x");
         assert_eq!(
             groups("by event .0"),
-            "[tag] z [.1]\nfoo two [foo.1]\n  y\n<no message> [.2]\n  z"
+            "[tag] z [.1], foo two [foo.1]\n  y\n<no message> [.2]\n  z"
         );
         // An id which is not numbered has no group numbered one.
         assert_eq!(
@@ -1561,12 +1581,12 @@ mod tests {
     fn a_group_whose_label_holds_the_filter_is_listed_with_all_its_fields() {
         assert_eq!(
             listed(ids(), "by event one").1,
-            "foo one [foo.2]\nfoodies\n  x"
+            "foo one [foo.2], foodies\n  x"
         );
         // One group by its label, and one by a field.
         assert_eq!(
             listed(ids(), "by event z").1,
-            "[tag] z [.1]\nfoo two [foo.1]\n  y\n<no message> [.2]\n  z"
+            "[tag] z [.1], foo two [foo.1]\n  y\n<no message> [.2]\n  z"
         );
         // What the label shows, not the whole message.
         let model = Model::from_lines([
@@ -1584,24 +1604,24 @@ mod tests {
         const EXACT: &str = "exactly twenty-four char";
         const LONGER: &str = "a message with values: 1234";
         let model = Model::from_lines([
-            format!(r#"{{"level":"INFO","fields":{{"message":"{EXACT}"}}}}"#).as_str(),
-            &format!(r#"{{"level":"INFO","fields":{{"message":"{LONGER}"}}}}"#),
+            format!(r#"{{"level":"INFO","fields":{{"message":"{EXACT}","x":1}}}}"#).as_str(),
+            &format!(r#"{{"level":"INFO","fields":{{"message":"{LONGER}","x":1}}}}"#),
         ]);
         assert_eq!(EXACT.chars().count(), 24);
         assert_eq!(
             listed(model, "by event").1,
-            "a message with values: 1...\nexactly twenty-four char"
+            "a message with values: 1..., exactly twenty-four char\n  x"
         );
         // Counted in characters, so a message is never cut in the middle of
         // one.
         let wide = "é".repeat(30);
-        let model =
-            Model::from_lines([
-                format!(r#"{{"level":"INFO","fields":{{"message":"{wide}"}}}}"#).as_str(),
-            ]);
+        let model = Model::from_lines([format!(
+            r#"{{"level":"INFO","fields":{{"message":"{wide}","x":1}}}}"#
+        )
+        .as_str()]);
         assert_eq!(
             listed(model, "by event").1,
-            format!("{}...", "é".repeat(24))
+            format!("{}...\n  x", "é".repeat(24))
         );
     }
 
@@ -1615,13 +1635,13 @@ mod tests {
                 "handling request with id 1",
                 "handling request with id 2",
             ]
-            .map(|m| format!(r#"{{"level":"INFO","fields":{{"message":"{m}"}}}}"#))
+            .map(|m| format!(r#"{{"level":"INFO","fields":{{"message":"{m}","x":1}}}}"#))
             .iter()
             .map(String::as_str),
         );
         assert_eq!(
             listed(model, "by event").1,
-            "handling request with id...\n  ...\nrequest handled"
+            "handling request with id..., request handled\n  x"
         );
     }
 
@@ -1703,7 +1723,7 @@ mod tests {
             listed(kinds(), "by event ro"),
             (
                 "Fields by event >> `ro`".to_owned(),
-                "a [a.1]\nb\n  route".to_owned()
+                "a [a.1], b\n  route".to_owned()
             )
         );
         assert_eq!(
@@ -1749,8 +1769,8 @@ mod tests {
     fn a_label_shows_a_message_with_its_escapes_written_back() {
         // A newline in a message would put a line in the panel which is
         // neither a label nor a field.
-        let model = Model::from_lines([r#"{"level":"INFO","fields":{"message":"a\nb"}}"#]);
-        assert_eq!(listed(model, "by event").1, "a\\nb");
+        let model = Model::from_lines([r#"{"level":"INFO","fields":{"message":"a\nb","x":1}}"#]);
+        assert_eq!(listed(model, "by event").1, "a\\nb\n  x");
     }
 
     #[test]
@@ -1995,11 +2015,11 @@ mod tests {
         let (mut session, view) = opened(grouped_model(), "fields by event");
         assert_eq!(
             session.sidebar_text(),
-            "bare\nfoo one [foo.1]\n  x\nfoo two [foo.2]\n  a\n  y\nload ok\n  path\n  size\n<no message> [.1]\n  z"
+            "foo one [foo.1]\n  x\nfoo two [foo.2]\n  a\n  y\nload ok\n  path\n  size\n<no message> [.1]\n  z"
         );
         // A group is selected by the whole of its label.
-        assert_eq!(selected(&session, &view), "bare");
-        press(&mut session, &view, &[Key::Down, Key::Down]);
+        assert_eq!(selected(&session, &view), "foo one [foo.1]");
+        press(&mut session, &view, &[Key::Down]);
         assert_eq!(selected(&session, &view), "foo two [foo.2]");
         press(&mut session, &view, &[Key::Down, Key::Down, Key::Down]);
         assert_eq!(selected(&session, &view), "<no message> [.1]");
@@ -2010,7 +2030,7 @@ mod tests {
     #[test]
     fn right_goes_into_a_group_whose_fields_up_and_down_go_round_until_left() {
         let (mut session, view) = opened(grouped_model(), "fields by event");
-        press(&mut session, &view, &[Key::Down, Key::Down, Key::Right]);
+        press(&mut session, &view, &[Key::Down, Key::Right]);
         // The name, not the indent in front of it.
         assert_eq!(selected(&session, &view), "a");
         // Round, rather than out of the group or into the next.
@@ -2038,8 +2058,8 @@ mod tests {
         press(&mut session, &view, &[Key::End]);
         assert_eq!(selected(&session, &view), "<no message> [.1]");
         press(&mut session, &view, &[Key::Home, Key::PageDown]);
-        assert_eq!(selected(&session, &view), "foo one [foo.1]");
-        press(&mut session, &view, &[Key::Down, Key::Right, Key::End]);
+        assert_eq!(selected(&session, &view), "foo two [foo.2]");
+        press(&mut session, &view, &[Key::Right, Key::End]);
         assert_eq!(selected(&session, &view), "y");
         press(&mut session, &view, &[Key::PageDown]);
         assert_eq!(selected(&session, &view), "y");
@@ -2050,19 +2070,9 @@ mod tests {
     }
 
     #[test]
-    fn a_group_with_no_fields_has_nothing_to_go_into_or_pick() {
-        // Its events carry nothing but a message.
-        let (mut session, view) = opened(grouped_model(), "fields by event");
-        press(&mut session, &view, &[Key::Right]);
-        assert_eq!(selected(&session, &view), "bare");
-        press(&mut session, &view, &[Key::Enter]);
-        assert_eq!(session.state.filter, None);
-    }
-
-    #[test]
     fn a_field_inside_a_group_is_picked_on_its_own() {
         let (mut session, view) = opened(grouped_model(), "fields by event");
-        press(&mut session, &view, &[Key::Down, Key::Down, Key::Right]);
+        press(&mut session, &view, &[Key::Down, Key::Right]);
         press(&mut session, &view, &[Key::Enter]);
         assert_eq!(filter(&session), "field(a)");
         // The group is marked only once all of it is in.
@@ -2074,7 +2084,7 @@ mod tests {
     #[test]
     fn picking_a_group_toggles_all_its_fields() {
         let (mut session, view) = opened(grouped_model(), "fields by event");
-        press(&mut session, &view, &[Key::Down, Key::Down, Key::Enter]);
+        press(&mut session, &view, &[Key::Down, Key::Enter]);
         assert_eq!(filter(&session), "field(a) | field(y)");
         assert_eq!(marked(&session), ["foo two [foo.2]", "  a", "  y"]);
         press(&mut session, &view, &[Key::Enter]);
@@ -2193,8 +2203,7 @@ mod tests {
 
     /// What `fields by span` draws for [`spans`].
     const SPANS: &[&str] = &[
-        "boot",
-        "startup",
+        "boot, startup",
         "└─ db [db.1]",
         "      sql",
         "request [requ.1]",
@@ -2219,10 +2228,7 @@ mod tests {
 
     #[test]
     fn by_event_lists_none_of_the_fields_only_spans_carry() {
-        assert_eq!(
-            listed(spans(), "by event").1,
-            "m [m.1]\n  count\nm [m.2]\nn\n  route"
-        );
+        assert_eq!(listed(spans(), "by event").1, "m\n  count\nn\n  route");
     }
 
     #[test]
@@ -2241,9 +2247,7 @@ mod tests {
         // `db` inside `boot` shares its id with the one inside `handler`.
         assert_eq!(
             bold(spans(), "by span"),
-            [
-                "boot", "star", "db.1", "requ.1", "hand.1", "db.2", "requ.2", "hand.2"
-            ]
+            ["db.1", "requ.1", "hand.1", "db.2", "requ.2", "hand.2"]
         );
     }
 
@@ -2252,11 +2256,56 @@ mod tests {
         // With the line down to the groups inside it carried on past them.
         let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"spans":[{"name":"fetch_a","url":"/"}]}"#,
-            r#"{"level":"INFO","fields":{},"spans":[{"name":"fetch_b","url":"/"},{"name":"parse"}]}"#,
+            r#"{"level":"INFO","fields":{},"spans":[{"name":"fetch_b","url":"/"},{"name":"parse","n":1}]}"#,
         ]);
         assert_eq!(
             listed(model, "by span").1,
-            "fetch_a\n│  ...\n│  url\n└─ parse"
+            "fetch_a\n│  url\n└─ parse\n      n"
+        );
+    }
+
+    #[test]
+    fn by_span_a_group_with_no_fields_is_drawn_without_an_id() {
+        // Nor numbered among those with one: the `req` inside is the only
+        // `req` there is to pick.
+        let model = || {
+            Model::from_lines([
+                r#"{"level":"INFO","fields":{},"spans":[{"name":"req"},{"name":"req","x":1}]}"#,
+            ])
+        };
+        assert_eq!(listed(model(), "by span").1, "req\n└─ req\n      x");
+        assert_eq!(bold(model(), "by span"), ["req"]);
+    }
+
+    #[test]
+    fn a_label_of_several_names_may_be_broken_between_them() {
+        // Broken, the label carries on under the tree it hangs from, so the
+        // continuation reads as part of it and not as a group of its own.
+        let line = |spans: &str| {
+            format!(r#"{{"level":"INFO","fields":{{}},"spans":[{{"name":"root"}},{spans}]}}"#)
+        };
+        let lines = [
+            line(r#"{"name":"a_one","y":1}"#),
+            line(r#"{"name":"b_two","y":1}"#),
+            line(r#"{"name":"c","x":1}"#),
+        ];
+        let model = Model::from_lines(lines.iter().map(String::as_str));
+        let sidebar = run(model, "by span")
+            .expect("`fields` ran")
+            .view_state
+            .side_bar
+            .expect("`fields` shows a side bar");
+        assert_eq!(
+            sidebar.display(),
+            "root\n├─ a_one, b_two\n│     y\n└─ c\n      x"
+        );
+        assert_eq!(
+            sidebar.breaks(),
+            [Breaks {
+                line: 1,
+                at: vec![10],
+                prefix: "│  ".to_owned(),
+            }]
         );
     }
 
@@ -2297,8 +2346,7 @@ mod tests {
             (
                 "Fields by span >> `sq`".to_owned(),
                 [
-                    "boot",
-                    "startup",
+                    "boot, startup",
                     "└─ db [db.1]",
                     "      sql",
                     "request [requ.1]",
@@ -2315,8 +2363,12 @@ mod tests {
             listed(spans(), "by span hand").1,
             "request [requ.1]\n└─ handler [hand.1]\n      route\nrequest [requ.2]\n└─ handler [hand.2]\n      route"
         );
-        // A group with no fields is still found by its name.
-        assert_eq!(listed(spans(), "by span star").1, "boot\nstartup");
+        // A group with no fields is not found by its name: it is listed only
+        // for the groups inside it.
+        assert_eq!(
+            listed(spans(), "by span star").1,
+            "No fields or spans containing `star`."
+        );
         assert_eq!(
             listed(spans(), "by span nonesuch").1,
             "No fields or spans containing `nonesuch`."
@@ -2367,16 +2419,10 @@ mod tests {
     #[test]
     fn by_span_the_keys_move_from_group_to_group_and_into_their_fields() {
         let (mut session, view) = opened(spans(), "fields by span");
-        // A group is selected by the first line of its label, and not the
-        // tree in front of it.
-        assert_eq!(selected(&session, &view), "boot");
+        // `boot, startup` has no fields, so the keys start on the group
+        // inside it, and up does not reach it.
+        assert_eq!(selected(&session, &view), "db [db.1]");
         press(&mut session, &view, &[Key::Up]);
-        assert_eq!(selected(&session, &view), "boot");
-        // Nothing to go into or pick in a group with no fields.
-        press(&mut session, &view, &[Key::Right, Key::Enter]);
-        assert_eq!(selected(&session, &view), "boot");
-        assert_eq!(session.state.filter, None);
-        press(&mut session, &view, &[Key::Down]);
         assert_eq!(selected(&session, &view), "db [db.1]");
         press(&mut session, &view, &[Key::Right]);
         assert_eq!(selected(&session, &view), "sql");
@@ -2398,7 +2444,7 @@ mod tests {
     #[test]
     fn by_span_picking_a_group_toggles_all_its_fields() {
         let (mut session, view) = opened(spans(), "fields by span");
-        press(&mut session, &view, &[Key::Down, Key::Down, Key::Enter]);
+        press(&mut session, &view, &[Key::Down, Key::Enter]);
         assert_eq!(filter(&session), "field(method) | field(path)");
         assert_eq!(
             marked(&session),
@@ -2518,10 +2564,9 @@ mod tests {
         let (mut session, view) = opened(spans(), "fields by current");
         session.set_sidebar_current(Some(CurrentSelection::Span(SpanId::from_index(1))), &view);
         assert_eq!(session.sidebar_text(), "handler [hand.1]\n   route");
-        // `startup` and `boot` carry no fields, so they are one
-        // group, but only the name of the one selected is shown.
+        // `startup` carries no fields.
         session.set_sidebar_current(Some(CurrentSelection::Span(SpanId::from_index(5))), &view);
-        assert_eq!(session.sidebar_text(), "startup");
+        assert_eq!(session.sidebar_text(), "No fields.");
         // A filter still applies.
         let (mut session, view) = opened(spans(), "fields by current nonesuch");
         session.set_sidebar_current(Some(CurrentSelection::Span(SpanId::from_index(1))), &view);

@@ -6,6 +6,8 @@
 
 use std::mem;
 
+use crate::session::Breaks;
+
 /// The indent on the continuation lines of a wrapped line, so that they read
 /// as part of the line above rather than as another line of their own.
 const INDENT: usize = 2;
@@ -40,7 +42,8 @@ pub(super) struct Fitted {
     /// How many characters into that line the first character after the
     /// indent is.
     pub start: usize,
-    /// How many spaces the line starts with which are not in the text.
+    /// How many characters the line starts with which are not in the text:
+    /// spaces, or the prefix of a [`Breaks`].
     pub indent: usize,
 }
 
@@ -62,6 +65,59 @@ pub(super) fn wrap_lines(text: &str, width: u16, indent: usize) -> Vec<Fitted> {
         }
     }
     lines
+}
+
+/// The lines of `text`, each too wide for `width` broken where `breaks` says
+/// it may be, as few times as will fit it, and every other line as it stands.
+/// A row which still does not fit is left for [`truncate`].
+pub(super) fn broken_lines(text: &str, width: u16, breaks: &[Breaks]) -> Vec<Fitted> {
+    let width = usize::from(width);
+    let mut lines = Vec::new();
+    for (n, line) in text.split('\n').enumerate() {
+        match breaks.iter().find(|b| b.line == n) {
+            Some(breaks) if line.chars().count() > width => {
+                break_line(line, n, width, breaks, &mut lines);
+            }
+            _ => lines.push(Fitted::whole(n, line)),
+        }
+    }
+    lines
+}
+
+/// Break one line, the `n`th, at as few of `breaks` as fit it into `width`.
+fn break_line(line: &str, n: usize, width: usize, breaks: &Breaks, out: &mut Vec<Fitted>) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut start = 0;
+    while start < chars.len() {
+        let front = if start == 0 { "" } else { &breaks.prefix };
+        let room = width.saturating_sub(front.chars().count());
+        let row = |end: usize| -> String {
+            let row: String = chars[start..end].iter().collect();
+            row.trim_end().to_owned()
+        };
+        let mut ends = breaks
+            .at
+            .iter()
+            .copied()
+            .filter(|&at| at > start && at < chars.len())
+            .chain([chars.len()]);
+        // The first part is taken whether or not it fits: there is nowhere
+        // to break it.
+        let mut end = ends.next().unwrap_or(chars.len());
+        for at in ends {
+            if row(at).chars().count() > room {
+                break;
+            }
+            end = at;
+        }
+        out.push(Fitted {
+            text: format!("{front}{}", row(end)),
+            line: n,
+            start,
+            indent: front.chars().count(),
+        });
+        start = end;
+    }
 }
 
 impl Fitted {
@@ -240,6 +296,31 @@ fn words(line: &str) -> impl Iterator<Item = (&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_with_breaks_is_broken_only_at_them_and_as_few_times_as_fit() {
+        let breaks = [Breaks {
+            line: 1,
+            at: vec![5, 10, 15],
+            prefix: "| ".to_owned(),
+        }];
+        let text = "too long but no breaks\naaa, bbb, ccc, ddd";
+        let rows: Vec<String> = broken_lines(text, 11, &breaks)
+            .into_iter()
+            .map(|f| f.text)
+            .collect();
+        // `aaa, bbb,` is the most of it the width holds, the space at its end
+        // dropped; the rest is a continuation, and the line with no breaks is
+        // left whole.
+        assert_eq!(rows, ["too long but no breaks", "aaa, bbb,", "| ccc, ddd"]);
+        // A part wider than the panel on its own is kept whole, for
+        // `truncate` to cut.
+        let rows: Vec<String> = broken_lines(text, 3, &breaks)
+            .into_iter()
+            .map(|f| f.text)
+            .collect();
+        assert_eq!(rows[1..], ["aaa,", "| bbb,", "| ccc,", "| ddd"]);
+    }
 
     #[test]
     fn a_line_which_fits_is_left_as_it_is() {
