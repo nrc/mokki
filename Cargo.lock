@@ -441,14 +441,18 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "errare"
-version = "0.1.0"
+version = "0.0.1-prerelease"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e6148ffba58ebbd41f7e0b9b4c8a8b6b842e7cf017824126242c7a71cd6d4ba"
 dependencies = [
  "errare-derive",
 ]
 
 [[package]]
 name = "errare-derive"
-version = "0.1.0"
+version = "0.0.1-prerelease"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ec295db89a3114bdde7c17b3ccd881dfcddd623854a6c84b83ea070e37dab0b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -886,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "mokki"
-version = "0.1.0"
+version = "0.0.1-prerelease"
 dependencies = [
  "clap",
  "errare",

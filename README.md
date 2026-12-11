@@ -1,8 +1,8 @@
-# Mokki - a tool for processing logs
+# Mökki - a tool for analyzing and comprehending logs
 
 Currently just a TUI, but designed to support multiple frontends. Can run a program and process its stdout, or process log files. Processes the output of [tracing](https://docs.rs/tracing/latest/tracing/) in [JSON format](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/fmt/format/struct.Json.html).
 
-Usage (substitute `cargo run --` for mokki if running using Cargo):
+Usage (substitute `cargo run --` for `mokki` if running using Cargo):
 
 ```
 mokki [OPTIONS] [text]...

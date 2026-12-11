@@ -1,11 +1,14 @@
 [package]
 name = "mokki"
-version = "0.1.0"
+version = "0.0.1-prerelease"
 edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/nrc/mokki"
+description = "A TUI tool for analyzing tracing output"
 
 [dependencies]
 clap = { version = "4.6.6", features = ["derive"] }
-errare = { path = "../errare" }
+errare = { version = "0.0.1-prerelease" }
 jiff = { version = "0.2.35", default-features = false, features = ["std"] }
 notify = "8.2.0"
 ratatui = "0.30.2"
