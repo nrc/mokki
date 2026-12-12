@@ -263,7 +263,7 @@ pub(super) enum Filter<'p> {
     /// by its address, which is the same wherever in the model it is read
     /// from, for as long as the model is borrowed.
     Out(HashSet<*const Event>),
-    /// `<<`, with the two ends of its range.
+    /// `<<` or `>>` with a range, as the two ends of it.
     Within {
         value: Operand<'p>,
         start: Operand<'p>,
@@ -279,7 +279,8 @@ pub(super) enum Operand<'p> {
     /// A literal: the value it compares as, and the text it reads as for
     /// `>>`, `>>>` and `>><`.
     Literal(ColumnValue<'p>, Cow<'p, str>),
-    /// A range anywhere but the right of `<<`, which reads as nothing.
+    /// A range anywhere but the containing side of `>>` or `<<`, which reads
+    /// as nothing.
     Range,
 }
 
@@ -310,18 +311,24 @@ impl<'p> Filter<'p> {
                         Atom::Column(column) => Some(column),
                         _ => None,
                     });
-                    let operand = |atom| Operand::new(atom, column, op, equivalences);
-                    match (op, rhs) {
-                        (Symbol::Within, Atom::Range(range)) => Filter::Within {
-                            value: operand(lhs),
-                            start: operand(&range.start),
-                            end: operand(&range.end),
+                    let operand = |atom, sought| Operand::new(atom, column, sought, equivalences);
+                    // `a << b` is `b >> a`.
+                    let (op, lhs, rhs) = match op {
+                        Symbol::Within => (&Symbol::Contains, rhs, lhs),
+                        _ => (op, lhs, rhs),
+                    };
+                    match (op, lhs) {
+                        (Symbol::Contains, Atom::Range(range)) => Filter::Within {
+                            value: operand(rhs, false),
+                            start: operand(&range.start, false),
+                            end: operand(&range.end, false),
                             inclusive: range.inclusive,
                         },
-                        // The parser puts a range on the right of `<<` and
-                        // nothing else.
-                        (Symbol::Within, _) => Filter::Const(false),
-                        _ => Filter::Compare(op, operand(lhs), operand(rhs)),
+                        _ => Filter::Compare(
+                            op,
+                            operand(lhs, false),
+                            operand(rhs, *op == Symbol::Contains),
+                        ),
                     }
                 }
                 // The parser builds a comparison out of two atoms and
@@ -333,20 +340,20 @@ impl<'p> Filter<'p> {
 }
 
 impl<'p> Operand<'p> {
-    /// `atom` as one side of `op`, the other side being `column` if either
-    /// is one.
+    /// `atom` as one side of a comparison, the other side being `column` if
+    /// either is one. `sought` says whether it is the text `>>` looks for.
     ///
     /// A filter is typed as text, so text is read as whatever it is compared
     /// with: `level >= warn` and `time > 2026-08-24T07:04:38Z` are the useful
     /// shapes. Text which does not read as one is left as text, which
     /// compares with neither. Text compared with a span is read as a span
     /// path; anywhere else `|>` is only two characters. In a span's path, a
-    /// level with a `|>` after it is a whole id, but for `>>` the last may be
-    /// the start of one: `span >> 'request |> q'`.
+    /// level with a `|>` after it is a whole id, but in sought text the last
+    /// may be the start of one: `span >> 'request |> q'`.
     fn new(
         atom: &'p Atom,
         column: Option<&Column>,
-        op: &Symbol,
+        sought: bool,
         equivalences: &'p Equivalences,
     ) -> Operand<'p> {
         let text = |s: &'p String| ColumnValue::String(Cow::Borrowed(s));
@@ -358,9 +365,9 @@ impl<'p> Operand<'p> {
             Atom::String(s) => match column {
                 Some(Column::Span) => {
                     let path = span_path(s);
-                    let read = match op {
-                        Symbol::Contains => span_path_prefix(s),
-                        _ => path.clone(),
+                    let read = match sought {
+                        true => span_path_prefix(s),
+                        false => path.clone(),
                     };
                     Operand::Literal(ColumnValue::String(Cow::Owned(path)), Cow::Owned(read))
                 }
@@ -374,7 +381,8 @@ impl<'p> Operand<'p> {
                 ),
                 _ => Operand::Literal(text(s), Cow::Borrowed(s)),
             },
-            // Compared by `<<` alone, which reads it without coming here.
+            // Compared by `>>` and `<<` alone, which read it without coming
+            // here.
             Atom::Range(_) => Operand::Range,
         }
     }
@@ -1129,6 +1137,59 @@ mod tests {
         assert_eq!(
             filtered(&model, "!(line << 0..1000)"),
             ["slow query", "three", "ten"]
+        );
+    }
+
+    #[test]
+    fn within_is_contains_with_its_sides_swapped() {
+        let model = Model::from_lines([WARNING, FAILURE, AT_LINE_9, AT_LINE_100]);
+        let same = |model, within, contains, expected: &[&str]| {
+            assert_eq!(filtered(model, within), expected, "{within}");
+            assert_eq!(filtered(model, contains), expected, "{contains}");
+        };
+        same(&model, "line << 9..100", "9..100 >> line", &["early line"]);
+        same(
+            &model,
+            "level << warn..=error",
+            "warn..=error >> level",
+            &["slow query", "job failed"],
+        );
+        same(
+            &model,
+            "message << 'a slow query, a job failed'",
+            "'a slow query, a job failed' >> message",
+            &["slow query", "job failed"],
+        );
+        same(
+            &model,
+            "slow << message",
+            "message >> slow",
+            &["slow query"],
+        );
+        // Both as the text they are drawn with.
+        same(
+            &model,
+            "line << 1009",
+            "1009 >> line",
+            &["early line", "late line"],
+        );
+
+        // A path which is looked in is one of whole ids; only one which is
+        // looked for may end in the start of one.
+        let nested = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"nested"},"spans":[{"name":"request"},{"name":"query"}]}"#,
+        ]);
+        same(
+            &nested,
+            "span << 'request |> query'",
+            "'request |> query' >> span",
+            &["nested"],
+        );
+        same(
+            &nested,
+            "'request |> q' << span",
+            "span >> 'request |> q'",
+            &["nested"],
         );
     }
 

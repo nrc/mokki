@@ -89,11 +89,11 @@ predicate ::= COL | cmp | `!` predicate
             | predicate `&` predicate
             | predicate `|` predicate
             | out(COL, number?)
-cmp       ::= value op value | value `<<` range
+cmp       ::= value op value | value `<<` range | range `>>` value
 range     ::= literal `..` literal | literal `..=` literal
 value     ::= literal | COL
 literal   ::= number | string
-op        ::= `==` | `!=` | `<` | `>` | `<=` | `>=` | `>>` | `>>>` | `>><`
+op        ::= `==` | `!=` | `<` | `>` | `<=` | `>=` | `>>` | `<<` | `>>>` | `>><`
 ```
 
 Where:
@@ -109,10 +109,10 @@ Where:
 ## Operators
 
 - `==`, `!=`, `<`, `>`, `<=`, and `>=` have their usual meanings.
-- `>>` is the 'contains' operator - true if the rhs is a substring of the lhs.
+- `>>` is the 'contains' operator - true if the rhs is contained within the lhs, works for ranges, spans, and other string-like columns.
+- `<<` is 'within', the inverse of 'contains': true if the lhs is contained within the rhs.
 - `>>>` is 'starts with' - true if the rhs is a prefix of the lhs.
 - `>><` is 'ends with' - true if the rhs is a suffix of the lhs.
-- `<<` is 'within' - true if the lhs is within the rhs which must be a range.
 - `..` and `..=` define ranges, exclusive or inclusive of the upper limit.
 
 A `COL` as an expression with no operators is true if there is any value in that column for an event.

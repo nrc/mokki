@@ -71,7 +71,8 @@ pub enum Atom {
     Column(Column),
     Number(f64),
     String(String),
-    /// Only ever the right side of `<<`; see [`check_compared`].
+    /// Only ever the right side of `<<` or the left of `>>`; see
+    /// [`check_compared`].
     Range(Range),
 }
 
@@ -617,12 +618,6 @@ impl Operand {
     fn check(&self, symbol: &Symbol, side: &str) -> Result<(), UserError> {
         match self {
             Operand::Predicate(predicate) => check_operand(symbol, side, predicate),
-            Operand::Group(id, _) if *symbol == Symbol::Within && side == "right" => {
-                Err(UserError::Other(format!(
-                    "`<<` takes a range on its right, and its right side is the group `{}`",
-                    args::shown(id)
-                )))
-            }
             Operand::Group(..) => Ok(()),
         }
     }
@@ -709,25 +704,20 @@ fn check_operand(symbol: &Symbol, side: &str, operand: &Predicate) -> Result<(),
     }
 }
 
-/// Any value can be compared with any other, except that a range is compared
-/// with `<<` and nothing else, and `<<` compares nothing else: a value on its
-/// left, and a range on its right.
+/// Any value can be compared with any other, except that a range can only be
+/// what `<<` or `>>` looks for the other side in.
 ///
 /// Checked here rather than left to fail event by event, as `level > 3` is:
 /// `level == 1..5` is false of every event there could ever be, where
 /// `level > 3` is only false of the ones there are.
 fn check_compared(symbol: &Symbol, side: &str, atom: &Atom) -> Result<(), UserError> {
-    let message = match (symbol, side == "left", atom) {
-        (Symbol::Within, false, Atom::Range(_)) => return Ok(()),
-        (Symbol::Within, false, atom) => {
-            format!("`<<` takes a range on its right, and its right side is {atom}")
-        }
-        (_, _, Atom::Range(_)) => format!(
-            "`{symbol}` compares two values, and its {side} side is {atom}, which only the right side of `<<` can be"
-        ),
-        _ => return Ok(()),
-    };
-    Err(UserError::Other(message))
+    match (symbol, side, atom) {
+        (Symbol::Within, "right", _) | (Symbol::Contains, "left", _) => Ok(()),
+        (_, _, Atom::Range(_)) => Err(UserError::Other(format!(
+            "`{symbol}` compares two values, and its {side} side is {atom}, which only the right side of `<<` or the left side of `>>` can be"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The spans view's window: the span whose children are the top of its tree,
@@ -1022,6 +1012,7 @@ mod tests {
             )
         );
         assert_eq!(predicate("line<<1..=5"), predicate("line << (1 ..= 5)"));
+        assert_eq!(predicate("1..=5>>line"), predicate("(1 ..= 5) >> line"));
     }
 
     #[test]
@@ -1057,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn within_takes_whatever_a_comparison_takes_on_its_left() {
+    fn within_and_contains_take_any_value_on_either_side() {
         // Any column, since the ends are read as whatever it holds, and a
         // literal as well, as `3 == 3` is allowed.
         for input in [
@@ -1067,29 +1058,30 @@ mod tests {
             "message << a..n",
             "field(count) << 1..5",
             "3 << 1..5",
+            "1..5 >> line",
+            "line << 5",
+            "message << 'a b'",
+            "message << target",
         ] {
             predicate(input);
         }
-        assert_eq!(
-            not_a_predicate("(1..5) << (1..5)"),
-            "`<<` compares two values, and its left side is the range `1..5`, which only the right side of `<<` can be"
-        );
     }
 
     #[test]
-    fn within_takes_a_range_on_its_right_and_nothing_else_does() {
-        assert_eq!(
-            not_a_predicate("line << 5"),
-            "`<<` takes a range on its right, and its right side is the number `5`"
-        );
-        assert_eq!(
-            not_a_predicate("line == 1 .. 5"),
-            "`==` compares two values, and its right side is the range `1..5`, which only the right side of `<<` can be"
-        );
-        assert_eq!(
-            not_a_predicate("1 ..= 5 > line"),
-            "`>` compares two values, and its left side is the range `1..=5`, which only the right side of `<<` can be"
-        );
+    fn only_the_containing_side_of_a_comparison_can_be_a_range() {
+        for (input, op, side) in [
+            ("(1..5) << (1..5)", "<<", "left"),
+            ("(1..5) >> (1..5)", ">>", "right"),
+            ("line == 1 .. 5", "==", "right"),
+            ("1 .. 5 > line", ">", "left"),
+        ] {
+            assert_eq!(
+                not_a_predicate(input),
+                format!(
+                    "`{op}` compares two values, and its {side} side is the range `1..5`, which only the right side of `<<` or the left side of `>>` can be"
+                )
+            );
+        }
         // A range is a literal, and as true of every event as one.
         assert_eq!(
             not_a_predicate("line & 1 .. 5"),
@@ -1565,6 +1557,7 @@ mod tests {
             "line << 1 .. 5",
             "field(count) << -1.5 ..= 3 & level",
             "level << info..=warn",
+            "info..=warn >> level",
             r#"message << 'a b'..'it\'s'"#,
             // The strings which only read back because of the escapes.
             r#"message >> 'it\'s'"#,
@@ -1649,8 +1642,8 @@ mod tests {
     #[test]
     fn a_group_is_compared_the_way_a_column_is() {
         assert_eq!(
-            grouped("level << group(load)").unwrap_err(),
-            "`<<` takes a range on its right, and its right side is the group `load`"
+            grouped("level << group(load)").unwrap(),
+            "(level << field(path)) | (level << field(size))"
         );
         assert_eq!(
             grouped("group(load) .. 3").unwrap_err(),

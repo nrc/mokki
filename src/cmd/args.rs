@@ -339,7 +339,7 @@ pub enum Symbol {
     Contains,
     StartsWith,
     EndsWith,
-    /// `<<`: a number within a range.
+    /// `<<`: `>>` with its sides swapped.
     Within,
     And,
     Or,
