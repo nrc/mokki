@@ -221,7 +221,7 @@ mod tests {
     use ratatui::style::Modifier;
 
     use super::*;
-    use crate::session::{Breaks, Key, KeyPress, Session, SidebarController, View};
+    use crate::session::{Breaks, Key, Session, SidebarController, View};
     use crate::tui::test_utils::*;
 
     /// A side bar which tails its text, as the output of a command does, with
@@ -244,8 +244,8 @@ mod tests {
             true
         }
 
-        fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
-            let by = match key.key {
+        fn on_press(&mut self, key: Key, _session: &mut Session, view: &dyn View) {
+            let by = match key {
                 Key::Up => Scroll::Up,
                 Key::Down => Scroll::Down,
                 _ => return,
@@ -301,7 +301,7 @@ mod tests {
             "one\ntwo\nthree\nfour\nfive\nsix".to_owned()
         }
 
-        fn on_press(&mut self, _key: KeyPress, _session: &mut Session, _view: &dyn View) {}
+        fn on_press(&mut self, _key: Key, _session: &mut Session, _view: &dyn View) {}
     }
     /// Show a side bar whose text is a list, as the history's is, with its
     /// selection on `line`.

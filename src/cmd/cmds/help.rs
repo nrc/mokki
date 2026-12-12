@@ -135,7 +135,7 @@ fn help_msg() -> (String, Bold) {
 
 Use `tab` for autocomplete.
 
-Use `up`/`down` in the command panel to recall previous lines, and and `shift` + `up`/`down` to browse history.
+Use `up`/`down` in the command panel to recall previous lines, and `shift` + `up`/`down` to browse history.
 
 Use `up`/`down` in the main and side panels to scroll; `page up`, `page down`, `home`, and `end` have the usual scrolling behavior.
 
@@ -191,9 +191,7 @@ mod tests {
         cmd::cmds::exec_args,
         data::model::Model,
         input::InputSource,
-        session::{
-            Key, KeyPress, Scroll, Session, SidebarController, SidebarOverflow, View, ViewState,
-        },
+        session::{Key, Scroll, Session, SidebarController, SidebarOverflow, View, ViewState},
     };
 
     /// A view which records what the side bar asks it to scroll, so that a
@@ -218,15 +216,7 @@ mod tests {
     fn press(key: Key) -> Vec<Scroll> {
         let mut session = Session::new(InputSource::None, Model::new(), None);
         let view = Recorder::default();
-        help_sidebar(HELP_TEXT.0.clone()).on_press(
-            KeyPress {
-                key,
-                ctrl: false,
-                shift: false,
-            },
-            &mut session,
-            &view,
-        );
+        help_sidebar(HELP_TEXT.0.clone()).on_press(key, &mut session, &view);
 
         view.0.into_inner()
     }

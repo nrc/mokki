@@ -304,12 +304,6 @@ pub(crate) enum StatusMessage {
     },
 }
 
-impl StatusMessage {
-    pub fn is_err(&self) -> bool {
-        matches!(self, StatusMessage::Error(_))
-    }
-}
-
 impl fmt::Display for StatusMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -541,25 +535,10 @@ impl Scroll {
     }
 }
 
-/// A key press on its way from the view to a [`SidebarController`].
+/// The keys a [`SidebarController`] can be sent.
 ///
 /// The view's own key type is the terminal library's, which the session has no
-/// business knowing about: this is as much of a press as a controller needs,
-/// and a view which is not a terminal can fill it in too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyPress {
-    pub key: Key,
-    /// Whether ctrl was held down with it. Alt is missing because nothing is
-    /// bound to it.
-    pub ctrl: bool,
-    /// Whether shift was. Worth knowing even though a [`Key::Char`] already
-    /// carries it in its case: shift and the arrows walk the session's
-    /// history, so a side bar which wants the arrows has to be able to tell
-    /// the two apart.
-    pub shift: bool,
-}
-
-/// The keys a [`SidebarController`] can be sent.
+/// business knowing about.
 ///
 /// Esc is missing because it never arrives: it closes the side bar, so the view
 /// keeps it. Anything with no name here -- a function key, say -- is not sent

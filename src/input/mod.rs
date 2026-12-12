@@ -40,25 +40,12 @@ pub trait Input: Send {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct NoInput;
-
-impl Input for NoInput {
-    fn refresh(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn next_event(&mut self) -> Option<Event> {
-        None
-    }
-}
-
 /// Which input a session was started on, kept as it was named rather than as
 /// it was opened.
 ///
-/// An opened [`Input`] cannot say what it came from, and a session which has
-/// had its state restored has no input at all until this opens one again, so
-/// the source is what the status bar names and what a reload goes back to.
+/// An opened [`Input`] cannot say what it came from, so this is what the
+/// status bar names, what the session file keeps, and what `refresh` goes back
+/// to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum InputSource {
     #[default]
@@ -66,26 +53,6 @@ pub enum InputSource {
     Files(Vec<PathBuf>),
     /// A command line, and the directory to run it in if not the current one.
     CommandLine(String, Option<PathBuf>),
-}
-
-impl InputSource {
-    /// Opening happens here, before the TUI starts, because this is the last
-    /// point at which a failure can be printed: an error reported once the TUI
-    /// holds the terminal would be wiped by the alternate screen.
-    ///
-    pub fn open(self) -> Result<Box<dyn Input>, Error> {
-        match self {
-            InputSource::None => Ok(Box::new(NoInput)),
-            // todo carry on with `FileInput::new_lossy` and show the problems
-            // in the status bar, once the status bar shows anything
-            InputSource::Files(paths) => Ok(Box::new(FileInput::new(paths)?)),
-            InputSource::CommandLine(l, dir) => Ok(Box::new(CommandInput::with_output(
-                l,
-                dir.as_deref(),
-                Output::default(),
-            )?)),
-        }
-    }
 }
 
 impl fmt::Display for InputSource {
@@ -156,35 +123,10 @@ impl<I: Input> Iterator for Events<I> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
-
-    /// One line of tracing's JSON, so that a file has something to read.
-    const LINE: &str = concat!(r#"{"level":"INFO","fields":{"message":"one"}}"#, "\n");
 
     fn paths(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(PathBuf::from).collect()
-    }
-
-    #[test]
-    fn input_files_are_named_and_opened() {
-        let path = std::env::temp_dir().join(format!("mokki-source-{}.log", std::process::id()));
-        fs::write(&path, LINE).unwrap();
-
-        let source = InputSource::Files(vec![path.clone()]);
-        // Naming the input is the source's job rather than the opened input's:
-        // the session keeps the source, so that what it was started on can be
-        // named again -- and opened again -- after the state is restored.
-        assert_eq!(source.to_string(), path.display().to_string());
-
-        let input = source.open();
-        // `FileInput` reads everything up front, so the file has done its job
-        // by now; removing it before asserting keeps a failure from leaving it
-        // behind.
-        fs::remove_file(&path).unwrap();
-
-        assert!(input.is_ok(), "a file which is there should open");
     }
 
     #[test]
@@ -196,40 +138,11 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_files_are_reported_rather_than_opened() {
-        let missing = std::env::temp_dir().join("mokki-no-such-file.log");
-        // `Box<dyn Input>` is not `Debug`, so the error comes out by pattern
-        // rather than through `unwrap_err`.
-        let Err(error) = InputSource::Files(vec![missing.clone()]).open() else {
-            panic!("a file which is not there should not open");
-        };
-
-        // Opening gathers every problem before it reports any, so one missing
-        // file still arrives as a `Multiple` -- of one.
-        let messages = messages(error);
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert!(
-            messages[0].contains(&missing.display().to_string()),
-            "{}",
-            messages[0]
-        );
-    }
-
-    #[test]
-    fn no_input_opens_on_nothing() {
-        // Nothing named still has a name, since the status bar shows it.
-        let source = InputSource::None;
-        assert_eq!(source.to_string(), "No input");
-        assert!(source.open().is_ok(), "nothing to read is not a failure");
-    }
-
-    #[test]
-    fn a_command_line_is_named_and_run() {
-        // `true` produces no events, which is enough: the source names the
-        // command line it was given, and opening it runs that line.
-        let source = InputSource::CommandLine("true".to_owned(), None);
-        assert_eq!(source.to_string(), "true");
-        assert!(source.open().is_ok(), "`true` should run");
+    fn no_input_and_a_command_line_are_named() {
+        assert_eq!(InputSource::None.to_string(), "No input");
+        let line = |dir| InputSource::CommandLine("true".to_owned(), dir);
+        assert_eq!(line(None).to_string(), "true");
+        assert_eq!(line(Some("/a".into())).to_string(), "true (in /a)");
     }
 
     struct Fake {

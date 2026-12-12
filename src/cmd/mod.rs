@@ -86,9 +86,9 @@ impl Column {
 impl fmt::Display for Column {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // As it is typed, which is also how `FromStr` reads it back and
-            // how the heading over it is drawn.
-            Column::Field(name) => write!(f, "{FIELD_CALL}({name})"),
+            // As it has to be typed, quotes and all, which is also how
+            // `FromStr` reads it back.
+            Column::Field(name) => write!(f, "{FIELD_CALL}({})", cmds::typed(name)),
             column => f.write_str(column.keyword().expect("only a field has no keyword")),
         }
     }
@@ -102,10 +102,8 @@ impl FromStr for Column {
             return Ok(column.clone());
         }
         // `field(name)`, or any prefix of the word: `f(name)` is the same
-        // column, the way a command word is found by a prefix. The name is
-        // whatever is between the parens, so a field whose name has a space
-        // in it is reachable by quoting it in the line that names it; one
-        // with a paren in it is not reachable at all.
+        // column, the way a command word is found by a prefix. A name with a
+        // paren in it is not reachable at all.
         match parse_field(s) {
             Some(name) => Ok(Column::Field(name)),
             // Shown rather than pasted in: the name came from a line the user
@@ -139,13 +137,25 @@ pub(crate) fn parse_group(s: &str) -> Option<String> {
 fn parse_call(s: &str, call: &str) -> Option<String> {
     let inner = s.strip_suffix(')')?;
     let (word, name) = inner.split_once('(')?;
+    // What is in the quotes, for a name which has to have them. One without is
+    // taken as it is, spaces and all, which is how session files used to be
+    // written.
+    let name = match name.starts_with(['\'', '"']) {
+        true => match args::parse_args(name).ok()?.as_slice() {
+            [arg] => match &arg.kind {
+                ParsedArgKind::Atom(a) => a.text.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        false => name.to_owned(),
+    };
     // A word of nothing would make `(name)` a call, and a name of nothing
-    // names nothing; a name holding a paren could not be written back out and
-    // read in again.
+    // names nothing.
     if word.is_empty() || !call.starts_with(word) || name.is_empty() || name.contains(['(', ')']) {
         return None;
     }
-    Some(name.to_owned())
+    Some(name)
 }
 
 /// The word in front of the parens of a field column, which is what
@@ -164,8 +174,8 @@ pub(crate) const GROUP_CALL: &str = "group";
 /// arguments which name no column at all.
 ///
 /// The span is where it was typed rather than how long the text is: a call
-/// written back out is not the line it was written from -- `f('a b')` reads
-/// as `field(a b)` -- and a caret has to cover what the user can see.
+/// written back out is not the line it was written from -- its spacing is
+/// gone -- and a caret has to cover what the user can see.
 pub(crate) fn column_text(arg: &ParsedArg) -> Option<(String, usize, usize)> {
     match &arg.kind {
         ParsedArgKind::Atom(a) => Some((
@@ -177,7 +187,7 @@ pub(crate) fn column_text(arg: &ParsedArg) -> Option<(String, usize, usize)> {
             let inner: Vec<String> = args
                 .iter()
                 .map(|a| match &a.kind {
-                    ParsedArgKind::Atom(a) => a.text.clone(),
+                    ParsedArgKind::Atom(a) => cmds::typed(&a.text),
                     // Written out as it reads, so that the error names what
                     // was typed rather than something shorter.
                     other => other.to_string(),
@@ -186,14 +196,19 @@ pub(crate) fn column_text(arg: &ParsedArg) -> Option<(String, usize, usize)> {
             Some((
                 format!("{}({})", name.text, inner.join(", ")),
                 name.position as usize,
-                // The name alone: the call runs past it, but only the name is
-                // somewhere the line can be measured from without counting
-                // the spaces the user left inside the parens.
                 (name.width as usize).max(1),
             ))
         }
         ParsedArgKind::Group(_) | ParsedArgKind::Pair(..) | ParsedArgKind::Path(_) => None,
     }
+}
+
+/// `input` as the history keeps it, if it names a command; see
+/// [`Command::canonical`].
+pub(crate) fn canonical_line(input: &str) -> Option<String> {
+    let parsed = parse::parse(input).ok()??;
+    let command = lookup_cmd(&parsed.name).ok()?;
+    Some(command.canonical(&parsed, input))
 }
 
 /// Every command a typed word names when a line is run; see
@@ -694,10 +709,29 @@ mod tests {
         for typed in ["f(count)", "fi(count)", "fiel(count)"] {
             assert_eq!(typed.parse::<Column>(), Ok(column.clone()), "`{typed}`");
         }
-        // A name with a space in it survives, since it is reached by quoting
-        // it in the line which names it.
+    }
+
+    #[test]
+    fn a_field_whose_name_is_no_word_is_written_in_quotes_and_reads_back() {
+        for (name, written) in [
+            ("two words", "field('two words')"),
+            ("a-b", "field('a-b')"),
+            ("it's", "field(\"it's\")"),
+            ("a..b", "field('a..b')"),
+            ("otel.kind", "field(otel.kind)"),
+        ] {
+            let column = Column::Field(name.to_owned());
+            assert_eq!(column.to_string(), written);
+            assert_eq!(written.parse(), Ok(column.clone()));
+            // And as an argument of a line, which is what a filter is written
+            // out to be.
+            let args = args::parse_args(written).unwrap();
+            let (text, ..) = column_text(&args[0]).unwrap();
+            assert_eq!(text.parse(), Ok(column));
+        }
+        // As a session file written before there were quotes has it.
         assert_eq!(
-            "field(two words)".parse::<Column>(),
+            "field(two words)".parse(),
             Ok(Column::Field("two words".to_owned()))
         );
     }

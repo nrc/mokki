@@ -326,18 +326,26 @@ impl Tui {
     fn wait_for_key(&self) -> io::Result<bool> {
         while !event::poll(TICK)? {
             if self.woken.take() {
-                // Read here rather than drawn: everything a reload changed is
-                // in the session, and this is the view's own thread -- the one
-                // place `invalidate` can be called from. A command's events
-                // are not read by a thread of their own, but taken in here.
-                let mut session = self.session();
-                session.read_command();
-                self.invalidate(session.view_state());
+                self.catch_up();
                 return Ok(false);
             }
         }
 
         Ok(true)
+    }
+
+    /// Take in what has been read into the session since it was last drawn.
+    ///
+    /// Everything a reload changed is in the session already, and this is the
+    /// view's own thread -- the one place `invalidate` can be called from. A
+    /// command's events are not read by a thread of their own, but here.
+    fn catch_up(&self) {
+        let mut session = self.session();
+        session.read_command();
+        session.refresh_sidebar(self);
+        self.invalidate(session.view_state());
+        drop(session);
+        self.sync_current();
     }
 
     fn draw(&self, frame: &mut Frame) {

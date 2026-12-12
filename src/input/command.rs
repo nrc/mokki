@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,6 +25,11 @@ use crate::{Error, unless_errors};
 /// the command has produced in the meantime.
 pub struct CommandInput {
     child: Child,
+    /// Kills everything the command started once the pipe to it closes, which
+    /// the system sees to however this process ends -- `kill -9` and a closed
+    /// terminal included, where nothing here gets to run.
+    #[cfg(unix)]
+    watchdog: Child,
     receiver: Receiver<Event>,
     /// Problems reading the pipes, kept apart from the events so that a
     /// refresh can report them without having to read the events first.
@@ -151,7 +158,26 @@ impl CommandInput {
         if let Some(dir) = dir {
             command.current_dir(dir);
         }
-        let mut child = command.spawn()?;
+        // The command is put in the watchdog's process group, which is what the
+        // `kill` of 0 is sent to.
+        #[cfg(unix)]
+        let mut watchdog = {
+            let watchdog = Command::new("sh")
+                .args(["-c", "read _; kill -9 0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?;
+            command.process_group(watchdog.id() as i32);
+            watchdog
+        };
+        let spawned = command.spawn();
+        #[cfg(unix)]
+        if spawned.is_err() {
+            let _ = watchdog.wait();
+        }
+        let mut child = spawned?;
 
         let (sender, receiver) = mpsc::channel();
 
@@ -173,6 +199,8 @@ impl CommandInput {
 
         Ok(CommandInput {
             child,
+            #[cfg(unix)]
+            watchdog,
             receiver,
             errors,
             output,
@@ -271,6 +299,9 @@ impl Drop for CommandInput {
     fn drop(&mut self) {
         // Nothing will read the command's output once this is gone, so stop it
         // and reap it rather than leaving a zombie behind.
+        // `wait` closes the pipe to the watchdog first, which sets it off.
+        #[cfg(unix)]
+        let _ = self.watchdog.wait();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -445,6 +476,53 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "dropping waited for the command"
         );
+    }
+
+    /// A command which starts a `sleep`, and the process id of that. `; true`
+    /// keeps the shell from execing `sleep` in its own place, so killing the
+    /// shell alone would leave it running.
+    #[cfg(unix)]
+    fn sleeping() -> (CommandInput, String) {
+        let input = CommandInput::new("sleep 1000 & echo $!; wait; true").unwrap();
+        wait_for_output(&input, 1);
+        let sleep = output(&input)[0].1.clone();
+        assert!(is_running(&sleep));
+        (input, sleep)
+    }
+
+    #[cfg(unix)]
+    fn is_running(pid: &str) -> bool {
+        let found = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+        let stat = String::from_utf8(found.unwrap().stdout).unwrap();
+        // Dead but not yet reaped by whatever it was left to is stopped.
+        !stat.trim().is_empty() && !stat.contains('Z')
+    }
+
+    #[cfg(unix)]
+    fn wait_for_stop(pid: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_running(pid) {
+            assert!(Instant::now() < deadline, "`sleep` was left running");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_stops_what_the_command_started_too() {
+        let (input, sleep) = sleeping();
+        drop(input);
+        wait_for_stop(&sleep);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_command_started_is_stopped_when_this_process_is_killed() {
+        // All that is left to happen then is the system closing the pipe. The
+        // command must not hold a copy of it, or it would never close.
+        let (mut input, sleep) = sleeping();
+        drop(input.watchdog.stdin.take());
+        wait_for_stop(&sleep);
     }
 
     #[test]

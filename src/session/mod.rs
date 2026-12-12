@@ -4,7 +4,7 @@ use std::{
     mem::take,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::Receiver},
 };
 
 use serde::{Deserialize, Serialize};
@@ -44,51 +44,35 @@ mod view;
 
 pub use history::History;
 pub use view::{
-    Breaks, Key, KeyPress, Scroll, Selection, SidebarOverflow, Status, View, ViewState, ViewWaker,
+    Breaks, Key, Scroll, Selection, SidebarOverflow, Status, View, ViewState, ViewWaker,
 };
 
 use view::{PersistedViewState, StatusMessage};
 
-/// `input` is `None` when the session holds its input itself -- a command,
-/// which is not reread -- rather than handing it on.
-pub fn start_reloader(
-    session: &Arc<Mutex<Session>>,
-    view: &dyn View,
-    input: Option<Box<dyn Input>>,
-) {
-    // The input goes to the thread which rereads it, and is not seen again
-    // here: once the view has the terminal, the session is the only way to
-    // anything. A view with no waker is one which could not be told about
-    // a reload, so it is left reading what it read at startup.
-    if let Some(waker) = view.waker() {
-        let mut locked = session.lock().unwrap();
-        // Started before the input is read rather than after, so that a file
-        // which changes while we are reading it is not missed in the gap.
-        let (watch, watch_error) = match &locked.history.input {
-            InputSource::Files(paths) => match Watcher::new(paths) {
-                Ok(watch) => (Some(watch), None),
-                Err(e) => (None, Some(e)),
-            },
-            _ => (None, None),
-        };
-
-        if !locked.view_state.status.message.is_err()
-            && let Some(error) = watch_error
-        {
-            locked.view_state.status.message = StatusMessage::Error(error.to_string());
-        }
-
-        let mut reloader = Reloader::new(Arc::downgrade(session), waker);
-
-        if let Some((watcher, changes)) = watch
-            && let Some(input) = input
-        {
-            reloader.keep(watcher);
-            reloader.start(input, changes, locked.input_generation);
-        }
-        locked.view_state.status.watching = reloader.is_watching();
-        locked.reloader = Some(reloader);
+/// Have the files the session reads reread as they change, and the view woken
+/// to show it.
+///
+/// A view with no waker is one which could not be told about a reload, so it
+/// is left reading what it read at startup.
+pub fn start_reloader(session: &Arc<Mutex<Session>>, view: &dyn View, watched: Option<Watched>) {
+    let Some(waker) = view.waker() else {
+        return;
+    };
+    let mut locked = session.lock().unwrap();
+    let mut reloader = Reloader::new(Arc::downgrade(session), waker);
+    if let Some(Watched {
+        input,
+        watcher,
+        changes,
+    }) = watched
+    {
+        reloader.keep(watcher);
+        reloader.start(Box::new(input), changes, locked.input_generation);
     }
+    locked.view_state.status.watching = reloader.is_watching();
+    locked.reloader = Some(reloader);
+    // The view took its copy of the session before there was a watch to show.
+    view.invalidate(locked.view_state());
 }
 
 /// Have the view woken as a command the session runs prints, so that a side
@@ -105,9 +89,17 @@ pub fn wake_on_output(session: &Session, view: &dyn View) {
     }
 }
 
-/// A session and the input for [`start_reloader`] to reread, which is `None`
-/// for a command: the session keeps that itself, to keep it running.
-pub(crate) type Started = (Arc<Mutex<Session>>, Option<Box<dyn Input>>);
+/// A session and its files for [`start_reloader`], which is `None` where there
+/// is nothing to watch.
+pub(crate) type Started = (Arc<Mutex<Session>>, Option<Watched>);
+
+/// Files which have been read, and the watch on them -- started before they
+/// were, so that a change made while they were being read is not missed.
+pub struct Watched {
+    input: FileInput,
+    watcher: Watcher,
+    changes: Receiver<()>,
+}
 
 /// What a reread of the input found, for [`Session::input_changed`].
 ///
@@ -274,17 +266,16 @@ impl Session {
     /// the working directory -- it points this at a directory of its own
     /// instead.
     fn init_from(opts: Options, (path, named): (PathBuf, bool)) -> Result<Started, Error> {
-        // A session file which cannot be read is only worth complaining about
-        // if this one was asked for: the default name is a guess at what might
-        // be lying in the working directory, and a guess which comes to
-        // nothing is how a session usually starts.
-        let (saved, error) = match persist::read(&path) {
+        let (saved, unreadable) = match persist::read(&path) {
             Ok(saved) => (Some(saved), None),
             // A file which is not there yet is not a failure to read one:
             // `-s` on a session which has never been saved is naming where to
             // save it, which is the usual way to start one.
             Err(_) if !path.exists() => (None, None),
-            Err(e) => (None, named.then_some(e)),
+            // The default name is a guess at what might be lying in the
+            // working directory, so a file there which is no session is only
+            // worth a word if the session is about to be saved over it.
+            Err(e) => (None, (named || opts.persist).then_some(e)),
         };
 
         // Whatever the user named wins over what the session was saved from:
@@ -295,9 +286,33 @@ impl Session {
             (source, _) => source,
         };
 
+        let mut problems = Vec::new();
+        let mut out_file = opts.out_session_file();
+        if let Some(e) = unreadable {
+            // A file the user named is left alone, since whatever is in it is
+            // theirs. One under the default name would be in the way of every
+            // session started here, so it is moved aside.
+            let moved = match named {
+                true => None,
+                false => persist::back_up(&path).ok().flatten(),
+            };
+            problems.push(match moved {
+                Some(backup) => format!(
+                    "The session file could not be read, so it has been moved to {}: {e}",
+                    backup.display()
+                ),
+                None => {
+                    out_file = None;
+                    format!(
+                        "The session file could not be read; this session will not be saved: {e}"
+                    )
+                }
+            });
+        }
+
         // A command is opened as itself rather than as any input, since the
         // session keeps it running, as `run` does, and says its pid.
-        let (model, input, command) = match &source {
+        let (model, watched, command) = match &source {
             InputSource::CommandLine(line, dir) => {
                 let mut command =
                     CommandInput::with_output(line.clone(), dir.as_deref(), Output::default())?;
@@ -307,27 +322,36 @@ impl Session {
                     Some((line.clone(), command)),
                 )
             }
-            _ => {
-                let mut input = source.clone().open()?;
-                (parse_input(&mut input), Some(input), None)
+            InputSource::None => (Model::new(), None, None),
+            // What cannot be read is said in the status bar and carried on
+            // from, as `open` does: one bad line is no reason not to show the
+            // rest of the log.
+            InputSource::Files(paths) => {
+                let watch = match opts.watch.then(|| Watcher::new(paths)).transpose() {
+                    Ok(watch) => watch,
+                    Err(e) => {
+                        problems.push(e.to_string());
+                        None
+                    }
+                };
+                let mut model = Model::new();
+                let (input, errors) = FileInput::read_into(paths.clone(), &mut model);
+                problems.extend(errors.iter().map(Error::to_string));
+                let watched = watch.map(|(watcher, changes)| Watched {
+                    input,
+                    watcher,
+                    changes,
+                });
+                (model, watched, None)
             }
         };
 
-        // A file the user named and which could not be read is left alone
-        // rather than written over: whatever is in it is theirs, and the first
-        // command would otherwise throw it away without even a backup.
-        let out_file = if error.is_some() {
-            None
-        } else {
-            opts.out_session_file()
-        };
         let mut session = match saved {
             Some(saved) => Session::from_file(source, model, out_file, saved),
             None => Session::new(source, model, out_file),
         };
         if let Some((line, command)) = command {
-            // Said before any problem with the session file, which is said
-            // over it.
+            // Said before any problem, which is said over it.
             session
                 .view_state
                 .status
@@ -337,13 +361,11 @@ impl Session {
             session.output = command.output().clone();
             session.command = Some(command);
         }
-        if let Some(error) = error {
-            session.view_state.status.message = StatusMessage::Error(format!(
-                "The session file could not be read; this session will not be saved: {error}"
-            ));
+        if !problems.is_empty() {
+            session.view_state.status.message = StatusMessage::Error(problems.join("; "));
         }
 
-        Ok((Arc::new(Mutex::new(session)), input))
+        Ok((Arc::new(Mutex::new(session)), watched))
     }
 
     pub fn exit(&mut self) {
@@ -361,7 +383,7 @@ impl Session {
     /// Put back only if nothing else has been shown in the meantime -- the
     /// press can run a command, and a controller which has been replaced is
     /// one the user has moved on from.
-    pub fn press(&mut self, key: KeyPress, view: &dyn View) {
+    pub fn press(&mut self, key: Key, view: &dyn View) {
         let Some(mut controller) = self.view_state.side_bar.take() else {
             return;
         };
@@ -374,10 +396,6 @@ impl Session {
     }
 
     /// Show a side bar, for tests in other modules.
-    ///
-    /// The `help` command shows one for real, and a test can run it, but
-    /// [`TextSidebar`](crate::cmd::TextSidebar) renders nothing yet -- so a
-    /// test which needs to see side bar text has to supply its own.
     #[cfg(test)]
     pub(crate) fn show_sidebar(&mut self, sidebar: Box<dyn SidebarController>, view: &dyn View) {
         self.view_state.show_sidebar(sidebar);
@@ -458,10 +476,6 @@ impl Session {
     }
 
     /// Set the input panel's message, for tests in other modules.
-    ///
-    /// Nothing fills this in yet -- it is where a command's answer to the line
-    /// which ran it will go -- so a test which needs to see one has to put it
-    /// here.
     #[cfg(test)]
     pub(crate) fn set_input_message(&mut self, message: &str) {
         self.view_state.input_message = message.to_owned();
@@ -474,18 +488,6 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_watching(&mut self, watching: bool) {
         self.view_state.status.watching = watching;
-    }
-
-    /// Press `key`, with no modifiers, on whatever side bar is shown, for
-    /// tests in other modules.
-    #[cfg(test)]
-    pub(crate) fn press_key(&mut self, key: Key, view: &dyn View) {
-        let press = KeyPress {
-            key,
-            ctrl: false,
-            shift: false,
-        };
-        self.press(press, view);
     }
 
     /// What the side bar shows, for tests in other modules.
@@ -543,13 +545,13 @@ impl Session {
     /// where the view cannot be reached. The wake it sends instead is what
     /// brings the view round to read this for itself; see [`View::waker`].
     pub(crate) fn input_changed(&mut self, reloaded: Reloaded, errors: Vec<Error>) -> bool {
-        let (before, was) = (&self.model.get_hash(), self.model.event_count());
+        let (before, was) = (self.model.get_hash(), self.model.event_count());
         match reloaded {
-            Reloaded::Whole(model) => self.model = model,
+            Reloaded::Whole(model) => self.replace_model(model),
             Reloaded::Added(events) => self.model.extend(events),
         }
 
-        let moved = &self.model.get_hash() != before;
+        let moved = self.model.get_hash() != before;
         if !moved && errors.is_empty() {
             return false;
         }
@@ -575,6 +577,18 @@ impl Session {
         // Nothing is saved: the state and the history have not moved, and the
         // model is not part of the session file.
         true
+    }
+
+    /// Show `model` in place of the one there is, letting go of every id kept
+    /// from that one: an id is a position in the model it came from, and in
+    /// another is some other event or span, or none at all.
+    fn replace_model(&mut self, model: Model) {
+        self.model = model;
+        self.state.squash.unsquashed.clear();
+        let entry_zero = self.entry_zero.iter_mut().map(|zero| &mut zero.state);
+        for state in self.history.states_mut().chain(entry_zero) {
+            state.squash.unsquashed.clear();
+        }
     }
 
     /// Read `source` in place of whatever the session was reading, for `open`
@@ -619,9 +633,10 @@ impl Session {
             None => None,
         };
 
-        let (mut input, read_errors) = FileInput::new_lossy(paths);
+        let mut model = Model::new();
+        let (input, read_errors) = FileInput::read_into(paths, &mut model);
         errors.extend(read_errors);
-        self.model = parse_input(&mut input);
+        self.replace_model(model);
         if let (Some(reloader), Some(changes)) = (&self.reloader, changes) {
             reloader.start(Box::new(input), changes, self.input_generation);
         }
@@ -652,7 +667,7 @@ impl Session {
             reloader.stop();
         }
 
-        self.model = parse_input(&mut input);
+        self.replace_model(parse_input(&mut input));
         // Replacing a command which is still running kills it.
         self.command = Some(input);
 
@@ -909,7 +924,6 @@ impl Session {
     /// and otherwise carried on from: the session is still there to be worked
     /// on, and there is nothing else to do about a file which cannot be
     /// written.
-    ///
     fn save(&mut self) {
         // Cloned so that the status bar can be written to below, which the
         // borrow of the path would otherwise be in the way of.
@@ -1134,11 +1148,10 @@ pub(crate) fn joined<T: fmt::Display>(
 
 /// Read everything the input has for us into a fresh [`Model`].
 ///
-/// Neither input blocks: files have been read whole by the time they get here,
-/// while a command which has only just started often has nothing to give yet.
-/// Either way this is only the model as it stands at startup -- events which
-/// arrive later come in through the reload thread for files, and
-/// [`Session::read_command`] for a command.
+/// This does not block: a command which has only just started often has nothing
+/// to give yet, and the events which arrive later come in through
+/// [`Session::read_command`]. Files are read by [`FileInput::read_into`]
+/// instead.
 fn parse_input(input: &mut dyn Input) -> Model {
     input.events().collect()
 }
@@ -1414,10 +1427,10 @@ pub enum CurrentSelection {
 pub trait SidebarController: Send {
     /// Take a fresh look at the session the side bar is shown in.
     ///
-    /// Called after anything which changes the session, so that a side bar
-    /// which shows the session itself -- the history does -- draws what is
-    /// there now rather than what was there when it opened. A side bar of
-    /// fixed text has nothing to do here.
+    /// Called after every line, every step through the history and every wake
+    /// of the view, so that a side bar which shows the session itself -- the
+    /// history does -- draws what is there now rather than what was there when
+    /// it opened. A side bar of fixed text has nothing to do here.
     ///
     /// `newest` is the state at the newest end of the session, and `shown` the
     /// one on the screen. They are the same unless the history is being
@@ -1529,7 +1542,7 @@ pub trait SidebarController: Send {
     fn display(&self) -> String;
     /// Handle a key pressed while the side bar has the focus, which is every
     /// key but the ones the view keeps for itself; see [`Session::press`].
-    fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View);
+    fn on_press(&mut self, key: Key, session: &mut Session, view: &dyn View);
 }
 
 #[cfg(test)]
@@ -1791,7 +1804,7 @@ mod tests {
             self.name.to_owned()
         }
 
-        fn on_press(&mut self, _key: KeyPress, session: &mut Session, _view: &dyn View) {
+        fn on_press(&mut self, _key: Key, session: &mut Session, _view: &dyn View) {
             match self.on_press {
                 Some(Some(name)) => session.view_state.show_sidebar(Box::new(Sidebar {
                     name,
@@ -1815,14 +1828,7 @@ mod tests {
             }),
             &view,
         );
-        session.press(
-            KeyPress {
-                key: Key::Char('x'),
-                ctrl: false,
-                shift: false,
-            },
-            &view,
-        );
+        session.press(Key::Char('x'), &view);
 
         session.view_state.side_bar.as_ref().map(|s| s.title())
     }
@@ -1850,14 +1856,7 @@ mod tests {
     #[test]
     fn a_key_pressed_with_no_side_bar_shown_does_nothing() {
         let mut session = session();
-        session.press(
-            KeyPress {
-                key: Key::Char('x'),
-                ctrl: false,
-                shift: false,
-            },
-            &Recorder::default(),
-        );
+        session.press(Key::Char('x'), &Recorder::default());
         assert!(!session.has_sidebar());
     }
 
@@ -2624,6 +2623,54 @@ mod tests {
         drop(dir);
     }
 
+    /// What is in the file is somebody's, and the first line run would save
+    /// over it.
+    #[test]
+    fn an_unreadable_session_file_nobody_named_is_moved_aside_before_it_is_saved_over() {
+        let dir = crate::TempDir::new();
+        let path = dir.write(crate::DEFAULT_SESSION_FILE, "not a session");
+        let options = |persist| Options {
+            persist,
+            ..opts(None, Vec::new())
+        };
+
+        // Nothing is going to be written, so the guess came to nothing.
+        let session = started_from(options(false), (path.clone(), false));
+        assert_eq!(session.view_state.status.message, StatusMessage::Init);
+        assert!(path.exists());
+
+        let mut session = started_from(options(true), (path.clone(), false));
+        let backup = dir.path(&format!("{}.bak", crate::DEFAULT_SESSION_FILE));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "not a session");
+        let message = session.view_state.status.message.to_string();
+        assert!(message.contains(&backup.display().to_string()), "{message}");
+
+        // `opts` guesses the name in the working directory, which is not this
+        // one, so the file saved to is put right by hand.
+        session.out_file = Some(path.clone());
+        session.handle_input("search one", &Recorder::default());
+        assert_eq!(saved(&path).snapshot.state.search.as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn files_which_cannot_all_be_read_still_start_a_session_on_the_rest() {
+        let dir = crate::TempDir::new();
+        let a = dir.write("a.log", &format!("{}not json\n", log(&["one"])));
+        let missing = dir.path("gone.log");
+
+        let session = started(opts(None, vec![a.clone(), missing.clone()]));
+        assert_eq!(session.model.event_count(), 1);
+        let message = session.view_state.status.message.to_string();
+        assert!(
+            message.contains(&format!("{}:2:", a.display())),
+            "{message}"
+        );
+        assert!(
+            message.contains(&missing.display().to_string()),
+            "{message}"
+        );
+    }
+
     /// A line naming an input is a line asking to look at that input, so the
     /// saved one is only what to fall back on.
     #[test]
@@ -2792,7 +2839,7 @@ mod tests {
         let level = Predicate::binary(
             Predicate::column(Column::Level),
             crate::cmd::args::Symbol::Gte,
-            Predicate::Atom(crate::cmd::predicate::Atom::Number(3.0)),
+            Predicate::Atom(crate::cmd::predicate::Atom::Number(3.0.into())),
         );
 
         assert_eq!(
@@ -3083,6 +3130,68 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         done()
+    }
+
+    /// A view which can be woken, and keeps whether it was told of a watch.
+    #[derive(Default)]
+    struct Watching(std::cell::Cell<bool>);
+
+    impl View for Watching {
+        fn invalidate(&self, state: &ViewState) {
+            self.0.set(state.status.watching);
+        }
+
+        fn run(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn waker(&self) -> Option<Arc<dyn ViewWaker>> {
+            Some(Arc::new(Deaf))
+        }
+    }
+
+    #[test]
+    fn a_change_made_between_the_first_read_and_the_reloader_starting_is_read() {
+        let dir = crate::TempDir::new();
+        let a = dir.write("a.log", &log(&["one"]));
+        let (session, watched) = Session::init_from(
+            Options {
+                watch: true,
+                ..opts(None, vec![a.clone()])
+            },
+            (dir.path("session.json"), false),
+        )
+        .unwrap();
+        fs::write(&a, log(&["one", "two"])).unwrap();
+
+        let view = Watching::default();
+        start_reloader(&session, &view, watched);
+        assert!(view.0.get(), "the view is told the files are watched");
+        assert!(eventually(
+            || session.lock().unwrap().model.event_count() == 2
+        ));
+    }
+
+    #[test]
+    fn a_new_model_lets_go_of_the_rows_unsquashed_in_the_old_one() {
+        let mut session = session();
+        let squashed = || {
+            let mut state = State::default();
+            state.squash.unsquashed = vec![CurrentSelection::Event(EventId::from_index(7))];
+            state
+        };
+        session.state = squashed();
+        session.entry_zero = Some(snapshot(squashed()));
+        session
+            .history
+            .push_frame(snapshot(squashed()), String::new());
+
+        session.switch_input(InputSource::None);
+        assert!(session.state.squash.unsquashed.is_empty());
+        let zero = &session.entry_zero.as_ref().unwrap().state;
+        assert!(zero.squash.unsquashed.is_empty());
+        let frame = &session.history.frames()[0].snapshot.state;
+        assert!(frame.squash.unsquashed.is_empty());
     }
 
     #[test]

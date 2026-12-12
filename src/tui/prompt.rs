@@ -13,7 +13,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::cmd::parse::byte_offset;
+use crate::cmd::{canonical_line, parse::byte_offset};
 use crate::session::Completion;
 use crate::tui::screen::{panel_block, panel_title};
 use crate::tui::wrap::wrap;
@@ -330,7 +330,10 @@ impl Prompt {
         let Some(anchor) = anchor else {
             return false;
         };
-        let Some(position) = self.history.iter().rposition(|line| line == anchor) else {
+        // The session's history keeps a line in its canonical form and this
+        // list keeps what was typed, so `se a` is looked for as `search a`.
+        let ran = |line: &String| line == anchor || canonical_line(line).as_deref() == Some(anchor);
+        let Some(position) = self.history.iter().rposition(ran) else {
             return false;
         };
 
@@ -1273,6 +1276,13 @@ mod tests {
         prompt.recall_prev(Some("one"));
         prompt.recall_next(Some("one"));
         assert_eq!(prompt.input, "three");
+    }
+
+    #[test]
+    fn a_walk_starts_at_the_frame_s_line_however_it_was_typed() {
+        let mut prompt = ran(&["se   foo", "sort time"]);
+        prompt.recall_prev(Some("search foo"));
+        assert_eq!(prompt.input, "se   foo");
     }
 
     #[test]

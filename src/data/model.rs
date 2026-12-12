@@ -38,12 +38,12 @@ pub struct Model {
     /// names, for `fields by event` to list. Kept as the events arrive for
     /// the same reason as `field_names`.
     event_kinds: Vec<EventKind>,
-    /// Every target the events carry, in alphabetical order, for the `targets`
-    /// command to list. Kept as the events arrive for the same reason as
+    /// Every target the events carry, in alphabetical order, for
+    /// `navigate targets` to list. Kept as the events arrive for the same reason as
     /// `field_names`. Shared with the events which carry each one.
     targets: Vec<Arc<str>>,
-    /// Whether any event is outside every span, for the `spans` command to
-    /// list a line for them. Kept as the events arrive for the same reason as
+    /// Whether any event is outside every span, for `navigate spans`
+    /// to list a line for them. Kept as the events arrive for the same reason as
     /// `field_names`.
     unspanned: bool,
     /// Whether any event is on no thread the `thread` column can show, for
@@ -57,27 +57,19 @@ pub struct Model {
     /// they were interned: which number each one's id is given.
     span_prefixes: HashMap<String, Vec<SpanId>>,
     file_ids: HashMap<String, FileId>,
-    thread_ids: HashMap<String, usize>,
+    thread_ids: HashMap<(Option<String>, Option<String>), usize>,
 
     /// The hash of everything above, kept up to date as it arrives by
-    /// [`Model::mix`] rather than worked out on every [`Hash`] of the model --
-    /// which is asked for whenever a rendering has to be checked against the
-    /// data it was made from, and would otherwise walk every event each time.
+    /// [`Model::mix`] rather than by walking every event each time a rendering
+    /// has to be checked against the data it was made from.
     hash: u64,
     /// Where a span's key is written to be looked up, kept so that looking up
     /// a span already seen, as nearly every event does, allocates nothing.
     span_key: String,
 }
 
-/// The stored hash and nothing else; see [`Model::mix`].
-impl Hash for Model {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash.hash(state);
-    }
-}
-
 impl Model {
-    /// The model's hash on its own; see [`Model::hash`](struct@Model).
+    /// The hash of everything the model holds; see [`Model::mix`].
     pub fn get_hash(&self) -> u64 {
         self.hash
     }
@@ -295,10 +287,10 @@ pub enum Value {
     Object(Vec<(String, Value)>),
 }
 
-/// Hashed by hand for the float, which has no `Hash` of its own: two floats
-/// which are equal here have the same bits, since `PartialEq` on `Value`
-/// compares them bitwise-equal values too -- except `NaN`, which is equal to
-/// nothing, so hashing it as its bits is sound if unhelpful.
+/// Hashed by hand for the float, which has no `Hash` of its own. By its bits,
+/// which tell `0.0` from `-0.0` though they are equal: this is only ever mixed
+/// into the model's hash, where two models which differ by that may as well be
+/// told apart.
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
@@ -816,14 +808,12 @@ impl Model {
         id: EventId,
         time: Option<Timestamp>,
     ) -> Option<Thread> {
-        // Prefer the id, which is unique; fall back to the name, which at least
-        // groups events when the formatter emits names but not ids. The prefix
-        // keeps a name from colliding with a `ThreadId(..)` string.
-        let key = match (&event.thread_id, &event.thread_name) {
-            (Some(thread_id), _) => thread_id.clone(),
-            (None, Some(name)) => format!("name\u{1}{name}"),
-            (None, None) => return None,
-        };
+        // Both, since an id is only unique in one process: the first thread
+        // of every log opened is `ThreadId(1)`, whatever each one is called.
+        if event.thread_id.is_none() && event.thread_name.is_none() {
+            return None;
+        }
+        let key = (event.thread_id.clone(), event.thread_name.clone());
 
         let index = match self.thread_ids.get(&key) {
             Some(&index) => index,
@@ -1050,7 +1040,7 @@ fn split_path(path: &str) -> (Vec<&str>, &str) {
 /// The timestamp format is chosen by the subscriber's timer, and only the
 /// default one is a parseable instant -- `Uptime` gives `"4.2s"`, which names
 /// no point in time on its own. Anything that is not RFC 3339 is dropped.
-pub(super) fn parse_timestamp(timestamp: &str) -> Option<Timestamp> {
+pub(crate) fn parse_timestamp(timestamp: &str) -> Option<Timestamp> {
     timestamp.parse::<jiff::Timestamp>().ok()
 }
 
@@ -2062,18 +2052,18 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_is_identified_by_its_id_not_its_name() {
-        // The name is whatever the first event on the thread carried, since
-        // the id is what makes two events the same thread. A later rename does
-        // not split the thread in two.
+    fn a_thread_is_identified_by_its_id_and_its_name() {
+        // An id is only unique in one process, and the logs of two can be
+        // open at once.
         let model = Model::from_lines([
-            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"first"}"#,
-            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"second"}"#,
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"alpha"}"#,
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"beta"}"#,
+            r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)","threadName":"alpha"}"#,
         ]);
 
-        assert_eq!(model.by_thread.len(), 1);
-        assert_eq!(model.by_thread[0].0.name.as_deref(), Some("first"));
+        assert_eq!(model.thread_labels(), ["alpha", "beta"]);
         assert_eq!(model.by_thread[0].1.len(), 2);
+        assert_eq!(model.by_thread[1].1.len(), 1);
     }
 
     #[test]
@@ -2092,8 +2082,6 @@ mod tests {
 
     #[test]
     fn a_thread_name_cannot_be_mistaken_for_an_id() {
-        // The name key is prefixed, so a thread named `ThreadId(1)` is not the
-        // thread whose id is 1.
         let model = Model::from_lines([
             r#"{"level":"INFO","fields":{},"threadId":"ThreadId(1)"}"#,
             r#"{"level":"INFO","fields":{},"threadName":"ThreadId(1)"}"#,
@@ -2208,26 +2196,16 @@ mod tests {
     /// moved must.
     #[test]
     fn a_model_is_hashed_by_the_events_pushed_to_it() {
-        fn hashed(model: &Model) -> u64 {
-            let mut hasher = DefaultHasher::new();
-            model.hash(&mut hasher);
-            hasher.finish()
-        }
-
         let mut model = Model::new();
-        let empty = hashed(&model);
+        let empty = model.get_hash();
         model.push(&event(MINIMAL));
-        assert_ne!(hashed(&model), empty);
-        assert_eq!(hashed(&model), hashed(&Model::from_lines([MINIMAL])));
+        assert_ne!(model.get_hash(), empty);
+        assert_eq!(model.get_hash(), Model::from_lines([MINIMAL]).get_hash());
         // Two events alike in every way but their spans' fields, which the
         // events name only by id.
         assert_ne!(
-            hashed(&Model::from_lines([
-                r#"{"fields":{},"span":{"name":"s","a":1}}"#
-            ])),
-            hashed(&Model::from_lines([
-                r#"{"fields":{},"span":{"name":"s","a":2}}"#
-            ])),
+            Model::from_lines([r#"{"fields":{},"span":{"name":"s","a":1}}"#]).get_hash(),
+            Model::from_lines([r#"{"fields":{},"span":{"name":"s","a":2}}"#]).get_hash(),
         );
     }
 

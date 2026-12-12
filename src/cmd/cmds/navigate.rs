@@ -9,6 +9,7 @@ use crate::{
     data::{
         filter::span_path,
         model::{Model, SPAN_SEPARATOR},
+        number::Number,
     },
     input::InputSource,
     session::{Completion, Session},
@@ -134,7 +135,7 @@ pub(super) static THREADS: Axis = Axis {
 /// asks for the numbered one: the two are drawn the same in the table too.
 fn thread_literal(model: &Model, label: &str) -> Atom {
     match label.parse::<u64>() {
-        Ok(id) if model.is_unnamed_thread(label) => Atom::Number(id as f64),
+        Ok(id) if model.is_unnamed_thread(label) => Atom::Number(id.into()),
         _ => Atom::String(label.to_owned()),
     }
 }
@@ -143,7 +144,7 @@ fn thread_literal(model: &Model, label: &str) -> Atom {
 fn read_thread(atom: &Atom) -> Option<String> {
     match atom {
         Atom::String(s) => Some(s.clone()),
-        Atom::Number(n) if n.fract() == 0.0 && *n >= 0.0 => Some((*n as u64).to_string()),
+        Atom::Number(Number::Int(n)) if *n >= 0 => Some(n.to_string()),
         _ => None,
     }
 }
@@ -224,7 +225,7 @@ mod tests {
 
     fn down(session: &mut Session, view: &Blind, times: usize) {
         for _ in 0..times {
-            session.press_key(Key::Down, view);
+            session.press(Key::Down, view);
         }
     }
 
@@ -492,7 +493,7 @@ demo"
             assert_eq!(session.sidebar_text(), "No targets.");
             assert_eq!(*view.0.borrow(), None);
             // And a key which would pick a target picks nothing.
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter, None);
         }
 
@@ -508,11 +509,11 @@ demo"
         #[test]
         fn up_and_down_move_the_selection_and_stop_at_either_end() {
             let (mut session, view) = opened("navigate targets");
-            session.press_key(Key::Up, &view);
+            session.press(Key::Up, &view);
             assert_eq!(selected(&session, &view), "app");
             down(&mut session, &view, 10);
             assert_eq!(selected(&session, &view), "demo");
-            session.press_key(Key::Up, &view);
+            session.press(Key::Up, &view);
             assert_eq!(selected(&session, &view), "app-cli");
         }
 
@@ -521,7 +522,7 @@ demo"
             // The list is read again from the model as it grows, and the
             // target the keys are on is the one to stay on, not the line.
             let (mut session, view) = opened("navigate targets");
-            session.press_key(Key::Down, &view);
+            session.press(Key::Down, &view);
             assert_eq!(selected(&session, &view), "app::db");
 
             let event =
@@ -537,23 +538,23 @@ demo"
         fn enter_and_space_toggle_the_selected_target_in_the_filter() {
             let (mut session, view) = opened("navigate targets");
             down(&mut session, &view, 3);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), r#"target == "app::dbx""#);
             assert_eq!(marked(&session), ["app::dbx"]);
 
-            session.press_key(Key::Down, &view);
-            session.press_key(Key::Char(' '), &view);
+            session.press(Key::Down, &view);
+            session.press(Key::Char(' '), &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"(target == "app::dbx") | (target == "app::web")"#
             );
             assert_eq!(marked(&session), ["app::dbx", "app::web"]);
 
-            session.press_key(Key::Up, &view);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Up, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), r#"target == "app::web""#);
-            session.press_key(Key::Down, &view);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Down, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), "");
             assert!(marked(&session).is_empty());
         }
@@ -566,9 +567,9 @@ demo"
             // in bold would add it rather than take it out.
             let (mut session, view) = opened("navigate targets");
             down(&mut session, &view, 3);
-            session.press_key(Key::Enter, &view);
-            session.press_key(Key::Down, &view);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
+            session.press(Key::Down, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(marked(&session), ["app::dbx", "app::web"]);
 
             session.history_prev(&view);
@@ -578,7 +579,7 @@ demo"
             assert!(marked(&session).is_empty());
 
             // And a pick from there is run from there.
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), r#"target == "app::web""#);
             assert_eq!(marked(&session), ["app::web"]);
         }
@@ -587,9 +588,9 @@ demo"
         fn a_module_with_targets_inside_it_is_picked_as_a_prefix_of_them() {
             let (mut session, view) = opened("navigate targets");
             down(&mut session, &view, 2);
-            session.press_key(Key::Enter, &view);
-            session.press_key(Key::Down, &view);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
+            session.press(Key::Down, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"(target == "app::db::pool") | (target == "app::dbx")"#
@@ -598,10 +599,10 @@ demo"
             // `app::db::pool` is inside `app::db` and is taken out, since the
             // prefix takes it in; `app::dbx` starts with the same text but is
             // no module of it, and stays.
-            session.press_key(Key::Up, &view);
-            session.press_key(Key::Up, &view);
+            session.press(Key::Up, &view);
+            session.press(Key::Up, &view);
             assert_eq!(selected(&session, &view), "app::db");
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"(target == "app::dbx") | (target >>> "app::db")"#
@@ -610,7 +611,7 @@ demo"
 
             // Taken out, it is taken out and nothing more: what it took out is
             // not put back.
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), r#"target == "app::dbx""#);
             assert_eq!(marked(&session), ["app::dbx"]);
         }
@@ -621,7 +622,7 @@ demo"
             // line which would have done the same.
             let (mut session, view) = opened("navigate targets");
             down(&mut session, &view, 3);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.history_indicator(),
                 None,
@@ -806,7 +807,7 @@ src-gen.rs"
         fn a_model_with_no_files_says_so_rather_than_showing_an_empty_panel() {
             let (mut session, view) = opened_over(Model::new(), "navigate dirs");
             assert_eq!(session.sidebar_text(), "No files.");
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter, None);
         }
 
@@ -823,7 +824,7 @@ src-gen.rs"
             let (mut session, view) = opened("navigate dirs");
             // `src/data/model.rs`.
             down(&mut session, &view, 7);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"filename == "src/data/model.rs""#
@@ -833,11 +834,11 @@ src-gen.rs"
             // `src/data` takes it out, since the prefix takes it in;
             // `datax.rs` starts with the same text but is not in it.
             down(&mut session, &view, 1);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             for _ in 0..4 {
-                session.press_key(Key::Up, &view);
+                session.press(Key::Up, &view);
             }
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"(filename == "src/datax.rs") | (filename >>> "src/data")"#
@@ -846,9 +847,9 @@ src-gen.rs"
 
             // The absolute path is picked by the whole of its directory.
             for _ in 0..4 {
-                session.press_key(Key::Up, &view);
+                session.press(Key::Up, &view);
             }
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"((filename == "src/datax.rs") | (filename >>> "src/data")) | (filename >>> "/rustc")"#
@@ -1048,7 +1049,7 @@ serve |> request [request.1]
         fn a_model_with_no_events_says_so_rather_than_showing_an_empty_panel() {
             let (mut session, view) = opened_over(Model::new(), "navigate spans");
             assert_eq!(session.sidebar_text(), "No spans.");
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter, None);
         }
 
@@ -1064,7 +1065,7 @@ serve |> request [request.1]
             let (mut session, view) = opened("navigate spans");
             // `serve |> request.1 |> query`, by ids.
             down(&mut session, &view, 5);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"span == "serve.0 |> request.1 |> query.0""#
@@ -1073,8 +1074,8 @@ serve |> request [request.1]
 
             // `serve |> request.1` takes it out, since it takes in everything
             // inside it.
-            session.press_key(Key::Up, &view);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Up, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"span >>> "serve.0 |> request.1""#
@@ -1083,15 +1084,15 @@ serve |> request [request.1]
 
             // No span is ORed on like any other, as the test for no span.
             for _ in 0..4 {
-                session.press_key(Key::Up, &view);
+                session.press(Key::Up, &view);
             }
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"(span >>> "serve.0 |> request.1") | (!span)"#
             );
             assert_eq!(marked_lines(&session), [0, 4]);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"span >>> "serve.0 |> request.1""#
@@ -1099,9 +1100,9 @@ serve |> request [request.1]
 
             // `startup |> request.2` is not inside `serve`, and stays apart
             // from it.
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             down(&mut session, &view, 7);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"((span >>> "serve.0 |> request.1") | (!span)) | (span == "startup.0 |> request.2")"#
@@ -1118,7 +1119,7 @@ serve |> request [request.1]
             session.handle_input("navigate spans", &view);
             assert_eq!(marked_lines(&session), [1]);
             down(&mut session, &view, 1);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter, None);
         }
 
@@ -1129,7 +1130,7 @@ serve |> request [request.1]
             // the same name.
             let (mut session, view) = opened("navigate spans");
             down(&mut session, &view, 2);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             let state = crate::session::State {
                 view: crate::session::ViewMode::Events,
                 ..session.state.clone()
@@ -1244,21 +1245,21 @@ serve |> request [request.1]
             // Both workers, whichever id each has.
             let (mut session, view) = opened("navigate threads");
             down(&mut session, &view, 3);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), r#"thread == "worker""#);
             assert_eq!(shown(&session), ["a", "c"]);
             assert_eq!(marked_lines(&session), [3]);
 
             // A second is ORed on, and taken out again on its own.
-            session.press_key(Key::Up, &view);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Up, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(
                 session.state.filter_text(),
                 r#"(thread == "worker") | (thread == "main")"#
             );
             assert_eq!(marked_lines(&session), [2, 3]);
-            session.press_key(Key::Down, &view);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Down, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), r#"thread == "main""#);
         }
 
@@ -1267,11 +1268,11 @@ serve |> request [request.1]
             // Quoted, `9` would be the name `9`, which no thread has.
             let (mut session, view) = opened("navigate threads");
             down(&mut session, &view, 4);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), "thread == 9");
             assert_eq!(shown(&session), ["e"]);
             assert_eq!(marked_lines(&session), [4]);
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), "");
         }
 
@@ -1284,7 +1285,7 @@ serve |> request [request.1]
             ]);
             let (mut session, view) = opened_over(model, "navigate threads");
             assert_eq!(session.sidebar_text(), "7\nx");
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), r#"thread == "7""#);
             assert_eq!(shown(&session), ["named"]);
         }
@@ -1292,7 +1293,7 @@ serve |> request [request.1]
         #[test]
         fn no_thread_is_toggled_as_not_thread() {
             let (mut session, view) = opened("navigate threads");
-            session.press_key(Key::Enter, &view);
+            session.press(Key::Enter, &view);
             assert_eq!(session.state.filter_text(), "!thread");
             assert_eq!(shown(&session), ["f"]);
             assert_eq!(marked_lines(&session), [0]);

@@ -220,9 +220,12 @@ impl SpanNav {
         }
     }
 
-    /// Whether the root is at the top of the tree; see [`SpanNav::rooted`].
+    /// Whether the root is at the top of the tree: where left has gone up to
+    /// it, see [`SpanNav::rooted`], and where there are events but no spans for
+    /// them to be in, which would otherwise look like a log with nothing in it.
     pub(super) fn shows_root(&self, tree: &Tree) -> bool {
-        self.rooted && tree.window.is_none()
+        let only_root = tree.root.children.is_empty() && !tree.is_empty();
+        tree.window.is_none() && (self.rooted || only_root)
     }
 
     /// The span or event selected: neither on the root, which is no span of
@@ -991,6 +994,18 @@ mod tests {
                 "      "
             ]
         );
+    }
+
+    #[test]
+    fn events_with_no_spans_at_all_are_under_the_root() {
+        let tree = windowed(&[&[], &[]], None);
+        let mut nav = SpanNav::default();
+        assert_eq!(cells(&nav, &tree), ["<root> (2) ▸"]);
+        nav.expand(&tree, false, false);
+        assert_eq!(cells(&nav, &tree).len(), 4);
+        // There is nothing above it to go up to, so left only goes round.
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(cells(&nav, &tree), ["<root> (2) ▸"]);
     }
 
     #[test]

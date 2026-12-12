@@ -47,10 +47,12 @@ line is sure to run.
 | `lib.rs` | `Options` and its `validate`, `parse_input`, then `run_tui`. |
 | `errors.rs` | `Error`, `UserError` and `InputError`: a failure which ends the program, a line the user has to be told about, and where in that line it was. |
 | `data/json.rs` | `Event`, `Span`, `Level`: the wire format. Every field is `Option` because the JSON formatter gates each one behind a builder flag. |
-| `data/model.rs` | `Model`: events, spans, source files and directories, threads. |
+| `data/model.rs` | `Model`: events, spans, source files and directories, threads. A thread is its id and its name together, since an id is only unique in one process. |
+| `data/number.rs` | `Number`: a number from the log or a typed line, kept whole where it is whole, since an `f64` cannot tell ids past 2^53 apart. |
+| `data/equivalence.rs` | Which fields are read as one; see `Equivalences`. |
 | `data/filter.rs` | Reading a filter and a search term against an event, and ordering two events by a column. A `Predicate` is compiled into a `Filter` once per render, its literals read as what they are compared with, rather than for every event. |
-| `data/display.rs` | `render`: a `Model` and a `State` into the `Table` the main panel draws. |
-| `input/` | The `Input` trait; `FileInput` (reads only what was appended to each file, and every file again from the start when one was written again or cut short, which `Input::rewritten` reports) and `CommandInput` (`sh -c`, a reader thread per pipe, and the `Output` of lines which are not events); `Watcher`, a watch on the directories of the input files. |
+| `data/display.rs` | `Renderer`: a `Model` and a `State` into the `Table` the main panel draws, holding what every table of one rendering shares. `Cache` keeps renderings by `State`, and drops them all once the model's hash has changed. |
+| `input/` | The `Input` trait; `FileInput` (reads only what was appended to each file, and every file again from the start when one was written again or cut short, which `Input::rewritten` reports) and `CommandInput` (`sh -c`, a watchdog `sh` which kills the command's process group however this process ends, a reader thread per pipe, and the `Output` of lines which are not events); `Watcher`, a watch on the directories of the input files. |
 | `cmd/` | `Command` and `lookup_cmd`, which finds one, in `mod.rs`; a line into a `ParsedCmd` in `parse.rs`; its arguments in `args.rs`; `filter`'s grammar in `predicate.rs`. |
 | `cmd/cmds/` | One file per command, each an `impl Command` block and the function it runs. `COMMANDS` in `cmds/mod.rs` is the list, and the order the help prints them in; the helpers commands share are there too. `column_tree.rs` is behind `navigate`'s lists -- spans, files and targets as trees, threads flat (an `Axis` with no separator): each is an `Axis`, and picking a value toggles it in the filter, as the literal the `Axis` makes of it -- an unnamed thread's id is a number. |
 | `session/` | `Session`, `State` and the `SidebarController` trait in `mod.rs`; `ViewState`, the `View` trait and the status bar in `view.rs`; the frames a command can be walked back through in `history.rs`; the session file in `persist.rs`; the thread rereading watched input in `reload.rs`; a side bar of paths drawn as a tree in `tree.rs`, with the `branch` and `rail` every tree on the screen is drawn with. |
@@ -59,21 +61,32 @@ line is sure to run.
 Worth knowing before touching `model.rs`:
 
 - tracing's JSON carries no span ids, only a name and fields repeated on every event
-  in the span. Identity is inferred from the whole root-to-leaf path:
-  `SpanKey = (parent, name, field_digest)`.
+  in the span. Identity is inferred from the whole root-to-leaf path: the parent, the
+  name and the fields, as `write_span_key` writes them. So a field recorded after a span
+  has started (`Span::record`) makes the events after it those of another span, which
+  nothing in the output can tell from a second span of that name.
 - `EventId`, `SpanId`, `FileId` and `DirectoryId` are one-based `NonZeroUsize`
   newtypes, so `Option<Id>` is the same size as `Id`. `from_index`/`index` convert.
+  They are positions, so mean nothing in another model. Replacing the model goes through
+  `Session::replace_model`, which drops the ones the session keeps
+  (`Squash::unsquashed`); anything else which keeps an id has to be dropped there, or
+  checked against the model as `fields by current` does.
 - Lists are kept sorted as things are inserted (`event_position`, `span_position`,
   `binary_search_by`), never sorted afterwards -- events can arrive out of order and
   a span's `first_time` can move earlier after it has been placed.
-- The model's hash, which the render cache is keyed on, is folded together as things
+- The model's hash, which the render cache is checked against, is folded together as things
   arrive (`Model::mix`): each event, each new span's key and each new file's name.
   Anything new the model holds which an event names only by id has to be mixed in
   as it is interned, or two different models can hash the same.
+- The watch on the files named at start-up begins before they are read (`Watched`), so
+  a write between the two is not missed.
 - A watched file which only grew is read from where the last read stopped, and its
   events are added to the model (`Reloaded::Added`). Only a file written again or cut
   short -- told apart by the last bytes read no longer being where they were --
   rebuilds the model from scratch.
+- A parsed `json::Event` takes about ten times the memory of its line, so a whole log
+  of them is never held at once: `FileInput::read_into` puts each straight into the
+  model. Only a file written again still goes through the queue.
 
 Worth knowing before touching commands:
 
@@ -89,6 +102,11 @@ Worth knowing before touching commands:
   them runs.
 - A `-` is part of a word only between two word characters (`with-context`); anywhere
   else a leading `-` is a sign, so `a>-1` is `a`, `>`, `-1`.
+- A field's name is written with its quotes wherever a line is written out
+  (`field('a b')`, by `Column`'s `Display`), so that it can be read back in; a heading
+  has the bare name.
+- Text compared with `level`, `date` or `time` has to read as one, or the filter is
+  refused as it is typed (`check_literal`): it would otherwise be false of every event.
 - `id_label` (`cmds/mod.rs`) draws an id beside a name for both `fields` and
   `navigate`; `session::tree::is_inside` is the one check for a path being inside
   another, a level at a time.
@@ -138,7 +156,8 @@ Worth knowing before touching the side panel:
 - A `SidebarController` says what it is: whether it takes the focus as it opens,
   whether its lines are wrapped or cut short, and what it has selected. The view
   fits the text to the panel, since only the view knows how wide the panel is.
-- `Session::refresh_sidebar` is called after anything which changes the session, and
+- `Session::refresh_sidebar` is called after every line, every step through the history
+  and every wake of the TUI (`Tui::catch_up`, for a reload or a command's events), and
   hands the controller the frames, the state at the *newest* end of them and the state
   on the screen. They differ during a walk: the history side bar reads the newest --
   the entry the walk started from must not follow the screen -- and `navigate` reads
@@ -173,10 +192,12 @@ mistake until you know something, that something goes in a comment.
 
 **Tests.** `#[cfg(test)] mod tests` at the bottom of the file it tests; there is no
 `tests/` directory. Names are full sentences -- `an_empty_span_list_is_kept_as_one`,
-`the_side_panel_takes_a_quarter_of_the_width_on_the_right`. Tests use private fields
+`the_side_panel_takes_its_share_of_the_width_on_the_right`. Tests use private fields
 freely. Shared helpers (`event`, `model`, `typed`, `drawn`) go at the top of the test
 module. Cover the edge case, and say in a comment why that case matters. New code
-arrives with its tests.
+arrives with its tests. For anything about the wire format, use a line
+`tracing-subscriber` really printed rather than one written from memory: its output has
+quirks, such as a span's field called `name` repeating the key.
 
 **Errors.** Starting up: `Result<_, Vec<String>>`, collecting every problem and
 reporting them all, never just the first. Messages are lowercase with no trailing

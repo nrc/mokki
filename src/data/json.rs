@@ -1,6 +1,9 @@
 use std::{fmt, str::FromStr};
 
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error as _, MapAccess, Visitor},
+};
 use serde_json::{Map, Value};
 
 /// A single event as emitted by `tracing_subscriber::fmt().json()`.
@@ -81,17 +84,63 @@ impl Event {
 }
 
 /// A span in an event's `span` or `spans` entry: its fields plus its name.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Span {
     pub name: String,
 
     /// Set instead of the span's fields if the subscriber failed to render
     /// them as a JSON object.
-    #[serde(default)]
     pub field_error: Option<String>,
 
-    #[serde(flatten)]
     pub fields: Map<String, Value>,
+}
+
+/// Read by hand for a span with a field called `name`. The formatter writes
+/// the fields and then the span's own name into the one object, so such a span
+/// has the key twice: the last is the span's name, and the one before it is
+/// the field. A derived impl turns the line down for the duplicate.
+impl<'de> Deserialize<'de> for Span {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Span, D::Error> {
+        struct SpanVisitor;
+
+        impl<'de> Visitor<'de> for SpanVisitor {
+            type Value = Span;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a span")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Span, A::Error> {
+                let mut name = None;
+                let mut field_error = None;
+                let mut fields = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            if let Some(field) = name.replace(map.next_value()?) {
+                                fields.insert(key, field);
+                            }
+                        }
+                        "field_error" => field_error = map.next_value()?,
+                        _ => {
+                            fields.insert(key, map.next_value()?);
+                        }
+                    }
+                }
+                match name {
+                    Some(Value::String(name)) => Ok(Span {
+                        name,
+                        field_error,
+                        fields,
+                    }),
+                    Some(_) => Err(A::Error::custom("the name of a span is not a string")),
+                    None => Err(A::Error::missing_field("name")),
+                }
+            }
+        }
+
+        d.deserialize_map(SpanVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -122,12 +171,13 @@ impl fmt::Display for Level {
 
 /// The inverse of the `Display` impl above, for reading a level out of what a
 /// filter was typed with: `level >= warn` compares levels rather than the text
-/// they print as, so the text has to become one.
+/// they print as, so the text has to become one. In any case, since the log
+/// the user is reading it from has it in capitals.
 impl FromStr for Level {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Level, String> {
-        match s {
+        match s.to_ascii_lowercase().as_str() {
             "trace" => Ok(Level::Trace),
             "debug" => Ok(Level::Debug),
             "info" => Ok(Level::Info),
@@ -235,10 +285,15 @@ mod tests {
 
     #[test]
     fn a_name_which_is_no_level_is_reported_with_the_name() {
-        // Lowercase and whole, as the `Display` impl writes it -- unlike the
-        // JSON, which is uppercase, this is what a person types.
-        for name in ["WARN", "Warn", "warning", "", " warn"] {
+        for name in ["warning", "", " warn"] {
             assert!(name.parse::<Level>().is_err(), "`{name}`");
+        }
+    }
+
+    #[test]
+    fn a_level_is_read_from_its_name_in_any_case() {
+        for name in ["warn", "WARN", "Warn"] {
+            assert_eq!(name.parse(), Ok(Level::Warn), "`{name}`");
         }
     }
 
@@ -249,6 +304,24 @@ mod tests {
         assert_eq!(span.name, "bad");
         assert_eq!(span.field_error.as_deref(), Some("expected value"));
         assert!(span.fields.is_empty());
+    }
+
+    #[test]
+    fn a_span_with_a_field_called_name_keeps_both() {
+        // Emitted by tracing-subscriber 0.3 for `info_span!("open", name = "foo")`.
+        const LINE: &str = r#"{"timestamp":"2026-12-12T03:16:01.052376Z","level":"INFO","fields":{"message":"opening","size":1},"target":"gen","span":{"name":"foo","name":"open"},"spans":[{"name":"foo","name":"open"}]}"#;
+        let event: Event = serde_json::from_str(LINE).unwrap();
+        for span in event.span.iter().chain(event.spans.iter().flatten()) {
+            assert_eq!(span.name, "open");
+            assert_eq!(span.fields["name"], "foo");
+        }
+    }
+
+    #[test]
+    fn a_span_with_no_name_is_not_a_span() {
+        for json in ["{}", r#"{"a":1}"#, r#"{"name":1}"#] {
+            assert!(serde_json::from_str::<Span>(json).is_err(), "{json}");
+        }
     }
 
     #[test]

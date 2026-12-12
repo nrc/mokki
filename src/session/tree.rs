@@ -7,8 +7,7 @@ use crate::{
     cmd::args::shown,
     data::model::Model,
     session::{
-        History, Key, KeyPress, Scroll, Selection, Session, SidebarController, SidebarOverflow,
-        State, View,
+        History, Key, Scroll, Selection, Session, SidebarController, SidebarOverflow, State, View,
     },
 };
 
@@ -306,8 +305,8 @@ impl<S: TreeSource> SidebarController for TreeSidebar<S> {
         }
     }
 
-    fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View) {
-        match key.key {
+    fn on_press(&mut self, key: Key, session: &mut Session, view: &dyn View) {
+        match key {
             Key::Left => self.collapse(view),
             Key::Right => self.expand(view),
             Key::Enter | Key::Char(' ') => {
@@ -600,13 +599,13 @@ mod tests {
     #[test]
     fn left_collapses_the_selected_path_and_marks_it() {
         let (mut session, view, _) = opened(TREE);
-        session.press_key(Key::Down, &view);
-        session.press_key(Key::Left, &view);
+        session.press(Key::Down, &view);
+        session.press(Key::Left, &view);
         assert_eq!(session.sidebar_text(), "a\n├─ b ▸\n└─ e\nf");
         // The selection stays on it, and over its name but not the mark.
         assert_eq!(selected(&session, &view), (1, "b".to_owned()));
         // And the keys move through what is shown.
-        session.press_key(Key::Down, &view);
+        session.press(Key::Down, &view);
         assert_eq!(selected(&session, &view), (2, "e".to_owned()));
     }
 
@@ -615,13 +614,13 @@ mod tests {
         // A view with no side panel has no height to page by, so a page is
         // one line rather than none.
         let (mut session, view, _) = opened(TREE);
-        session.press_key(Key::End, &view);
+        session.press(Key::End, &view);
         assert_eq!(selected(&session, &view), (5, "f".to_owned()));
-        session.press_key(Key::PageDown, &view);
+        session.press(Key::PageDown, &view);
         assert_eq!(selected(&session, &view), (5, "f".to_owned()));
-        session.press_key(Key::PageUp, &view);
+        session.press(Key::PageUp, &view);
         assert_eq!(selected(&session, &view), (4, "e".to_owned()));
-        session.press_key(Key::Home, &view);
+        session.press(Key::Home, &view);
         assert_eq!(selected(&session, &view), (0, "a".to_owned()));
     }
 
@@ -629,14 +628,14 @@ mod tests {
     fn left_and_right_do_nothing_on_a_leaf() {
         let (mut session, view, _) = opened(TREE);
         let expanded = session.sidebar_text();
-        session.press_key(Key::Up, &view);
+        session.press(Key::Up, &view);
         for _ in 0..4 {
-            session.press_key(Key::Down, &view);
+            session.press(Key::Down, &view);
         }
         assert_eq!(selected(&session, &view), (4, "e".to_owned()));
-        session.press_key(Key::Left, &view);
+        session.press(Key::Left, &view);
         assert_eq!(session.sidebar_text(), expanded);
-        session.press_key(Key::Right, &view);
+        session.press(Key::Right, &view);
         assert_eq!(session.sidebar_text(), expanded);
         assert_eq!(selected(&session, &view), (4, "e".to_owned()));
     }
@@ -646,20 +645,20 @@ mod tests {
         let (mut session, view, _) = opened(TREE);
         // Collapsing the whole of `a` hides `c` with the rest, collapsed or
         // not.
-        session.press_key(Key::Left, &view);
+        session.press(Key::Left, &view);
         assert_eq!(session.sidebar_text(), "a ▸\nf");
         // Opened again, what is inside it comes back collapsed, to be opened
         // a level at a time -- `e` has nothing inside it, so is not.
-        session.press_key(Key::Right, &view);
+        session.press(Key::Right, &view);
         assert_eq!(session.sidebar_text(), "a\n├─ b ▸\n└─ e\nf");
         assert_eq!(selected(&session, &view), (0, "a".to_owned()));
-        session.press_key(Key::Down, &view);
-        session.press_key(Key::Right, &view);
+        session.press(Key::Down, &view);
+        session.press(Key::Right, &view);
         assert_eq!(session.sidebar_text(), "a\n├─ b\n│  └─ c ▸\n└─ e\nf");
         // A path shown already is left as it is: right does not open what is
         // collapsed below it.
-        session.press_key(Key::Up, &view);
-        session.press_key(Key::Right, &view);
+        session.press(Key::Up, &view);
+        session.press(Key::Right, &view);
         assert_eq!(session.sidebar_text(), "a\n├─ b\n│  └─ c ▸\n└─ e\nf");
     }
 
@@ -667,10 +666,10 @@ mod tests {
     fn a_collapsed_path_is_still_picked_as_a_parent() {
         // What is inside it is hidden, not gone.
         let (mut session, view, picked) = opened(TREE);
-        session.press_key(Key::Left, &view);
-        session.press_key(Key::Enter, &view);
-        session.press_key(Key::Down, &view);
-        session.press_key(Key::Enter, &view);
+        session.press(Key::Left, &view);
+        session.press(Key::Enter, &view);
+        session.press(Key::Down, &view);
+        session.press(Key::Enter, &view);
         assert_eq!(
             *picked.lock().unwrap(),
             [("a".to_owned(), true), ("f".to_owned(), false)]
@@ -681,7 +680,7 @@ mod tests {
     fn a_new_side_bar_opens_fully_expanded() {
         let (mut session, view, _) = opened(TREE);
         let expanded = session.sidebar_text();
-        session.press_key(Key::Left, &view);
+        session.press(Key::Left, &view);
         let source = Fixed {
             paths: strings(TREE),
             separator: Some("::"),
@@ -701,9 +700,9 @@ mod tests {
             ["a", "a::b", "a/c"]
         );
         let (mut session, view, picked) = opened_split(&["a", "a::b"], None);
-        session.press_key(Key::Left, &view);
+        session.press(Key::Left, &view);
         assert_eq!(session.sidebar_text(), "a\na::b");
-        session.press_key(Key::Enter, &view);
+        session.press(Key::Enter, &view);
         assert_eq!(*picked.lock().unwrap(), [("a".to_owned(), false)]);
     }
 
@@ -732,8 +731,8 @@ mod tests {
     #[test]
     fn a_side_bar_of_spans_hands_over_and_takes_what_is_collapsed_and_selected() {
         let (mut session, view) = spans_opened();
-        session.press_key(Key::Down, &view);
-        session.press_key(Key::Left, &view);
+        session.press(Key::Down, &view);
+        session.press(Key::Left, &view);
         assert_eq!(
             session.sidebar_span_fold(),
             Some(fold(&["a::b"], Some("a::b")))
@@ -750,8 +749,8 @@ mod tests {
         // have to open a span the same to stay in step.
         let (mut session, view) = spans_opened();
         let expanded = session.sidebar_text();
-        session.press_key(Key::Left, &view);
-        session.press_key(Key::Right, &view);
+        session.press(Key::Left, &view);
+        session.press(Key::Right, &view);
         assert_eq!(session.sidebar_text(), expanded);
     }
 

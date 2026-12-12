@@ -16,8 +16,8 @@ use crate::data::display::{self, Data, DataKind};
 use crate::data::model::Model;
 use crate::input::InputSource;
 use crate::session::{
-    Completion, History, Key, KeyPress, Scroll, Selection, Session, SidebarController,
-    SidebarOverflow, State, View,
+    Completion, History, Key, Scroll, Selection, Session, SidebarController, SidebarOverflow,
+    State, View,
 };
 
 /// A key press with no modifiers.
@@ -76,7 +76,7 @@ pub(super) struct FakeSidebar {
     /// edge, with a selected row which the panel keeps in the middle, as
     /// the history side bar is. `Some` gives the line the selection is on.
     pub(super) listing: Option<usize>,
-    pub(super) keys: Arc<Mutex<Vec<KeyPress>>>,
+    pub(super) keys: Arc<Mutex<Vec<Key>>>,
 }
 impl FakeSidebar {
     pub(super) fn new(title: &'static str, text: &'static str) -> FakeSidebar {
@@ -132,9 +132,9 @@ impl SidebarController for FakeSidebar {
         self.text.to_owned()
     }
 
-    fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
+    fn on_press(&mut self, key: Key, _session: &mut Session, view: &dyn View) {
         self.keys.lock().unwrap().push(key);
-        let by = match key.key {
+        let by = match key {
             Key::Up => Scroll::Up,
             Key::Down => Scroll::Down,
             Key::PageUp => Scroll::PageUp,
@@ -261,7 +261,7 @@ pub(super) fn show_side_bar(
     session: &Arc<Mutex<Session>>,
     title: &'static str,
     text: &'static str,
-) -> Arc<Mutex<Vec<KeyPress>>> {
+) -> Arc<Mutex<Vec<Key>>> {
     let side_bar = FakeSidebar::new(title, text);
     let keys = Arc::clone(&side_bar.keys);
     let mut session = session.lock().unwrap();

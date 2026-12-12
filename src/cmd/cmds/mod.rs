@@ -12,7 +12,7 @@ use crate::{
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, KeyPress, Scroll, Session, SidebarController, SidebarOverflow, View},
+    session::{Completion, Key, Scroll, Session, SidebarController, SidebarOverflow, View},
 };
 
 /// The list of columns at the foot of the help of every command which takes a
@@ -161,18 +161,18 @@ impl SidebarController for TextSidebar {
         self.bold.clone()
     }
 
-    fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
+    fn on_press(&mut self, key: Key, _session: &mut Session, view: &dyn View) {
         scroll_page(key, view);
     }
 }
 
 /// Move a side bar which is a page to read by the key pressed on it, for
 /// [`TextSidebar`] and the side bar `show` opens.
-fn scroll_page(key: KeyPress, view: &dyn View) {
+fn scroll_page(key: Key, view: &dyn View) {
     // Everything else is nothing to do with reading a page: the keys which
     // run commands are the command input's, and the user is one esc away from
     // them.
-    if let Some(by) = Scroll::from_key(key.key) {
+    if let Some(by) = Scroll::from_key(key) {
         view.scroll_sidebar(by);
     }
 }
@@ -655,12 +655,15 @@ fn writable(field: &str) -> Option<String> {
 /// Whether `text` reads back as itself typed without quotes: a word, which `.`
 /// carries on but does not start.
 fn is_bare(text: &str) -> bool {
-    text.starts_with(is_word) && text.chars().all(|c| is_word(c) || c == '.')
+    // Two dots are a range.
+    text.starts_with(is_word)
+        && text.chars().all(|c| is_word(c) || c == '.')
+        && !text.contains("..")
 }
 
 /// Text as it has to be typed to be one argument holding exactly it: bare when
 /// it is a plain word, and quoted when it holds anything else.
-fn typed(text: &str) -> String {
+pub(super) fn typed(text: &str) -> String {
     match is_bare(text) {
         true => text.to_owned(),
         false => quote(text, '\''),

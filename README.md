@@ -19,6 +19,7 @@ Currently just a TUI, but designed to support multiple frontends. Can run a prog
   - To sort by a field and hide any events without that field: `sort field(foo)!` (this might work better in events view, use `v e` to switch).
   - To group by message and a field: `g message field(foo)`.
   - To find outliers in a column (keeping the current filter): `f &= out(field(foo))`.
+- tracing's JSON output has no span ids, so Mökki tells spans apart by name, fields, and parent. Recording a field after a span has started (`Span::record`) therefore shows as a second span from that point on.
 
 ## Usage
 

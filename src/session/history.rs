@@ -77,6 +77,12 @@ impl History {
         &self.frames
     }
 
+    pub(super) fn states_mut(&mut self) -> impl Iterator<Item = &mut State> {
+        self.frames
+            .iter_mut()
+            .map(|frame| &mut frame.snapshot.state)
+    }
+
     /// The number of the oldest entry, which is also how many frames there
     /// are: the entries are numbered back from 0, the state the session is in
     /// now, so the oldest frame is as far back as there are frames.

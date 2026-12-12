@@ -7,7 +7,7 @@ use crate::{
     },
     data::model::Model,
     input::{InputSource, Output, Pipe},
-    session::{Completion, KeyPress, Session, SidebarController, View},
+    session::{Completion, Key, Session, SidebarController, View},
 };
 
 impl Command {
@@ -148,7 +148,7 @@ impl SidebarController for OutputSidebar {
         true
     }
 
-    fn on_press(&mut self, key: KeyPress, _session: &mut Session, view: &dyn View) {
+    fn on_press(&mut self, key: Key, _session: &mut Session, view: &dyn View) {
         scroll_page(key, view);
     }
 }

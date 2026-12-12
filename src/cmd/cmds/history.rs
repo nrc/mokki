@@ -10,8 +10,8 @@ use crate::{
     data::model::Model,
     input::InputSource,
     session::{
-        Completion, History, Key, KeyPress, Scroll, Selection, Session, SidebarController,
-        SidebarOverflow, State, View,
+        Completion, History, Key, Scroll, Selection, Session, SidebarController, SidebarOverflow,
+        State, View,
     },
 };
 
@@ -163,15 +163,14 @@ impl SidebarController for HistorySidebar {
     /// the session's history: the state under the panel changes with it, as it
     /// does for shift and the arrows at the command input.
     ///
-    /// Shift is nothing to do with it here -- the arrows alone are the panel's
-    /// once it has the focus -- so shift and an arrow does what the arrow
-    /// does, which is what a user coming from the command input will press.
-    fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View) {
+    /// Shift and an arrow arrives as the arrow, which is what a user coming from
+    /// the command input will press.
+    fn on_press(&mut self, key: Key, session: &mut Session, view: &dyn View) {
         // Read from the session, which is where the selection lives: the side
         // bar is drawing the walk rather than keeping one of its own.
         let frames = session.history().entry_count();
         let selected = session.history().selected_entry();
-        let to = match key.key {
+        let to = match key {
             // A digit jumps straight to that entry, which is what the numbers
             // down the side of the panel are for.
             Key::Char(c) if c.is_ascii_digit() => {
@@ -359,18 +358,6 @@ mod tests {
         assert!(shown.contains("\n     Filter: "), "{shown}");
     }
 
-    /// Press a key on whatever side bar the session is showing.
-    fn press(session: &mut Session, view: &Blind, key: Key, shift: bool) {
-        session.press(
-            KeyPress {
-                key,
-                ctrl: false,
-                shift,
-            },
-            view,
-        );
-    }
-
     /// The number of the entry the side bar has the selection on, read off the
     /// line the view was told to mark -- which is the line the user sees.
     fn selected(session: &Session, view: &Blind) -> usize {
@@ -434,18 +421,18 @@ mod tests {
         // Up the panel is back in time, so home is the oldest entry rather
         // than entry 0.
         let (mut session, view) = opened(&["search one", "search two"]);
-        press(&mut session, &view, Key::Home, false);
+        session.press(Key::Home, &view);
         assert_eq!(selected(&session, &view), 2);
         assert!(
             showing(&session).contains("Showing all events"),
             "{}",
             showing(&session)
         );
-        press(&mut session, &view, Key::End, false);
+        session.press(Key::End, &view);
         assert_eq!(selected(&session, &view), 0);
         // A page with no side panel to measure is one line, which is half an
         // entry: still a whole entry moved.
-        press(&mut session, &view, Key::PageUp, false);
+        session.press(Key::PageUp, &view);
         assert_eq!(selected(&session, &view), 1);
     }
 
@@ -460,7 +447,7 @@ mod tests {
             showing(&session)
         );
 
-        press(&mut session, &view, Key::Up, false);
+        session.press(Key::Up, &view);
         assert_eq!(selected(&session, &view), 1);
         assert!(
             showing(&session).contains("Search: \"one\""),
@@ -477,7 +464,7 @@ mod tests {
             Some(("search one".to_owned(), 2, 2))
         );
 
-        press(&mut session, &view, Key::Up, false);
+        session.press(Key::Up, &view);
         assert_eq!(selected(&session, &view), 2);
         assert!(
             showing(&session).contains("Showing all events"),
@@ -485,7 +472,7 @@ mod tests {
             showing(&session)
         );
 
-        press(&mut session, &view, Key::Down, false);
+        session.press(Key::Down, &view);
         assert_eq!(selected(&session, &view), 1);
         assert!(
             showing(&session).contains("Search: \"one\""),
@@ -503,7 +490,7 @@ mod tests {
         let (mut session, view) = opened(&["search one", "search two"]);
         assert!(panel_of(&session).ends_with("   0 > search two\n     Search: \"two\""));
 
-        press(&mut session, &view, Key::Up, false);
+        session.press(Key::Up, &view);
         assert_eq!(selected(&session, &view), 1);
         // The screen has gone back to what the first search showed ...
         assert!(showing(&session).contains("Search: \"one\""));
@@ -527,7 +514,7 @@ mod tests {
         // keeps is the one just abandoned, so keeping it would list that state
         // twice under a line the session did not take.
         let (mut session, view) = opened(&["search one", "search two"]);
-        press(&mut session, &view, Key::Up, false);
+        session.press(Key::Up, &view);
         session.handle_input("search three", &view);
 
         assert_eq!(
@@ -551,12 +538,12 @@ mod tests {
         // must not have to be undone before the next one moves anything.
         let (mut session, view) = opened(&["search one"]);
         for _ in 0..3 {
-            press(&mut session, &view, Key::Up, false);
+            session.press(Key::Up, &view);
         }
         assert_eq!(selected(&session, &view), 1);
 
         for _ in 0..3 {
-            press(&mut session, &view, Key::Down, false);
+            session.press(Key::Down, &view);
         }
         assert_eq!(selected(&session, &view), 0);
         // Back where it started, which is not walking the history at all.
@@ -564,31 +551,19 @@ mod tests {
     }
 
     #[test]
-    fn shift_and_an_arrow_does_what_the_arrow_does() {
-        // Shift and the arrows walk the history from the command input, so a
-        // user who moves the focus here and keeps pressing them must not find
-        // that they have stopped working.
-        let (mut session, view) = opened(&["search one", "search two"]);
-        press(&mut session, &view, Key::Up, true);
-        assert_eq!(selected(&session, &view), 1);
-        press(&mut session, &view, Key::Down, true);
-        assert_eq!(selected(&session, &view), 0);
-    }
-
-    #[test]
     fn a_digit_jumps_straight_to_that_entry() {
         let (mut session, view) = opened(&["search one", "search two"]);
-        press(&mut session, &view, Key::Char('2'), false);
+        session.press(Key::Char('2'), &view);
         assert_eq!(selected(&session, &view), 2);
         assert!(showing(&session).contains("Showing all events"));
 
-        press(&mut session, &view, Key::Char('0'), false);
+        session.press(Key::Char('0'), &view);
         assert_eq!(selected(&session, &view), 0);
         assert!(showing(&session).contains("Search: \"two\""));
 
         // A digit past the oldest entry names nothing, so it does nothing --
         // it is a key with no frame behind it rather than a mistake to report.
-        press(&mut session, &view, Key::Char('9'), false);
+        session.press(Key::Char('9'), &view);
         assert_eq!(selected(&session, &view), 0);
     }
 

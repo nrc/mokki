@@ -9,7 +9,7 @@ use crate::{
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session, ViewMode},
+    session::{Completion, Session, State, ViewMode},
 };
 
 impl Command {
@@ -34,7 +34,7 @@ With no argument, resets grouping.
                     ViewMode::Grouped(columns) => format!("Grouped by: {}", joined(columns, ", ")),
                     _ => "Ungrouped".to_owned(),
                 },
-                reset: |state| state.view = ViewMode::Events,
+                reset: ungroup,
             }),
             shorthand: Shorthand::Abbrev,
             exec: group,
@@ -48,12 +48,18 @@ fn group(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     for arg in &args {
         columns.extend(parse_column(&session.model, arg)?);
     }
-    session.state.view = if columns.is_empty() {
-        ViewMode::Events
-    } else {
-        ViewMode::Grouped(columns)
-    };
+    match columns.is_empty() {
+        true => ungroup(&mut session.state),
+        false => session.state.view = ViewMode::Grouped(columns),
+    }
     Ok(())
+}
+
+/// Back to the events view if it is grouped; the spans view is not.
+fn ungroup(state: &mut State) {
+    if matches!(state.view, ViewMode::Grouped(_)) {
+        state.view = ViewMode::Events;
+    }
 }
 
 /// The columns an argument groups by: one column, named by a prefix -- `lev` is
@@ -150,6 +156,16 @@ mod tests {
         let mut session = exec_args(&Command::group(), "level").unwrap();
         exec(&mut session, &Command::group(), "").unwrap();
         assert_eq!(session.state.view, ViewMode::Events);
+    }
+
+    #[test]
+    fn dropping_a_grouping_which_is_not_there_leaves_the_spans_view_alone() {
+        let mut session = crate::cmd::cmds::session();
+        for line in ["group", "reset group"] {
+            session.state.view = ViewMode::Spans;
+            session.handle_input(line, &Blind::default());
+            assert_eq!(session.state.view, ViewMode::Spans, "`{line}`");
+        }
     }
 
     #[test]

@@ -5,13 +5,13 @@ use std::sync::Arc;
 use super::prompt::Action;
 use super::{Tui, scrolled};
 use crate::data::display::{self, DataKind};
-use crate::session::{CurrentSelection, Key, KeyPress, Scroll, View};
+use crate::session::{CurrentSelection, Key, Scroll, View};
 use std::mem::take;
 
 /// The scroll `key` asks for in the main panel: read as a side bar's keys are,
 /// so that the same keys move both panels the same way.
 fn scroll_of(key: KeyEvent) -> Option<Scroll> {
-    key_press(key).and_then(|press| Scroll::from_key(press.key))
+    key_press(key).and_then(Scroll::from_key)
 }
 
 /// A key press in the terminal's terms, as the session's.
@@ -19,8 +19,8 @@ fn scroll_of(key: KeyEvent) -> Option<Scroll> {
 /// `None` for a key the session has no name for -- a function key, say: a side
 /// bar can only act on the keys it can be told about, so one it could not be
 /// told about is not sent at all.
-fn key_press(key: KeyEvent) -> Option<KeyPress> {
-    let code = match key.code {
+fn key_press(key: KeyEvent) -> Option<Key> {
+    Some(match key.code {
         KeyCode::Char(c) => Key::Char(c),
         KeyCode::Up => Key::Up,
         KeyCode::Down => Key::Down,
@@ -36,12 +36,6 @@ fn key_press(key: KeyEvent) -> Option<KeyPress> {
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Delete => Key::Delete,
         _ => return None,
-    };
-
-    Some(KeyPress {
-        key: code,
-        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
-        shift: key.modifiers.contains(KeyModifiers::SHIFT),
     })
 }
 
@@ -277,7 +271,7 @@ impl Tui {
 
     /// Hand a side bar which follows the spans view's selection what is
     /// selected now: nothing, unless the main panel shows the spans view.
-    fn sync_current(&mut self) {
+    pub(super) fn sync_current(&self) {
         let current = self
             .shown_tree()
             .and_then(|tree| self.span_nav.current(&tree));
@@ -384,8 +378,7 @@ impl Tui {
         };
 
         // Everything else goes to the side bar's controller while its panel has
-        // the focus -- modifiers and all, since what a side bar does with a key
-        // is its own business. Esc is the exception: it closes the bar, which
+        // the focus, whatever modifiers are on it. Esc is the exception: it closes the bar, which
         // is what the status bar tells the user it does, so the controller
         // never sees it and cannot keep the user in there.
         if self.focus == Focus::Side && key.code != KeyCode::Esc {
@@ -988,45 +981,12 @@ mod tests {
 
         tui.handle_event(press(KeyCode::Char('x')));
         tui.handle_event(press(KeyCode::Enter));
-        // Modified keys reach it too: what a side bar makes of a chord is its
-        // own business, unlike in the command input, where they are kept free.
-        tui.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Char('f'),
-            KeyModifiers::CONTROL,
-        )));
-        assert_eq!(
-            *keys.lock().unwrap(),
-            [
-                KeyPress {
-                    key: Key::Char('x'),
-                    ctrl: false,
-                    shift: false,
-                },
-                KeyPress {
-                    key: Key::Enter,
-                    ctrl: false,
-                    shift: false,
-                },
-                KeyPress {
-                    key: Key::Char('f'),
-                    ctrl: true,
-                    shift: false,
-                },
-            ]
-        );
+        assert_eq!(*keys.lock().unwrap(), [Key::Char('x'), Key::Enter]);
 
         // Shift and the arrows walk the session's history from the command
-        // input, but the side bar's keys are the side bar's: it is told which
-        // arrow, and that shift was on it, and makes of that what it likes.
+        // input, but here they are the arrows.
         tui.handle_event(shift_arrow(true));
-        assert_eq!(
-            keys.lock().unwrap().last(),
-            Some(&KeyPress {
-                key: Key::Up,
-                ctrl: false,
-                shift: true,
-            })
-        );
+        assert_eq!(keys.lock().unwrap().last(), Some(&Key::Up));
 
         // Esc closes the bar rather than reaching it, and ctrl-tab moves the
         // focus on, so neither is added to the list.
@@ -1038,7 +998,7 @@ mod tests {
         tui.focus = Focus::Side;
         tui.handle_event(press(KeyCode::Esc));
         assert!(!session.lock().unwrap().has_sidebar());
-        assert_eq!(keys.lock().unwrap().len(), 4);
+        assert_eq!(keys.lock().unwrap().len(), 3);
     }
     #[test]
     fn the_prompt_keeps_the_line_as_it_was_typed_whatever_the_history_keeps() {
@@ -1166,6 +1126,46 @@ mod tests {
         // Typed, the line moves the focus to the side bar as any list does.
         run_lines(&mut tui, &["fields by current"]);
         assert_eq!(tui.focus, Focus::Side);
+    }
+    #[test]
+    fn the_selected_event_s_fields_are_let_go_of_with_the_files_it_was_in() {
+        let dir = crate::TempDir::new();
+        let file = dir.write(
+            "a.log",
+            concat!(
+                r#"{"level":"INFO","fields":{"message":"m","x":1},"spans":[{"name":"a"}]}"#,
+                "\n"
+            ),
+        );
+        let mut tui = tui();
+        run_lines(
+            &mut tui,
+            &[&format!("open '{}'", file.display()), "view spans"],
+        );
+        tui.focus = Focus::Main;
+        for key in [KeyCode::Right, KeyCode::Down, KeyCode::Char('f')] {
+            tui.handle_event(press(key));
+        }
+        let text = |tui: &Tui| tui.session().sidebar_text();
+        assert!(text(&tui).contains("x"), "{}", text(&tui));
+
+        // The event's id is one the empty model does not hold.
+        run_lines(&mut tui, &["close all"]);
+        assert!(text(&tui).starts_with("Nothing selected"), "{}", text(&tui));
+    }
+    #[test]
+    fn a_side_bar_lists_what_has_been_read_since_it_opened() {
+        let mut tui = tui();
+        run_lines(&mut tui, &["navigate targets"]);
+        tui.session()
+            .model
+            .extend([serde_json::from_str::<crate::data::json::Event>(
+                r#"{"level":"INFO","fields":{},"target":"late"}"#,
+            )
+            .unwrap()]);
+        tui.catch_up();
+        let shown = tui.shown.borrow();
+        assert!(shown.side_bar.as_ref().unwrap().text.contains("late"));
     }
     #[test]
     fn h_in_the_main_panel_opens_the_help() {

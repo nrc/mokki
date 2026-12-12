@@ -6,3 +6,4 @@ pub mod equivalence;
 pub mod filter;
 pub mod json;
 pub mod model;
+pub mod number;

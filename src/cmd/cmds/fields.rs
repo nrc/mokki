@@ -15,7 +15,7 @@ use crate::{
     data::model::Model,
     input::InputSource,
     session::{
-        Breaks, Completion, CurrentSelection, History, Key, KeyPress, Scroll, Selection, Session,
+        Breaks, Completion, CurrentSelection, History, Key, Scroll, Selection, Session,
         SidebarController, SidebarOverflow, State, View, joined, tree,
     },
 };
@@ -468,14 +468,14 @@ impl SidebarController for FieldsSidebar {
         self.listing.breaks.clone()
     }
 
-    fn on_press(&mut self, key: KeyPress, session: &mut Session, view: &dyn View) {
+    fn on_press(&mut self, key: Key, session: &mut Session, view: &dyn View) {
         let Place { entry, inside } = self.place;
         let fields = self
             .listing
             .entries
             .get(entry)
             .map_or(0, |entry| entry.inside.len());
-        let place = match (key.key, inside) {
+        let place = match (key, inside) {
             // Inside a group, round its fields rather than out of it: left is
             // the way out.
             (Key::Up, Some(i)) => Place {
@@ -980,6 +980,11 @@ fn listing(model: &Model, by: By, filter: &Filter, current: Option<CurrentSelect
         (By::Event, _) => grouped(groups(model), filter),
         (By::Span, _) => spanned(model, filter),
         (By::Current, None) => Listing::default(),
+        // From a model since replaced by a shorter one: the view says what is
+        // selected in this one once it has drawn it.
+        (By::Current, Some(CurrentSelection::Event(id))) if id.index() >= model.event_count() => {
+            Listing::default()
+        }
         (By::Current, Some(CurrentSelection::Event(id))) => {
             let names = model.event_field_names(id);
             let message = model.event_message(id);
@@ -1856,7 +1861,7 @@ mod tests {
 
     fn press(session: &mut Session, view: &Blind, keys: &[Key]) {
         for key in keys {
-            session.press_key(*key, view);
+            session.press(*key, view);
         }
     }
 

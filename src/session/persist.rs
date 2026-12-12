@@ -252,7 +252,7 @@ mod tests {
             filter: Some(Predicate::Binary(
                 Box::new(Predicate::Atom(Atom::Column(Column::Level))),
                 Symbol::Gte,
-                Box::new(Predicate::Atom(Atom::Number(3.0))),
+                Box::new(Predicate::Atom(Atom::Number(3.0.into()))),
             )),
             sort_filters: vec![Column::Span],
             search: Some("boom".to_owned()),
@@ -283,7 +283,7 @@ mod tests {
             Box::new(Predicate::Atom(Atom::Column(Column::Line))),
             Symbol::Within,
             Box::new(Predicate::Atom(Atom::Range(Range {
-                start: Box::new(Atom::Number(-1.5)),
+                start: Box::new(Atom::Number((-1.5).into())),
                 end: Box::new(Atom::String("10".to_owned())),
                 inclusive: true,
             }))),

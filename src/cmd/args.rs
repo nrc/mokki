@@ -1,4 +1,4 @@
-use std::{convert::Infallible, fmt, mem::take, str::FromStr};
+use std::{convert::Infallible, fmt, str::FromStr};
 
 use crate::{InputError, UserError};
 
@@ -95,7 +95,7 @@ pub struct Atom {
 ///
 /// A quoted value keeps its text and not its quotes, as a quoted [`Atom`]
 /// does, so the text is what was typed apart from those.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pair {
     text: String,
     /// Byte offsets into `text`, not character positions: this is sliced
@@ -144,7 +144,7 @@ impl Pair {
 /// A module path is what a target is, and quoting one to get it past the `:`
 /// of a pair is a chore; `::` is never the start of a pair's value, so it is
 /// free to mean this instead.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Path {
     /// One atom per word, each where it was typed, and none of them quoted.
     ///
@@ -196,12 +196,6 @@ impl ParsedArg {
             kind: ParsedArgKind::atom(text.to_owned(), true, narrow(position)),
             closed: false,
         }
-    }
-
-    /// An argument which the line goes on past, as every argument but the last
-    /// one of a half-typed line does.
-    pub(crate) fn closed(kind: ParsedArgKind) -> ParsedArg {
-        ParsedArg { kind, closed: true }
     }
 
     /// Where the argument was typed, as `(position, length)`, or `None` for an
@@ -565,28 +559,20 @@ impl OpenGroup {
     }
 }
 
-/// What [`parse_args_and_positions`] is in the middle of reading. Groups are
-/// not here: those are on its stack.
+/// What a [`Lexer`] is in the middle of reading. Groups are not here: those are
+/// on its stack. Nor is anything quoted, which is read in one go.
 enum Lexing {
-    Atom {
-        text: String,
-        quoted: bool,
-        position: u32,
-    },
+    /// The text so far, and where it started.
+    Atom(String, usize),
     Path(Path),
-    Pair(Pair),
-}
-
-/// The error for a character which can go nowhere it has been typed.
-fn unexpected(i: usize, c: char) -> UserError {
-    InputError::new(i, 1, format!("Unexpected character in arguments: `{c}`")).into()
+    /// The pair, and where its name started.
+    Pair(Pair, usize),
 }
 
 /// The arguments of a line.
 ///
 /// Only the arguments: whoever needs to know where each of them was typed
 /// wants [`parse_args_and_positions`] instead.
-#[cfg(test)]
 pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, UserError> {
     Ok(parse_args_and_positions(input)?.0)
 }
@@ -605,541 +591,404 @@ pub fn parse_args(input: &str) -> Result<Vec<ParsedArg>, UserError> {
 pub(super) fn parse_args_and_positions(
     input: &str,
 ) -> Result<(Vec<ParsedArg>, Vec<usize>), UserError> {
-    let mut result = Vec::new();
-    // One entry per argument in `result`, pushed with it.
-    let mut positions = Vec::new();
-    // The groups whose `)` has not been read yet, innermost last.
-    let mut stack: Vec<OpenGroup> = Vec::new();
-    let mut state = None;
-    let mut quoted = None;
-    // Where the things which have to be closed were opened. An error about
-    // something left unfinished points at where it began, which is by then
-    // well behind the character being read, so each of these is remembered as
-    // it is opened: the quote in `quote_pos`, the `:` of a pair in `pair_pos`,
-    // and every open paren on `stack`.
-    let mut quote_pos = 0;
-    let mut pair_pos = 0;
-    // Where the backslash of an escape being read was, for the error about an
-    // escape which spells nothing -- and `None` the rest of the time, which is
-    // what says the character being read is its own.
-    let mut escape: Option<usize> = None;
-    // The position one past the last character, for spans which run to the end
-    // of the arguments.
-    let end = input.chars().count();
-    // For the one place a character is read before it is reached: whether a
-    // `:` is the first half of a `::`.
-    let chars: Vec<char> = input.chars().collect();
-    // How many of the characters after this one have been read with it, and
-    // are passed over: the second `:` of a `::`, and the rest of a `..` or a
-    // `..=`.
-    let mut skip = 0;
+    let mut lexer = Lexer {
+        chars: input.chars().collect(),
+        at: 0,
+        state: None,
+        stack: Vec::new(),
+        args: Vec::new(),
+        positions: Vec::new(),
+    };
+    // A space after the end finishes whatever was still being typed.
+    while lexer.at <= lexer.chars.len() {
+        let c = lexer.peek(0).unwrap_or(' ');
+        lexer.read(c)?;
+        lexer.at += 1;
+    }
+    lexer.finish()
+}
 
-    // Whether the character being read closes what it ends. Everything the
-    // user typed does; the only one which does not is the space added after
-    // the input to finish whatever was still being typed, which is how the
-    // last argument of a half-typed line comes back open.
-    let mut closes;
-    // The index of the character being read, for the same reason `closes` is
-    // here: `push!` is written before the loop, so the loop's own variables
-    // are not in scope inside it.
-    let mut index;
+/// Reads a line a character at a time; see [`parse_args_and_positions`].
+///
+/// Every argument is pushed by the character which ends it, with
+/// [`Lexer::at`] still on that character. One which reads past it moves `at` to
+/// the last character it took.
+struct Lexer {
+    chars: Vec<char>,
+    /// The index of the character being read, which is past the last of them
+    /// for the space which ends the line.
+    at: usize,
+    state: Option<Lexing>,
+    /// The groups whose `)` has not been read yet, innermost last.
+    stack: Vec<OpenGroup>,
+    /// The finished arguments outside every group, and where each was typed.
+    args: Vec<ParsedArg>,
+    positions: Vec<usize>,
+}
 
-    // Every argument is pushed by the character which ends it, so that
-    // character is what says whether the argument is closed -- every one of
-    // them does, except the space this parser adds after the end of the input
-    // to finish whatever was still being typed.
-    // An argument finished: into the group it is in, or, outside every group,
-    // onto the line along with where it was typed.
-    macro_rules! emit {
-        ($arg:expr, $at:expr) => {
-            let arg = $arg;
-            match stack.last_mut() {
-                Some(open) => open.args.push(arg),
-                None => {
-                    positions.push($at);
-                    result.push(arg);
-                }
+impl Lexer {
+    /// The character `ahead` of the one being read.
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.chars.get(self.at + ahead).copied()
+    }
+
+    /// Whether the character being read was typed, and so closes what it ends:
+    /// the last argument of a half-typed line is left open.
+    fn closes(&self) -> bool {
+        self.at < self.chars.len()
+    }
+
+    /// The width of something which started at `start` and ends where the
+    /// lexer is. An escape counts as the two characters it was typed as.
+    fn width_from(&self, start: usize) -> u16 {
+        narrow_width(narrow(self.at - start))
+    }
+
+    /// The error for a character which can go nowhere it has been typed.
+    fn unexpected(&self, c: char) -> UserError {
+        InputError::new(
+            self.at,
+            1,
+            format!("Unexpected character in arguments: `{c}`"),
+        )
+        .into()
+    }
+
+    /// An error about something left unfinished, from where it was opened to
+    /// the end of the line: the span the missing character would have closed.
+    fn unfinished(&self, from: usize, message: &str) -> InputError {
+        InputError::new(from, self.chars.len() - from, message.to_owned())
+    }
+
+    fn pair_without_value(&self, position: usize) -> UserError {
+        self.unfinished(
+            position,
+            "Expected an atom (quoted or unquoted) after `:`, found end of arguments",
+        )
+        .into()
+    }
+
+    /// An argument finished, which was typed from `position`: into the group it
+    /// is in, or onto the line.
+    fn emit(&mut self, kind: ParsedArgKind, closed: bool, position: usize) {
+        let arg = ParsedArg { kind, closed };
+        match self.stack.last_mut() {
+            Some(open) => open.args.push(arg),
+            None => {
+                self.positions.push(position);
+                self.args.push(arg);
             }
-        };
+        }
     }
 
-    macro_rules! push {
-        (path $p:expr) => {
-            let mut p = $p;
-            let first = p.segments[0].position;
-            // Only the last word is still open: each of the others was
-            // measured as the `::` after it was read.
-            let last = p.segments.last_mut().unwrap();
-            last.width = narrow_width(narrow(index).saturating_sub(last.position));
-            emit!(
-                ParsedArg {
-                    kind: ParsedArgKind::Path(p),
-                    closed: closes,
-                },
-                first as usize
-            );
+    fn emit_atom(&mut self, text: String, position: usize) {
+        let atom = Atom {
+            text,
+            quoted: false,
+            position: narrow(position),
+            width: self.width_from(position),
         };
-        (pair $p:expr) => {
-            // A pair is typed from its name, which is where the `:` was
-            // remembered from.
-            emit!(
-                ParsedArg {
-                    kind: ParsedArgKind::Pair($p),
-                    closed: closes,
-                },
-                pair_pos as usize
-            );
-        };
-        (range) => {
-            // Read whole as soon as its first `.` is, since neither `.` nor
-            // `..` is anything on its own: `..=` if an `=` follows, and `..`
-            // otherwise.
-            let width = if chars.get(index + 2) == Some(&'=') {
-                3
-            } else {
-                2
-            };
-            emit!(
-                ParsedArg {
-                    kind: ParsedArgKind::Atom(Atom {
-                        text: chars[index..index + width].iter().collect(),
-                        quoted: false,
-                        position: narrow(index),
-                        width: narrow_width(narrow(width)),
-                    }),
-                    closed: index + width < end,
-                },
-                index
-            );
-            skip = width - 1;
-        };
-        () => {
-            // A group is only popped by its `)`, so it is closed by the same
-            // character which ends it -- and ends one past it.
-            let group = stack.pop().expect("a `)` is only read with a group open");
-            let at = group.at;
-            emit!(ParsedArg::closed(group.close(index + 1)), at);
-        };
-        ($s:expr, $q:expr, $p:expr) => {
-            // How much of the line the text took: `i` is the character which
-            // ends the atom and `$p` is where its text began, so an escape is
-            // counted as the two characters it was typed as rather than as
-            // the one it stands for.
-            let width = narrow_width(narrow(index).saturating_sub($p));
-            // An atom's own position leaves the opening quote out; the quote
-            // was typed, so it is part of the argument for anything which
-            // means to replace the whole of it.
-            emit!(
-                ParsedArg {
-                    kind: ParsedArgKind::Atom(Atom {
-                        text: $s,
-                        quoted: $q,
-                        position: $p,
-                        width,
-                    }),
-                    closed: closes,
-                },
-                if $q { $p - 1 } else { $p } as usize
-            );
-        };
+        self.emit(ParsedArgKind::Atom(atom), self.closes(), position);
     }
 
-    // An atom begun at `$position` with `$text`.
-    macro_rules! start {
-        ($text:expr, $quoted:expr, $position:expr) => {
-            state = Some(Lexing::Atom {
-                text: $text,
-                quoted: $quoted,
-                position: $position,
-            })
-        };
+    fn emit_path(&mut self, mut path: Path) {
+        let first = path.segments[0].position as usize;
+        self.end_segment(&mut path);
+        self.emit(ParsedArgKind::Path(path), self.closes(), first);
     }
 
-    // A quoted atom begun by the quote `$c`.
-    macro_rules! open_quote {
-        ($c:expr) => {
-            start!(String::new(), true, narrow(index + 1));
-            quoted = Some($c);
-            quote_pos = index;
-        };
+    fn end_segment(&self, path: &mut Path) {
+        let last = path.segments.last_mut().unwrap();
+        last.width = self.width_from(last.position as usize);
     }
 
-    macro_rules! open_group {
-        ($at:expr) => {
-            stack.push(OpenGroup {
-                at: $at,
+    /// The word after the `::` being read, with nothing in it yet, stepping
+    /// over the second `:`.
+    fn next_segment(&mut self) -> Atom {
+        self.at += 1;
+        Atom {
+            text: String::new(),
+            quoted: false,
+            position: narrow(self.at + 1),
+            width: 0,
+        }
+    }
+
+    fn read(&mut self, c: char) -> Result<(), UserError> {
+        match self.state.take() {
+            None => self.read_start(c),
+            Some(Lexing::Atom(text, position)) => self.read_atom(text, position, c),
+            Some(Lexing::Path(path)) => self.read_path(path, c),
+            Some(Lexing::Pair(pair, position)) => self.read_pair(pair, position, c),
+        }
+    }
+
+    /// A character with nothing being read: after a space, or one which has
+    /// just ended the argument it touches.
+    fn read_start(&mut self, c: char) -> Result<(), UserError> {
+        match c {
+            // A word, a sign -- which starts a word -- or a run of symbols.
+            c if is_word(c) || is_symbol(c) || c == '+' || c == '-' => {
+                self.state = Some(Lexing::Atom(c.to_string(), self.at));
+            }
+            '.' if self.peek(1) == Some('.') => self.read_range(),
+            // A dot and a number: a fraction with no whole part, and the
+            // id `fields` gives a group of events with no message. Not
+            // straight after the dots of a range, where a third dot is a
+            // typo rather than the start of a number.
+            '.' if self.peek(1).is_some_and(|c| c.is_ascii_digit())
+                && (self.at == 0 || self.chars[self.at - 1] != '.') =>
+            {
+                self.state = Some(Lexing::Atom(c.to_string(), self.at));
+            }
+            '(' => self.stack.push(OpenGroup {
+                at: self.at,
                 callee: None,
                 args: Vec::new(),
-            })
-        };
+            }),
+            ')' if let Some(group) = self.stack.pop() => {
+                let position = group.at;
+                self.emit(group.close(self.at + 1), true, position);
+            }
+            '\'' | '"' => {
+                let open = self.at;
+                let Some(text) = self.read_quoted(c)? else {
+                    return Err(self.unfinished(open, "Unclosed quote in arguments").into());
+                };
+                let atom = Atom {
+                    text,
+                    quoted: true,
+                    position: narrow(open + 1),
+                    width: self.width_from(open + 1),
+                };
+                self.emit(ParsedArgKind::Atom(atom), true, open);
+            }
+            c if c.is_whitespace() || c == ',' => {}
+            _ => return Err(self.unexpected(c)),
+        }
+        Ok(())
     }
 
-    for (i, c) in input.chars().chain([' ']).enumerate() {
-        closes = i < end;
-        index = i;
-        if skip > 0 {
-            skip -= 1;
-            continue;
-        }
+    /// `..`, or `..=` if an `=` follows. Read whole, since neither `.` nor `..`
+    /// is anything on its own.
+    fn read_range(&mut self) {
+        let start = self.at;
+        let width = if self.peek(2) == Some('=') { 3 } else { 2 };
+        let atom = Atom {
+            text: self.chars[start..start + width].iter().collect(),
+            quoted: false,
+            position: narrow(start),
+            width: width as u16,
+        };
+        let closed = start + width < self.chars.len();
+        self.emit(ParsedArgKind::Atom(atom), closed, start);
+        self.at += width - 1;
+    }
 
-        // A character behind a backslash is text whatever it would otherwise
-        // have been -- the quote which would have closed the argument
-        // included -- so it is taken before the states below get a look at it.
-        if let Some(at) = escape {
-            escape = None;
-            // The line ends on the backslash itself: this is the space added
-            // after the input rather than anything the user typed, and the
-            // unclosed quote which must also be there is the better thing to
-            // say about it.
-            if !closes {
-                continue;
+    /// The text from the `quote` being read to the one which closes it, where
+    /// the lexer is left, or `None` if nothing does.
+    fn read_quoted(&mut self, quote: char) -> Result<Option<String>, UserError> {
+        let mut text = String::new();
+        loop {
+            self.at += 1;
+            match self.peek(0) {
+                Some(c) if c == quote => return Ok(Some(text)),
+                // With nothing after it, the unclosed quote is the better thing
+                // to say.
+                Some('\\') if let Some(c) = self.peek(1) => {
+                    text.push(unescape(c).ok_or_else(|| {
+                        let message = format!("Unknown escape in arguments: `\\{c}`");
+                        InputError::new(self.at, 2, message)
+                    })?);
+                    self.at += 1;
+                }
+                Some(c) => text.push(c),
+                None => return Ok(None),
             }
-            let Some(c) = unescape(c) else {
+        }
+    }
+
+    /// An atom is a run of one kind of character, so its last one says which
+    /// kind it is, and the first character of the other kind ends it.
+    /// Whitespace between the two is allowed, not needed.
+    fn read_atom(&mut self, mut text: String, position: usize, c: char) -> Result<(), UserError> {
+        let symbols = text.ends_with(is_symbol);
+        match c {
+            // A word and a `::` touching it start a path rather than a pair,
+            // which would have nothing to do with the second `:`. Only a word:
+            // a sign or a run of symbols names no module.
+            ':' if self.peek(1) == Some(':') && text.starts_with(is_word) => {
+                let first = Atom {
+                    text,
+                    quoted: false,
+                    position: narrow(position),
+                    width: self.width_from(position),
+                };
+                let segments = vec![first, self.next_segment()];
+                self.state = Some(Lexing::Path(Path { segments }));
+            }
+            ':' => {
+                let mut pair = Pair::new(text);
+                pair.push_separator(c);
+                self.state = Some(Lexing::Pair(pair, position));
+            }
+            // An atom the `(` touches names a call rather than ending where the
+            // group begins; see [`ParsedArgKind::Call`]. A run of symbols is no
+            // name -- `!(level)` is `!` applied to a group.
+            '(' if !symbols => {
+                let callee = Atom {
+                    text,
+                    quoted: false,
+                    position: narrow(position),
+                    width: self.width_from(position),
+                };
+                // The whole call is the argument, so it starts where its name
+                // does.
+                self.stack.push(OpenGroup {
+                    at: position,
+                    callee: Some(callee),
+                    args: Vec::new(),
+                });
+            }
+            // `.` carries on a word -- a number, a version, a dotted name --
+            // but two of them are a range, which ends whatever it touches. A
+            // `-` joins two words into one, as in `with-context`.
+            _ if (is_symbol(c) && symbols)
+                || (is_word(c) && !symbols)
+                || (c == '.' && !symbols && self.peek(1) != Some('.'))
+                || (c == '-' && text.ends_with(is_word) && self.peek(1).is_some_and(is_word)) =>
+            {
+                text.push(c);
+                self.state = Some(Lexing::Atom(text, position));
+            }
+            // These start an argument, but not one which touches this: a sign
+            // only after a run of symbols, so `time>-1` is `time`, `>`, `-1`.
+            '+' | '-' if !symbols => return Err(self.unexpected(c)),
+            '.' if self.peek(1) != Some('.') => return Err(self.unexpected(c)),
+            _ => {
+                self.emit_atom(text, position);
+                return self.read_start(c);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_path(&mut self, mut path: Path, c: char) -> Result<(), UserError> {
+        let last = path.segments.last_mut().unwrap();
+        let empty = last.text.is_empty();
+        match c {
+            // A word of a path is a word as an atom is: `.` carries one on but
+            // does not start one.
+            c if is_word(c) || (c == '.' && !empty) => last.text.push(c),
+            // The end of the arguments, after a `::`: a path still being typed;
+            // see `Path::segments`.
+            _ if empty && !self.closes() => {
+                self.emit_path(path);
+                return Ok(());
+            }
+            _ if empty => {
+                // At the `::`, which is what wants a word after it.
                 return Err(InputError::new(
-                    at,
+                    last.position as usize - 2,
                     2,
-                    format!("Unknown escape in arguments: `\\{c}`"),
+                    format!("Expected a name after `::`, found `{c}`"),
                 )
                 .into());
-            };
-            match &mut state {
-                Some(Lexing::Atom { text, .. }) => text.push(c),
-                Some(Lexing::Pair(p)) => p.push_value(c),
-                _ => unreachable!("an escape is only read inside a quoted argument"),
             }
-            continue;
+            ':' if self.peek(1) == Some(':') => {
+                self.end_segment(&mut path);
+                path.segments.push(self.next_segment());
+            }
+            '+' | '-' => return Err(self.unexpected(c)),
+            // A path names no call, so the parens which touch it are a group of
+            // their own, as they are after a pair.
+            _ => {
+                self.emit_path(path);
+                return self.read_start(c);
+            }
         }
-
-        match &mut state {
-            None => match c {
-                // A word, a sign -- which starts a word -- or a run of symbols.
-                c if is_word(c) || is_symbol(c) || c == '+' || c == '-' => {
-                    start!(c.to_string(), false, narrow(i));
-                }
-                '.' if chars.get(i + 1) == Some(&'.') => {
-                    push!(range);
-                }
-                // A dot and a number: a fraction with no whole part, and the
-                // id `fields` gives a group of events with no message. Not
-                // straight after the dots of a range, where a third dot is a
-                // typo rather than the start of a number.
-                '.' if chars.get(i + 1).is_some_and(char::is_ascii_digit)
-                    && (i == 0 || chars[i - 1] != '.') =>
-                {
-                    start!(c.to_string(), false, narrow(i));
-                }
-                '(' => open_group!(i),
-                ')' if !stack.is_empty() => {
-                    push!();
-                }
-                c if c.is_whitespace() || c == ',' => {}
-                '\'' | '"' => {
-                    open_quote!(c);
-                }
-                _ => return Err(unexpected(i, c)),
-            },
-            Some(Lexing::Atom {
-                text,
-                quoted: was_quoted,
-                position,
-            }) => {
-                let (was_quoted, pos) = (*was_quoted, *position);
-                match c {
-                    '\'' | '"' => match quoted {
-                        None => {
-                            push!(take(text), was_quoted, pos);
-                            open_quote!(c);
-                        }
-                        Some(q) if c == q => {
-                            push!(take(text), was_quoted, pos);
-                            quoted = None;
-                            state = None;
-                        }
-                        Some(_) => text.push(c),
-                    },
-                    '\\' if quoted.is_some() => escape = Some(i),
-                    c if quoted.is_some() => text.push(c),
-                    // A word and a `::` touching it start a path rather than
-                    // a pair, which would have nothing to do with the second
-                    // `:`. Only a word: a sign or a run of symbols names no
-                    // module.
-                    ':' if chars.get(i + 1) == Some(&':') && text.starts_with(is_word) => {
-                        skip = 1;
-                        let first = Atom {
-                            width: narrow_width(narrow(i).saturating_sub(pos)),
-                            text: take(text),
-                            quoted: false,
-                            position: pos,
-                        };
-                        let next = Atom {
-                            text: String::new(),
-                            quoted: false,
-                            position: narrow(i + 2),
-                            width: 0,
-                        };
-                        state = Some(Lexing::Path(Path {
-                            segments: vec![first, next],
-                        }));
-                    }
-                    ':' => {
-                        pair_pos = pos;
-                        let mut p = Pair::new(take(text));
-                        p.push_separator(c);
-                        state = Some(Lexing::Pair(p));
-                    }
-                    // An atom the `(` touches names a call rather than ending
-                    // where the group begins; see [`ParsedArgKind::Call`]. A
-                    // run of symbols is no name -- `!(level)` is `!` applied
-                    // to a group -- and an atom is a run of one kind of
-                    // character, so its last one says which it is.
-                    '(' if !text.ends_with(is_symbol) => {
-                        // The whole call is the argument, so it starts where
-                        // its name does: that is the position the line would
-                        // be cut at, and the span an unclosed `(` is reported
-                        // over.
-                        stack.push(OpenGroup {
-                            at: pos as usize,
-                            callee: Some(Atom {
-                                // The name ends where the `(` begins, and
-                                // holds no escapes: a call is only named by a
-                                // bare word.
-                                width: narrow_width(narrow(i).saturating_sub(pos)),
-                                text: take(text),
-                                quoted: was_quoted,
-                                position: pos,
-                            }),
-                            args: Vec::new(),
-                        });
-                        state = None;
-                    }
-                    '(' => {
-                        push!(take(text), was_quoted, pos);
-                        open_group!(i);
-                        state = None;
-                    }
-                    ')' if !stack.is_empty() => {
-                        push!(take(text), was_quoted, pos);
-                        push!();
-                        state = None;
-                    }
-                    // An atom is a run of one kind of character, so its last
-                    // one says which kind it is, and the first character of
-                    // the other kind ends it. Whitespace between the two is
-                    // allowed, not needed. A sign begins a word here for the
-                    // reason it begins one at the start of an argument:
-                    // `time>-1` is `time`, `>`, `-1`.
-                    c if (is_symbol(c) && !text.ends_with(is_symbol))
-                        || (text.ends_with(is_symbol) && (is_word(c) || c == '+' || c == '-')) =>
-                    {
-                        push!(take(text), was_quoted, pos);
-                        start!(c.to_string(), false, narrow(i));
-                    }
-                    c if is_symbol(c) || is_word(c) => text.push(c),
-                    // Joins two words into one, as in `with-context`, rather
-                    // than starting a number as a sign would.
-                    '-' if text.ends_with(is_word)
-                        && chars.get(i + 1).is_some_and(|&c| is_word(c)) =>
-                    {
-                        text.push(c)
-                    }
-                    // Two dots end whatever they touch, so `1..5` is the
-                    // three arguments `1 .. 5` is -- which leaves `..`
-                    // spelling nothing inside a bare word.
-                    '.' if chars.get(i + 1) == Some(&'.') => {
-                        push!(take(text), was_quoted, pos);
-                        push!(range);
-                        state = None;
-                    }
-                    // `.` carries on a word -- a number, a version, a dotted
-                    // name -- but it starts neither a word nor a run of
-                    // symbols, so after one it is as unexpected as it is at
-                    // the start of an argument.
-                    '.' if !text.ends_with(is_symbol) => text.push(c),
-                    c if c.is_whitespace() || c == ',' => {
-                        push!(take(text), was_quoted, pos);
-                        state = None;
-                    }
-                    _ => return Err(unexpected(i, c)),
-                }
-            }
-            Some(Lexing::Path(p)) => {
-                let last = p.segments.last_mut().unwrap();
-                match c {
-                    c if is_word(c) => last.text.push(c),
-                    // A word of a path is a word as an atom is: `.` carries
-                    // one on but does not start one.
-                    '.' if !last.text.is_empty() => last.text.push(c),
-                    ':' if !last.text.is_empty() && chars.get(i + 1) == Some(&':') => {
-                        skip = 1;
-                        last.width = narrow_width(narrow(i).saturating_sub(last.position));
-                        p.segments.push(Atom {
-                            text: String::new(),
-                            quoted: false,
-                            position: narrow(i + 2),
-                            width: 0,
-                        });
-                    }
-                    // The end of the arguments, after a `::`: a path still
-                    // being typed; see `Path::segments`.
-                    _ if last.text.is_empty() && !closes => {
-                        push!(path take(p));
-                        state = None;
-                    }
-                    _ if last.text.is_empty() => {
-                        // At the `::`, which is what wants a word after it.
-                        return Err(InputError::new(
-                            last.position as usize - 2,
-                            2,
-                            format!("Expected a name after `::`, found `{c}`"),
-                        )
-                        .into());
-                    }
-                    c if c.is_whitespace() || c == ',' => {
-                        push!(path take(p));
-                        state = None;
-                    }
-                    c if is_symbol(c) => {
-                        push!(path take(p));
-                        start!(c.to_string(), false, narrow(i));
-                    }
-                    '\'' | '"' => {
-                        push!(path take(p));
-                        open_quote!(c);
-                    }
-                    // A path names no call, so the parens which touch it are
-                    // a group of their own, as they are after a pair.
-                    '(' => {
-                        push!(path take(p));
-                        open_group!(i);
-                        state = None;
-                    }
-                    ')' if !stack.is_empty() => {
-                        push!(path take(p));
-                        push!();
-                        state = None;
-                    }
-                    _ => return Err(unexpected(i, c)),
-                }
-            }
-            Some(Lexing::Pair(p)) => match c {
-                '\'' | '"' => match quoted {
-                    None if p.value().is_empty() => {
-                        quoted = Some(c);
-                        quote_pos = i;
-                    }
-                    None => {
-                        push!(pair take(p));
-                        open_quote!(c);
-                    }
-                    Some(q) if c == q => {
-                        push!(pair take(p));
-                        quoted = None;
-                        state = None;
-                    }
-                    Some(_) => p.push_value(c),
-                },
-                '\\' if quoted.is_some() => escape = Some(i),
-                c if quoted.is_some() => p.push_value(c),
-                // The value is one atom, and a run of symbols is one atom,
-                // so `n: >=` is a pair -- but the word after that run is the
-                // next argument rather than more of the value.
-                c if is_symbol(c) && (p.value().is_empty() || p.value().ends_with(is_symbol)) => {
-                    p.push_value(c)
-                }
-                c if is_symbol(c)
-                    || (p.value().ends_with(is_symbol) && (is_word(c) || c == '+' || c == '-')) =>
-                {
-                    push!(pair take(p));
-                    start!(c.to_string(), false, narrow(i));
-                }
-                c if is_word(c) => p.push_value(c),
-                '.' if !p.value().ends_with(is_symbol) => p.push_value(c),
-                '(' if p.value().is_empty() => {
-                    return Err(InputError::new(
-                        i,
-                        1,
-                        "Expected an atom (quoted or unquoted) after `:`, found `(`".to_owned(),
-                    )
-                    .into());
-                }
-                '(' => {
-                    push!(pair take(p));
-                    open_group!(i);
-                    state = None;
-                }
-                ')' if !stack.is_empty() && !p.value().is_empty() => {
-                    push!(pair take(p));
-                    push!();
-                    state = None;
-                }
-                // Space between the colon and the value is part of the
-                // separator rather than part of either side.
-                c if (c.is_whitespace() || c == ',') && p.value().is_empty() => p.push_separator(c),
-                c if c.is_whitespace() || c == ',' => {
-                    push!(pair take(p));
-                    state = None;
-                }
-                _ => return Err(unexpected(i, c)),
-            },
-        }
+        self.state = Some(Lexing::Path(path));
+        Ok(())
     }
 
-    // Each of these points at the span from what was left open to the end of
-    // what was typed, since that whole span is what the missing character would
-    // have closed.
-    if let Some(Lexing::Pair(..)) = state {
-        return Err(InputError::new(
-            pair_pos as usize,
-            end - pair_pos as usize,
-            "Expected an atom (quoted or unquoted) after `:`, found end of arguments".to_owned(),
-        )
-        .into());
+    /// The value is one atom, and a run of symbols is one atom, so `n: >=` is a
+    /// pair -- but the word after that run is the next argument rather than
+    /// more of the value.
+    fn read_pair(&mut self, mut pair: Pair, position: usize, c: char) -> Result<(), UserError> {
+        let empty = pair.value().is_empty();
+        let symbols = pair.value().ends_with(is_symbol);
+        match c {
+            '\'' | '"' if empty => {
+                let Some(text) = self.read_quoted(c)? else {
+                    return Err(self.pair_without_value(position));
+                };
+                text.chars().for_each(|c| pair.push_value(c));
+                self.emit(ParsedArgKind::Pair(pair), true, position);
+                return Ok(());
+            }
+            c if is_symbol(c) && (empty || symbols) => pair.push_value(c),
+            c if (is_word(c) || c == '.') && !symbols => pair.push_value(c),
+            '(' if empty => {
+                return Err(InputError::new(
+                    self.at,
+                    1,
+                    "Expected an atom (quoted or unquoted) after `:`, found `(`".to_owned(),
+                )
+                .into());
+            }
+            // Space between the colon and the value is part of the separator
+            // rather than part of either side.
+            c if (c.is_whitespace() || c == ',') && empty => pair.push_separator(c),
+            ')' if empty => return Err(self.unexpected(c)),
+            '+' | '-' if !symbols => return Err(self.unexpected(c)),
+            '.' => return Err(self.unexpected(c)),
+            _ => {
+                self.emit(ParsedArgKind::Pair(pair), self.closes(), position);
+                return self.read_start(c);
+            }
+        }
+        self.state = Some(Lexing::Pair(pair, position));
+        Ok(())
     }
-    if quoted.is_some() {
-        return Err(InputError::new(
-            quote_pos,
-            end - quote_pos,
-            "Unclosed quote in arguments".to_owned(),
-        )
-        .into());
-    }
-    // The outermost paren still open, rather than the innermost: it is the one
-    // whose group runs to the end of the line, so the span covers every group
-    // which was left unclosed.
-    if let Some(open) = stack.first().map(|group| group.at) {
+
+    /// The arguments, if nothing was left open.
+    fn finish(mut self) -> Result<(Vec<ParsedArg>, Vec<usize>), UserError> {
+        if let Some(Lexing::Pair(_, position)) = self.state {
+            return Err(self.pair_without_value(position));
+        }
+        // The outermost paren still open, rather than the innermost: it is the
+        // one whose group runs to the end of the line, so the span covers every
+        // group which was left unclosed.
+        let Some(open) = self.stack.first().map(|group| group.at) else {
+            return Ok((self.args, self.positions));
+        };
         // The groups which were left open, nested back inside one another as
         // they were typed: everything which did parse is in there, and an
         // unclosed group is exactly the case where completion has something
         // to offer, so it is carried on the error rather than thrown away.
-        // None of them are closed: the `)` which would have closed each one
-        // is the character the user has not typed.
         let mut inner: Option<ParsedArg> = None;
-        while let Some(mut outer) = stack.pop() {
+        while let Some(mut outer) = self.stack.pop() {
             outer.args.extend(inner.take());
             inner = Some(ParsedArg {
-                // A call left open runs to the end of what was typed, which
-                // is the span the unclosed paren is reported over too.
-                kind: outer.close(end),
+                kind: outer.close(self.chars.len()),
                 closed: false,
             });
         }
         let group = inner.expect("a paren on the stack opened a group");
-        return Err(UserError::UnclosedParen(
-            InputError::new(
-                open,
-                end - open,
-                "Unclosed parentheses in arguments".to_owned(),
-            ),
+        Err(UserError::UnclosedParen(
+            self.unfinished(open, "Unclosed parentheses in arguments"),
             group,
-        ));
+        ))
     }
-
-    Ok((result, positions))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn closed(kind: ParsedArgKind) -> ParsedArg {
+        ParsedArg { kind, closed: true }
+    }
 
     /// What a line's arguments parse to, for the lines which are meant to
     /// parse at all.
@@ -1186,7 +1035,7 @@ mod tests {
     }
 
     fn atom(s: &str) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::Atom(Atom {
+        closed(ParsedArgKind::Atom(Atom {
             text: s.to_owned(),
             quoted: false,
             position: 0,
@@ -1196,7 +1045,7 @@ mod tests {
 
     /// The same atom, written with quotes around it.
     fn quoted(s: &str) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::Atom(Atom {
+        closed(ParsedArgKind::Atom(Atom {
             text: s.to_owned(),
             quoted: true,
             position: 0,
@@ -1212,7 +1061,7 @@ mod tests {
         let after = &text[colon + 1..];
         let value_start = text.len() - after.trim_start().len();
 
-        ParsedArg::closed(ParsedArgKind::Pair(Pair {
+        closed(ParsedArgKind::Pair(Pair {
             text: text.to_owned(),
             name_end: narrow(colon),
             value_start: narrow(value_start),
@@ -1220,13 +1069,13 @@ mod tests {
     }
 
     fn group(args: Vec<ParsedArg>) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::Group(args))
+        closed(ParsedArgKind::Group(args))
     }
 
     /// A call of `name`, with its position flattened the way [`normalized`]
     /// flattens an atom's.
     fn call(name: &str, args: Vec<ParsedArg>) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::Call(
+        closed(ParsedArgKind::Call(
             Atom {
                 text: name.to_owned(),
                 quoted: false,
@@ -2066,7 +1915,7 @@ mod tests {
     }
 
     fn path(words: &[&str]) -> ParsedArg {
-        ParsedArg::closed(ParsedArgKind::Path(Path {
+        closed(ParsedArgKind::Path(Path {
             segments: words
                 .iter()
                 .map(|w| Atom {

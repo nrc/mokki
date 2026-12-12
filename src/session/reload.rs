@@ -61,9 +61,8 @@ impl Reloader {
         Ok(changes)
     }
 
-    /// Take over a watch started before there was a session to hand it to:
-    /// the one on the files named on the command line, which has to be
-    /// running before they are read.
+    /// Take over a watch started before there was a session to hand it to;
+    /// see [`Watched`](super::Watched).
     pub(crate) fn keep(&mut self, watcher: Watcher) {
         self.watcher = Some(watcher);
     }

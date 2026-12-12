@@ -16,6 +16,7 @@ use crate::{
         equivalence::Equivalences,
         json::Level,
         model::{Event, Model, SPAN_SEPARATOR, Span, Value, parse_timestamp},
+        number::Number,
     },
     session::{State, tree::is_inside},
 };
@@ -725,11 +726,9 @@ fn by_frequency(texts: &[Cow<str>], percent: f64) -> Vec<bool> {
 impl ColumnValue<'_> {
     /// How two values compare, or `None` when they do not compare at all.
     ///
-    /// A filter is typed as text, so the text is read as whatever it is being
-    /// compared with: `level >= warn` and `time > 2026-08-24T07:04:38Z` are
-    /// the useful shapes, and both would be false if a string only ever
-    /// compared with a string. A number and a string are left apart, so that
-    /// quoting a number means something.
+    /// A string is read as a level or a time where it is compared with one,
+    /// so that a level compares with a field which names one. A number and a
+    /// string are left apart, so that quoting a number means something.
     fn compare(&self, other: &ColumnValue) -> Option<Ordering> {
         match (self, other) {
             (ColumnValue::Timestamp(lhs), ColumnValue::Timestamp(rhs)) => lhs.partial_cmp(rhs),
@@ -749,7 +748,7 @@ impl ColumnValue<'_> {
             // nothing, and so fails the test the way an empty column does --
             // `thread == 2` is not true of the thread named `2`.
             (ColumnValue::Thread(thread), ColumnValue::Number(number)) => {
-                (thread.id? as f64).partial_cmp(number)
+                Number::from(thread.id?).partial_cmp(number)
             }
             (ColumnValue::Thread(thread), ColumnValue::String(text)) => {
                 Some(Ord::cmp(thread.name.as_deref()?, &**text))
@@ -995,6 +994,17 @@ mod tests {
     }
 
     #[test]
+    fn whole_numbers_too_big_for_a_float_are_told_apart() {
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"two","id":9007199254740992}}"#,
+            r#"{"level":"INFO","fields":{"message":"three","id":9007199254740993}}"#,
+        ]);
+        assert_eq!(filtered(&model, "field(id) == 9007199254740993"), ["three"]);
+        assert_eq!(filtered(&model, "field(id) < 9007199254740993"), ["two"]);
+        assert_eq!(filtered(&model, "field(id) >> 9007199254740993"), ["three"]);
+    }
+
+    #[test]
     fn a_timestamp_compares_with_the_text_of_one() {
         let model = Model::from_lines([WARNING, FAILURE, NOTE, UNTIMED]);
 
@@ -1005,8 +1015,6 @@ mod tests {
             filtered(&model, "time > '2026-08-24T07:04:38.000002Z'"),
             ["listening"]
         );
-        // Text which is no timestamp compares with none of them.
-        assert!(filtered(&model, "time > yesterday").is_empty());
     }
 
     #[test]

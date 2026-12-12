@@ -21,11 +21,11 @@ pub fn run_tui(opts: Options) -> Result<(), Error> {
     opts.validate()?;
 
     let watch = opts.watch;
-    let (session, input) = session::Session::init(opts)?;
+    let (session, watched) = session::Session::init(opts)?;
     let mut view = Tui::new(Arc::clone(&session));
     session::wake_on_output(&session.lock().expect("session lock poisoned"), &view);
     if watch {
-        session::start_reloader(&session, &view, input);
+        session::start_reloader(&session, &view, watched);
     }
 
     view.run()
@@ -43,8 +43,8 @@ pub struct Options {
 
 impl Options {
     fn validate(&self) -> Result<(), Error> {
-        // Naming neither is allowed: the session opens on [`NoInput`] and waits
-        // for whatever is typed at the prompt. Naming both is still a mistake,
+        // Naming neither is allowed: the session opens on nothing and waits for
+        // whatever is typed at the prompt. Naming both is still a mistake,
         // since there is no order in which to read them.
         if !self.input_files.is_empty() && self.cmd_line.is_some() {
             return Err(Error::InconsistentOptions);
@@ -171,8 +171,6 @@ mod tests {
 
     #[test]
     fn the_options_name_which_input_to_open() {
-        // Which source the options describe is all this decides -- opening it
-        // is the source's own business, and tested there.
         assert!(matches!(
             options(&["a.log", "b.log"], None).input(),
             InputSource::Files(paths) if paths == files(&["a.log", "b.log"])

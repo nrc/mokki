@@ -13,7 +13,12 @@ use crate::{
         cmds::{Named, read_columns},
         column_text, quote,
     },
-    data::{filter::span_path, model::Model},
+    data::{
+        filter::span_path,
+        json::Level,
+        model::{Model, parse_timestamp},
+        number::Number,
+    },
 };
 
 /// A test an event either passes or fails, written as an atom, or as an
@@ -47,7 +52,6 @@ pub struct Out {
     pub n: Option<f64>,
 }
 
-/// By the bits of `n`; see the `Hash` of [`Atom`].
 impl Hash for Out {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.column.hash(state);
@@ -65,11 +69,11 @@ impl fmt::Display for Out {
 }
 
 /// The leaf of a predicate.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum Atom {
     /// A column, standing for the value that column takes in the event.
     Column(Column),
-    Number(f64),
+    Number(Number),
     String(String),
     /// Only ever the right side of `<<` or the left of `>>`; see
     /// [`check_compared`].
@@ -98,21 +102,6 @@ impl fmt::Display for Range {
         self.start.write(f)?;
         f.write_str(if self.inclusive { "..=" } else { ".." })?;
         self.end.write(f)
-    }
-}
-
-/// Hashed by hand for the numbers, which are floats and so have no `Hash` of
-/// their own; their bits stand in for them, which agrees with `PartialEq` for
-/// every value but `NaN`.
-impl Hash for Atom {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match self {
-            Atom::Column(c) => c.hash(state),
-            Atom::Number(n) => n.to_bits().hash(state),
-            Atom::String(s) => s.hash(state),
-            Atom::Range(r) => r.hash(state),
-        }
     }
 }
 
@@ -373,6 +362,7 @@ impl Predicate {
         let (mut lhs, mut rest) = Predicate::range(args, model)?;
 
         while let Some((op, tail)) = Predicate::operator(rest, true) {
+            let typed = tail;
             let (rhs, tail) = Predicate::range(tail, model)?;
             lhs.check(&op, "left")?;
             rhs.check(&op, "right")?;
@@ -380,6 +370,9 @@ impl Predicate {
             let mut compared = Vec::new();
             for l in lhs.operands() {
                 for r in &rhs {
+                    // Either literal is the first thing on its own side.
+                    check_literal(&op, &l, r, &typed[0])?;
+                    check_literal(&op, r, &l, &args[0])?;
                     compared.push(Predicate::binary(l.clone(), op.clone(), r.clone()));
                 }
             }
@@ -720,6 +713,55 @@ fn check_compared(symbol: &Symbol, side: &str, atom: &Atom) -> Result<(), UserEr
     }
 }
 
+/// Text compared with a level or a time is read as one, and text which does not
+/// read as one compares with nothing: the filter would be false of every event,
+/// which looks like a log with nothing in it. `typed` is the argument the
+/// literal was typed as.
+///
+/// The operators which read the text on the screen, like `time >> '07:04'`, take
+/// any text.
+fn check_literal(
+    op: &Symbol,
+    column: &Predicate,
+    literal: &Predicate,
+    typed: &ParsedArg,
+) -> Result<(), UserError> {
+    let (Predicate::Atom(Atom::Column(column)), Predicate::Atom(literal)) = (column, literal)
+    else {
+        return Ok(());
+    };
+    let literals: &[&Atom] = match (op, literal) {
+        (_, Atom::Range(range)) => &[&range.start, &range.end],
+        (Symbol::Contains | Symbol::Within | Symbol::StartsWith | Symbol::EndsWith, _) => &[],
+        _ => &[literal],
+    };
+    for literal in literals {
+        let Atom::String(text) = literal else {
+            continue;
+        };
+        match column {
+            Column::Level if text.parse::<Level>().is_err() => {
+                return Err(typed
+                    .error(format!("`{}` is not a level", args::shown(text)))
+                    .suggesting(
+                        "expected one of",
+                        ["trace", "debug", "info", "warn", "error"]
+                            .map(str::to_owned)
+                            .to_vec(),
+                    ));
+            }
+            Column::Date | Column::Time if parse_timestamp(text).is_none() => {
+                return Err(typed.error(format!(
+                    "`{}` is not a whole timestamp, such as '2026-08-24T07:04:38Z'; use `>>` to look for part of a {column}",
+                    args::shown(text)
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The spans view's window: the span whose children are the top of its tree,
 /// kept in the filter as `span >>> "path"` so that the events are held to the
 /// same part of the trace the tree is.
@@ -924,6 +966,40 @@ mod tests {
     }
 
     #[test]
+    fn text_compared_with_a_level_or_a_time_has_to_be_one() {
+        assert_eq!(
+            not_a_predicate("level >= warning"),
+            "`warning` is not a level"
+        );
+        assert_eq!(error_span("level >= warning"), Some((9, 7)));
+        // On either side, at either end of a range, and under a `!`.
+        assert_eq!(error_span("warning < level"), Some((0, 7)));
+        for line in [
+            "level << info..fatal",
+            "level & !(level == fatal)",
+            "time > '00:00'",
+            "date == '2026-08-24'",
+            "time << '07:00'..'08:00'",
+        ] {
+            not_a_predicate(line);
+        }
+        // Text is all the rest of these look for, and a number was not typed
+        // to be a level.
+        for line in [
+            "level >= WARN",
+            "level >> war",
+            "level >>> w",
+            "time >> '07:04'",
+            "'07:04' << time",
+            "time >= '2026-08-24T07:04:38Z'",
+            "level > 3",
+            "message == warning",
+        ] {
+            predicate(line);
+        }
+    }
+
+    #[test]
     fn a_predicate_error_points_at_the_word_it_is_about() {
         // The operator, not the operand beside it: the word the message names
         // is the word the caret has to sit under.
@@ -949,7 +1025,7 @@ mod tests {
     }
 
     fn number(number: f64) -> Predicate {
-        Predicate::Atom(Atom::Number(number))
+        Predicate::Atom(Atom::Number(number.into()))
     }
 
     fn string(string: &str) -> Predicate {

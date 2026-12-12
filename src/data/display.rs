@@ -19,6 +19,7 @@ use crate::{
         filter::{Filter, Found, filtered, shown, span_found, span_matches},
         json::Level,
         model::{Event, EventId, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
+        number::Number,
     },
     session::{CurrentSelection, Order, State, ViewMode, tree::is_inside},
 };
@@ -165,12 +166,13 @@ impl SpanNode {
 #[derive(Debug, Clone)]
 struct CachedData {
     data: Data,
+    /// Of the state it was made from.
     hash: u64,
 }
 
-/// How many renderings are kept. Small enough that walking the whole of it is
-/// nothing beside rendering even once, so the cache is a list and no more.
-const CACHE_SIZE: usize = 32;
+/// How many renderings are kept. Few, since each can take more memory than the
+/// log it was made from, so the cache is a list and no more.
+const CACHE_SIZE: usize = 8;
 
 /// The renderings we can hand back instead of doing again.
 ///
@@ -179,17 +181,22 @@ const CACHE_SIZE: usize = 32;
 /// always the last one.
 #[derive(Debug, Default)]
 pub struct Cache {
+    /// The hash of the model every entry was made from. Input only moves on,
+    /// so once the model has changed nothing asks for those again, and each
+    /// can be as big as the log.
+    model: u64,
     entries: Vec<CachedData>,
 }
 
 impl Cache {
     pub const fn new() -> Cache {
         Cache {
+            model: 0,
             entries: Vec::new(),
         }
     }
 
-    /// The rendering made from this hash, if it is still here. Reading one
+    /// The rendering made from the state with this hash, if it is still here. Reading one
     /// moves it to the front, which is what keeps the last entry the one
     /// nothing has wanted for longest.
     fn get(&mut self, hash: u64) -> Option<Data> {
@@ -220,12 +227,16 @@ impl Cache {
             return Data::default();
         }
 
-        let hash = hash(model, state);
+        if self.model != model.get_hash() {
+            self.model = model.get_hash();
+            self.entries.clear();
+        }
+        let hash = hash(state);
         if let Some(data) = self.get(hash) {
             return data;
         }
 
-        let data = render(model, state);
+        let data = Renderer::new(model, state).render();
         self.insert(CachedData {
             data: data.clone(),
             hash,
@@ -234,12 +245,8 @@ impl Cache {
     }
 }
 
-/// The one hash of the two things a rendering is made from, so that a cached
-/// one can be told to be out of date by the pair having moved on -- the model
-/// as input is read, the state as commands change what is shown.
-fn hash(model: &Model, state: &State) -> u64 {
+fn hash(state: &State) -> u64 {
     let mut hasher = DefaultHasher::new();
-    model.hash(&mut hasher);
     state.hash(&mut hasher);
     hasher.finish()
 }
@@ -297,48 +304,584 @@ pub fn widest<'a>(rows: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<usize>
     widths
 }
 
-/// Draw a model as the state says to: the columns it asks for, in the order it
-/// sorts by, holding the events its filter and its search term leave -- as one
-/// table, or as a table for each span.
+/// What every table in one rendering is drawn from, worked out once.
 ///
-/// Everything goes through [`Cache::render`], which is where an empty model is
-/// turned away -- a model with no events at all is [`DataKind::None`] rather
-/// than a table with no rows, since there is nothing yet to put headings over.
-fn render(model: &Model, state: &State) -> Data {
-    let columns = shown_columns(state);
-    let filter = state
-        .filter
-        .as_ref()
-        .map(|p| Filter::new(p, model, &state.equivalences));
-    let filter = filter.as_ref();
-    let kind = match &state.view {
-        ViewMode::Events if state.histogram => {
-            let events = shown_events(model, state, filter, false, model.events());
-            let bins = bins(model, state, &columns, &events);
-            DataKind::Table(Arc::new(histogram(
-                model,
-                &state.equivalences,
-                &bins,
-                &events,
-            )))
-        }
-        ViewMode::Events => DataKind::Table(Arc::new(table(
+/// Made by [`Cache::render`], which is where an empty model is turned away -- a
+/// model with no events at all is [`DataKind::None`] rather than a table with
+/// no rows, since there is nothing yet to put headings over.
+struct Renderer<'a> {
+    model: &'a Model,
+    state: &'a State,
+    filter: Option<Filter<'a>>,
+    /// The columns on show; see [`shown_columns`].
+    columns: Vec<Column>,
+    /// The columns to read a value for, and which of those to sort by; see
+    /// [`columns_to_read`].
+    to_read: Vec<Column>,
+    sort: Vec<(usize, Order)>,
+    /// How each column is counted, for a histogram; `None` where the tables
+    /// are of the events themselves.
+    bins: Option<Vec<Bins>>,
+}
+
+impl<'a> Renderer<'a> {
+    fn new(model: &'a Model, state: &'a State) -> Renderer<'a> {
+        let columns = shown_columns(state);
+        let (to_read, sort) = columns_to_read(&columns, &state.sort);
+        let mut renderer = Renderer {
             model,
             state,
-            filter,
-            &columns,
-            false,
-            model.events(),
-        ))),
-        ViewMode::Spans => DataKind::Tree(Arc::new(span_tree(model, state, filter, &columns))),
-        ViewMode::Grouped(group_by) => {
-            DataKind::Grouped(groups(model, state, filter, &columns, group_by))
+            filter: state
+                .filter
+                .as_ref()
+                .map(|p| Filter::new(p, model, &state.equivalences)),
+            columns,
+            to_read,
+            sort,
+            bins: None,
+        };
+        if state.histogram {
+            renderer.bins = Some(renderer.bins(&renderer.shown_events(model.events())));
         }
-    };
+        renderer
+    }
 
-    Data {
-        headers: columns.iter().map(|c| heading(c, state)).collect(),
-        kind,
+    /// The columns the state asks for, in the order it sorts by, holding the
+    /// events its filter and its search term leave -- as one table, or as a
+    /// table for each span or group.
+    fn render(&self) -> Data {
+        let events = self.model.events();
+        Data {
+            headers: self
+                .columns
+                .iter()
+                .map(|c| heading(c, self.state))
+                .collect(),
+            kind: match &self.state.view {
+                ViewMode::Events => DataKind::Table(Arc::new(self.table(events, events))),
+                ViewMode::Spans => DataKind::Tree(Arc::new(self.span_tree())),
+                ViewMode::Grouped(group_by) => DataKind::Grouped(self.groups(group_by)),
+            },
+        }
+    }
+
+    /// Whether events are drawn inside their spans; see [`shown`].
+    fn nested(&self) -> bool {
+        self.state.view == ViewMode::Spans
+    }
+
+    fn value(&self, column: &Column, event: &'a Event) -> Option<ColumnValue<'a>> {
+        column.value(event, self.model, &self.state.equivalences)
+    }
+
+    /// A span's value for each of [`Renderer::to_read`], to sort siblings by.
+    fn span_values(&self, id: SpanId) -> Vec<Option<ColumnValue<'a>>> {
+        let span = self.model.span(id);
+        self.to_read
+            .iter()
+            .map(|c| c.span_value(span, &self.state.equivalences))
+            .collect()
+    }
+
+    /// [`filtered`] for an event of this rendering.
+    fn filtered(&self, event: &Event) -> Option<(bool, Vec<Found>)> {
+        filtered(
+            self.model,
+            event,
+            self.nested(),
+            self.state,
+            self.filter.as_ref(),
+        )
+    }
+
+    /// Those of `events` the state leaves; see [`shown`].
+    fn shown_events(&self, events: impl IntoIterator<Item = &'a Event>) -> Vec<&'a Event> {
+        let filter = self.filter.as_ref();
+        events
+            .into_iter()
+            .filter(|e| shown(self.model, e, self.nested(), self.state, filter).is_some())
+            .collect()
+    }
+
+    /// A histogram of those of `under` which are on show, or else a table of
+    /// those of `own`. They are the same but for a span, whose histogram counts
+    /// every event inside it, however deep.
+    fn table(
+        &self,
+        under: impl IntoIterator<Item = &'a Event>,
+        own: impl IntoIterator<Item = &'a Event>,
+    ) -> Table {
+        match &self.bins {
+            Some(bins) => self.histogram(bins, &self.shown_events(under)),
+            None => self.sorted_table(own.into_iter().filter_map(|e| {
+                let (searched, found) = self.filtered(e)?;
+                Some((e, searched, found))
+            })),
+        }
+    }
+
+    /// The events the state leaves, in groups which share a value for each of
+    /// `group_by`, or a range of values; see [`Ranges`]. A group is described by
+    /// a `column = value` for each column, and its events sorted as the state
+    /// says.
+    ///
+    /// The groups are in the order of their values, ascending unless a grouping
+    /// column is sorted by descending. An event with no value for a column is in
+    /// a group of its own, first, as a missing value sorts.
+    ///
+    /// The groups and their ranges are those of the events the search keeps: the
+    /// events around them, which a search with context shows too, come only from
+    /// inside a group, and never make one of their own. A histogram counts only
+    /// what the search keeps.
+    fn groups(&self, group_by: &[Column]) -> Vec<(Vec<String>, Arc<Table>)> {
+        let mut events: Vec<(GroupKey, &Event, bool, Vec<Found>)> = self
+            .model
+            .events()
+            .iter()
+            .filter_map(|e| {
+                let (searched, found) = self.filtered(e)?;
+                let keys = group_by.iter().map(|c| self.value(c, e)).collect();
+                Some((keys, e, searched, found))
+            })
+            .collect();
+
+        let mut ranges = Vec::new();
+        for (i, column) in group_by.iter().enumerate() {
+            let searched = events.iter().filter(|(_, _, searched, _)| *searched);
+            let column_ranges = Ranges::new(column, searched.map(|(keys, ..)| &keys[i]));
+            if let Some(r) = &column_ranges {
+                for (keys, ..) in &mut events {
+                    keys[i] = keys[i].take().map(|v| r.bucket(v));
+                }
+            }
+            ranges.push(column_ranges);
+        }
+
+        let order: Vec<(usize, Order)> = group_by
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, sort_order(self.state, c)))
+            .collect();
+        events.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &order));
+
+        let mut groups: Vec<(GroupKey, Vec<_>)> = Vec::new();
+        for (keys, event, searched, found) in events {
+            match groups.last_mut() {
+                Some((last, members)) if compare_rows(last, &keys, &order).is_eq() => {
+                    members.push((event, searched, found))
+                }
+                _ => groups.push((keys, vec![(event, searched, found)])),
+            }
+        }
+
+        groups
+            .into_iter()
+            .filter(|(_, members)| members.iter().any(|(_, searched, _)| *searched))
+            .map(|(keys, members)| {
+                let description = group_by
+                    .iter()
+                    .zip(keys)
+                    .zip(&ranges)
+                    .map(|((column, key), ranges)| {
+                        format!("{column} = {}", value_text(column, key, ranges.as_ref()))
+                    })
+                    .collect();
+                let table = match &self.bins {
+                    Some(bins) => {
+                        let members: Vec<&Event> = members
+                            .iter()
+                            .filter(|(_, searched, _)| *searched)
+                            .map(|(e, ..)| *e)
+                            .collect();
+                        self.histogram(bins, &members)
+                    }
+                    None => self.sorted_table(members),
+                };
+                (description, Arc::new(table))
+            })
+            .collect()
+    }
+
+    /// The [`Bins`] for each column, from every event on show.
+    fn bins(&self, events: &[&'a Event]) -> Vec<Bins> {
+        self.columns
+            .iter()
+            .map(|column| {
+                let values: Vec<_> = events.iter().map(|e| self.value(column, e)).collect();
+                let mut bins = Bins {
+                    column: column.clone(),
+                    ranges: Ranges::new(column, values.iter()),
+                    order: sort_order(self.state, column),
+                    widths: (0, 0),
+                };
+                for (value, count) in self.count(&bins, events) {
+                    bins.widths.0 = bins.widths.0.max(value.chars().count() + 1);
+                    bins.widths.1 = bins.widths.1.max(count.to_string().len());
+                }
+                bins
+            })
+            .collect()
+    }
+
+    /// Each value among `events` of a column, or each range, with how many of
+    /// them hold it, in the order `group` puts groups in.
+    ///
+    /// Nothing for `time`, which is only shown for a span's time range.
+    fn count(&self, bins: &Bins, events: &[&'a Event]) -> Vec<(String, usize)> {
+        if bins.column == Column::Time {
+            return Vec::new();
+        }
+        let mut values: Vec<Option<ColumnValue>> = events
+            .iter()
+            .map(|e| {
+                let value = self.value(&bins.column, e);
+                match &bins.ranges {
+                    Some(r) => value.map(|v| r.bucket(v)),
+                    None => value,
+                }
+            })
+            .collect();
+        let order = [(0, bins.order)];
+        values.sort_by(|a, b| compare_rows(slice::from_ref(a), slice::from_ref(b), &order));
+        values
+            .chunk_by(|a, b| compare_values(a, b).is_none())
+            .map(|chunk| {
+                let value = chunk[0].as_ref().map(ColumnValue::reborrow);
+                let text = value_text(&bins.column, value, bins.ranges.as_ref());
+                (text, chunk.len())
+            })
+            .collect()
+    }
+
+    /// `events` counted by each column's values: a column of `value: count`
+    /// cells, the value to the left and the count to the right. Columns hold
+    /// different numbers of values, so the shorter ones are blank at the foot.
+    fn histogram(&self, bins: &[Bins], events: &[&'a Event]) -> Table {
+        let columns: Vec<Vec<String>> = bins
+            .iter()
+            .map(|b| {
+                let (value_width, count_width) = b.widths;
+                self.count(b, events)
+                    .into_iter()
+                    .map(|(value, count)| {
+                        format!(
+                            "{:<value_width$} {count:>count_width$}",
+                            format!("{value}:")
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let height = columns.iter().map(Vec::len).max().unwrap_or(0);
+        let rows = (0..height)
+            .map(|i| {
+                columns
+                    .iter()
+                    .map(|c| c.get(i).cloned().unwrap_or_default())
+                    .collect()
+            })
+            .collect();
+        Table::new(rows, Vec::new())
+    }
+
+    /// Every span in the window, each with a table of its own events which are
+    /// on show.
+    ///
+    /// Every table is sorted as the state says, on its own, and so is every list
+    /// of sibling spans; see [`Renderer::span_nodes`].
+    fn span_tree(&self) -> Tree {
+        let model = self.model;
+        let window = self.state.filter.as_ref().and_then(Predicate::span_window);
+        let children = match &window {
+            // A path is ids, so it is one span's at most.
+            Some(path) => windows(model, model.root_spans(), path)
+                .into_iter()
+                .flat_map(|id| self.span_nodes(model.span(id).children()))
+                .collect(),
+            None => self.span_nodes(model.root_spans()),
+        };
+        let unspanned = model.events().iter().filter(|e| e.span.is_none());
+        let times = || model.events().iter().filter_map(|e| e.time);
+        // It has no fields, and its time is every event's.
+        let root = SpanNode {
+            id: None,
+            name: ROOT_NAME.to_owned(),
+            path: String::new(),
+            row: span_row(
+                times().min(),
+                times().max(),
+                vec![String::new(); self.columns.len()],
+                &self.columns,
+            ),
+            found: Vec::new(),
+            name_found: Vec::new(),
+            events: self.table(model.events(), unspanned),
+            children,
+            count: 0,
+            spans: Vec::new(),
+        }
+        .counted();
+        Tree {
+            heading: heading(&Column::Span, self.state),
+            window,
+            widths: widest(root.rows()),
+            root,
+            histogram: self.state.histogram,
+        }
+    }
+
+    /// The nodes for a list of sibling spans. Under a filter, a span is kept
+    /// where it holds something on show -- an event, or a span which is kept --
+    /// so that the spans around an event the filter keeps are drawn for the
+    /// event to be inside.
+    ///
+    /// A filter which asks about a field, which spans carry as events do, also
+    /// keeps a span which passes it itself, so that the spans a field is found
+    /// in are drawn with what is inside them. What is inside a span reads the
+    /// span's fields as its own; see [`Subject`](crate::data::filter).
+    ///
+    /// A search leaves out a span in the same way: one is kept where the term is
+    /// in it, or in something inside it.
+    ///
+    /// The siblings are sorted as events are, by what each span has of its own
+    /// for the sort columns, `span` being its name. A column no span has a value
+    /// for -- the level, the message -- tells no two apart and is passed over,
+    /// so siblings it would have sorted keep the order they started in.
+    fn span_nodes(&self, spans: &[SpanId]) -> Vec<SpanNode> {
+        let mut spans: Vec<(SpanId, Vec<Option<ColumnValue>>)> =
+            spans.iter().map(|&id| (id, self.span_values(id))).collect();
+        spans.sort_by(|(_, a), (_, b)| compare_rows(a, b, &self.sort));
+
+        let nodes = spans
+            .into_iter()
+            .filter_map(|(id, values)| {
+                let span = self.model.span(id);
+                let events =
+                    self.table(events_under(self.model, span), own_events(self.model, span));
+                let children = self.span_nodes(span.children());
+                let (searched, found) = span_found(span, self.state);
+                if events.rows.is_empty()
+                    && children.is_empty()
+                    && (!searched || !self.keeps_span(span))
+                {
+                    return None;
+                }
+                let name_found = found
+                    .iter()
+                    .filter(|f| f.column == Column::Span)
+                    .map(|f| f.position..f.position + f.length)
+                    .collect();
+                Some(
+                    SpanNode {
+                        id: Some(id),
+                        name: span.name.clone(),
+                        path: span.path.clone(),
+                        row: span_row(
+                            span.first_time(),
+                            span.last_time(),
+                            stringify_row(&values, &self.columns),
+                            &self.columns,
+                        ),
+                        found: found_cells(found, &self.columns),
+                        name_found,
+                        events,
+                        children,
+                        count: 0,
+                        spans: vec![id],
+                    }
+                    .counted(),
+                )
+            })
+            .collect();
+        match self.state.squash.spans {
+            true => self.squash_nodes(nodes),
+            false => nodes,
+        }
+    }
+
+    /// Whether the filter keeps a span with nothing on show inside it.
+    fn keeps_span(&self, span: &Span) -> bool {
+        match (&self.state.filter, &self.filter) {
+            (Some(predicate), Some(filter)) => {
+                asks_about_a_field(predicate) && span_matches(self.model, span, filter)
+            }
+            _ => true,
+        }
+    }
+
+    /// Sibling nodes with those next to each other whose names start alike
+    /// squashed into one; see [`squash_prefix`].
+    fn squash_nodes(&self, nodes: Vec<SpanNode>) -> Vec<SpanNode> {
+        let name = |node: &SpanNode| squash_prefix(&self.model.span(node.spans[0]).name);
+        let mut runs: Vec<Vec<SpanNode>> = Vec::new();
+        for node in nodes {
+            match runs.last_mut() {
+                Some(run) if name(&run[0]) == name(&node) => run.push(node),
+                _ => runs.push(vec![node]),
+            }
+        }
+        let unsquashed = |run: &[SpanNode]| {
+            run.iter().flat_map(|n| &n.spans).any(|&id| {
+                self.state
+                    .squash
+                    .unsquashed
+                    .contains(&CurrentSelection::Span(id))
+            })
+        };
+        runs.into_iter()
+            .flat_map(|run| match run.len() {
+                1 => run,
+                _ if unsquashed(&run) => run,
+                _ => vec![self.squashed_node(run)],
+            })
+            .collect()
+    }
+
+    /// One node for spans squashed together, holding the events of all of them
+    /// and the spans inside all of them -- which are sorted and squashed again,
+    /// since those of one span can now sit next to those of another.
+    ///
+    /// The node is the first span's to the view, which keeps what it has opened
+    /// and selected by its id.
+    fn squashed_node(&self, mut nodes: Vec<SpanNode>) -> SpanNode {
+        let mut children: Vec<SpanNode> = nodes
+            .iter_mut()
+            .flat_map(|n| std::mem::take(&mut n.children))
+            .collect();
+        let sort_values = |node: &SpanNode| self.span_values(node.spans[0]);
+        children.sort_by(|a, b| compare_rows(&sort_values(a), &sort_values(b), &self.sort));
+        let children = self.squash_nodes(children);
+
+        let first = nodes.remove(0);
+        let ids: Vec<SpanId> = first
+            .spans
+            .iter()
+            .chain(nodes.iter().flat_map(|n| &n.spans))
+            .copied()
+            .collect();
+        let spans: Vec<&'a Span> = ids.iter().map(|&id| self.model.span(id)).collect();
+
+        let (cells, found) = squashed_cells(
+            &self.columns,
+            |_, c| {
+                let values: Vec<_> = spans
+                    .iter()
+                    .map(|s| c.span_value(s, &self.state.equivalences))
+                    .collect();
+                squashed_cell(c, &values.iter().collect::<Vec<_>>())
+            },
+            first.found,
+        );
+        let row = span_row(
+            spans.iter().filter_map(|s| s.first_time()).min(),
+            spans.iter().filter_map(|s| s.last_time()).max(),
+            cells,
+            &self.columns,
+        );
+
+        let names: Vec<String> = spans.iter().map(|s| s.name.clone()).collect();
+        let (name, same_name) = squashed_text(&names);
+        let count = count_prefix(ids.len());
+        let shift = count.chars().count();
+        let name_found = match same_name {
+            true => first
+                .name_found
+                .into_iter()
+                .map(|r| r.start + shift..r.end + shift)
+                .collect(),
+            false => Vec::new(),
+        };
+
+        let events = self.table(
+            spans.iter().flat_map(|s| events_under(self.model, s)),
+            spans.iter().flat_map(|s| own_events(self.model, s)),
+        );
+
+        SpanNode {
+            id: first.id,
+            name: format!("{count}{name}"),
+            path: first.path,
+            row,
+            found,
+            name_found,
+            events,
+            children,
+            count: 0,
+            spans: ids,
+        }
+        .counted()
+    }
+
+    /// A table of `events`, each with whether the search keeps it and where the
+    /// search and highlighted terms are in it, in the order the state sorts by.
+    /// Rows no sort column separates keep the order `events` is in.
+    ///
+    /// An event the search does not keep is shown only within the search's
+    /// context of one it does, which is counted in rows of this table -- so only
+    /// once it has been sorted.
+    fn sorted_table(
+        &self,
+        events: impl IntoIterator<Item = (&'a Event, bool, Vec<Found>)>,
+    ) -> Table {
+        let mut rows: Vec<_> = events
+            .into_iter()
+            .map(|(e, searched, found)| {
+                let values: Vec<_> = self.to_read.iter().map(|c| self.value(c, e)).collect();
+                (values, searched, found, self.model.event_id(e))
+            })
+            .collect();
+        rows.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &self.sort));
+
+        let searched: Vec<bool> = rows.iter().map(|(_, searched, ..)| *searched).collect();
+        let rows: Vec<_> = rows
+            .into_iter()
+            .zip(in_context(&searched, self.state.search_context))
+            .filter(|(_, kept)| *kept)
+            .map(|((values, _, found, id), _)| (values, found, id))
+            .collect();
+
+        // The spans view draws the count in the tree column, which is empty
+        // beside an event.
+        let prefix = !self.nested();
+        let squash = &self.state.squash;
+        let mut ids = Vec::new();
+        let mut counts = Vec::new();
+        let (rows, found) = rows
+            .chunk_by(|(.., a), (.., b)| {
+                squash.events
+                    && squash_key(self.model.event(*a)) == squash_key(self.model.event(*b))
+            })
+            // Only the spans view un-squashes, so only there are its rows left
+            // apart.
+            .flat_map(|run| {
+                let first = CurrentSelection::Event(run[0].2);
+                match self.nested() && squash.unsquashed.contains(&first) {
+                    true => run.chunks(1),
+                    false => run.chunks(run.len()),
+                }
+            })
+            .map(|run| {
+                let (values, found, id) = &run[0];
+                ids.push(*id);
+                counts.push(run.len());
+                let found = found_cells(found.clone(), &self.columns);
+                if run.len() == 1 {
+                    return (stringify_row(values, &self.columns), found);
+                }
+                squashed_row(
+                    &self.columns,
+                    run.iter().map(|(values, ..)| values),
+                    found,
+                    prefix,
+                )
+            })
+            .unzip();
+
+        Table {
+            ids,
+            counts,
+            ..Table::new(rows, found)
+        }
     }
 }
 
@@ -370,122 +913,6 @@ fn shown_columns(state: &State) -> Vec<Column> {
         .collect()
 }
 
-/// Those of `events` the state leaves; see [`shown`].
-fn shown_events<'a>(
-    model: &Model,
-    state: &State,
-    filter: Option<&Filter>,
-    nested: bool,
-    events: impl IntoIterator<Item = &'a Event>,
-) -> Vec<&'a Event> {
-    events
-        .into_iter()
-        .filter(|e| shown(model, e, nested, state, filter).is_some())
-        .collect()
-}
-
-/// The events the state leaves, in groups which share a value for each of
-/// `group_by`, or a range of values; see [`Ranges`]. A group is described by
-/// a `column = value` for each column, and its events sorted as the state
-/// says.
-///
-/// The groups are in the order of their values, ascending unless a grouping
-/// column is sorted by descending. An event with no value for a column is in
-/// a group of its own, first, as a missing value sorts.
-///
-/// The groups and their ranges are those of the events the search keeps: the
-/// events around them, which a search with context shows too, come only from
-/// inside a group, and never make one of their own. A histogram counts only
-/// what the search keeps.
-fn groups(
-    model: &Model,
-    state: &State,
-    filter: Option<&Filter>,
-    columns: &[Column],
-    group_by: &[Column],
-) -> Vec<(Vec<String>, Arc<Table>)> {
-    let mut events: Vec<(GroupKey, &Event, bool, Vec<Found>)> = model
-        .events()
-        .iter()
-        .filter_map(|e| {
-            let (searched, found) = filtered(model, e, false, state, filter)?;
-            Some((
-                group_by
-                    .iter()
-                    .map(|c| c.value(e, model, &state.equivalences))
-                    .collect(),
-                e,
-                searched,
-                found,
-            ))
-        })
-        .collect();
-    let bins = state.histogram.then(|| {
-        let all: Vec<&Event> = events
-            .iter()
-            .filter(|(_, _, searched, _)| *searched)
-            .map(|(_, e, ..)| *e)
-            .collect();
-        bins(model, state, columns, &all)
-    });
-
-    let mut ranges = Vec::new();
-    for (i, column) in group_by.iter().enumerate() {
-        let searched = events.iter().filter(|(_, _, searched, _)| *searched);
-        let column_ranges = Ranges::new(column, searched.map(|(keys, ..)| &keys[i]));
-        if let Some(r) = &column_ranges {
-            for (keys, ..) in &mut events {
-                keys[i] = keys[i].take().map(|v| r.bucket(v));
-            }
-        }
-        ranges.push(column_ranges);
-    }
-
-    let order: Vec<(usize, Order)> = group_by
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (i, sort_order(state, c)))
-        .collect();
-    events.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &order));
-
-    let mut groups: Vec<(GroupKey, Vec<_>)> = Vec::new();
-    for (keys, event, searched, found) in events {
-        match groups.last_mut() {
-            Some((last, members)) if compare_rows(last, &keys, &order).is_eq() => {
-                members.push((event, searched, found))
-            }
-            _ => groups.push((keys, vec![(event, searched, found)])),
-        }
-    }
-
-    groups
-        .into_iter()
-        .filter(|(_, members)| members.iter().any(|(_, searched, _)| *searched))
-        .map(|(keys, members)| {
-            let description = group_by
-                .iter()
-                .zip(keys)
-                .zip(&ranges)
-                .map(|((column, key), ranges)| {
-                    format!("{column} = {}", value_text(column, key, ranges.as_ref()))
-                })
-                .collect();
-            let table = match &bins {
-                Some(bins) => {
-                    let members: Vec<&Event> = members
-                        .iter()
-                        .filter(|(_, searched, _)| *searched)
-                        .map(|(e, ..)| *e)
-                        .collect();
-                    histogram(model, &state.equivalences, bins, &members)
-                }
-                None => sorted_table(model, state, columns, members),
-            };
-            (description, Arc::new(table))
-        })
-        .collect()
-}
-
 /// The direction a column is sorted in, ascending where it is not sorted by.
 fn sort_order(state: &State, column: &Column) -> Order {
     state
@@ -501,7 +928,7 @@ fn sort_order(state: &State, column: &Column) -> Order {
 fn value_text(column: &Column, value: Option<ColumnValue>, ranges: Option<&Ranges>) -> String {
     match (value, ranges) {
         (None, _) => String::new(),
-        (Some(ColumnValue::Number(i)), Some(r)) => r.describe(column, i),
+        (Some(ColumnValue::Number(i)), Some(r)) => r.describe(column, i.as_f64()),
         (Some(v), _) => column.stringify(v),
     }
 }
@@ -602,7 +1029,7 @@ impl Ranges {
         let n = value
             .as_number()
             .expect("only numbers and times are grouped by range");
-        ColumnValue::Number(((n - self.min) / self.size).floor())
+        ColumnValue::Number(((n - self.min) / self.size).floor().into())
     }
 
     /// A range, by its index, as the filter writes one: `start..end`, the end
@@ -616,7 +1043,7 @@ impl Ranges {
                     Timestamp::from_microsecond(n as i64).unwrap_or(Timestamp::MAX),
                 )
             } else {
-                ColumnValue::Number((n * 10_000.0).trunc() / 10_000.0)
+                ColumnValue::Number(((n * 10_000.0).trunc() / 10_000.0).into())
             }
         };
         format!(
@@ -639,103 +1066,6 @@ struct Bins {
     widths: (usize, usize),
 }
 
-impl Bins {
-    /// Each value among `events`, or each range, with how many of them hold
-    /// it, in the order `group` puts groups in.
-    ///
-    /// Nothing for `time`, which is only shown for a span's time range.
-    fn count(
-        &self,
-        model: &Model,
-        equivalences: &Equivalences,
-        events: &[&Event],
-    ) -> Vec<(String, usize)> {
-        if self.column == Column::Time {
-            return Vec::new();
-        }
-        let mut values: Vec<Option<ColumnValue>> = events
-            .iter()
-            .map(|e| {
-                let value = self.column.value(e, model, equivalences);
-                match &self.ranges {
-                    Some(r) => value.map(|v| r.bucket(v)),
-                    None => value,
-                }
-            })
-            .collect();
-        let order = [(0, self.order)];
-        values.sort_by(|a, b| compare_rows(slice::from_ref(a), slice::from_ref(b), &order));
-        values
-            .chunk_by(|a, b| compare_values(a, b).is_none())
-            .map(|chunk| {
-                let value = chunk[0].as_ref().map(ColumnValue::reborrow);
-                let text = value_text(&self.column, value, self.ranges.as_ref());
-                (text, chunk.len())
-            })
-            .collect()
-    }
-}
-
-/// The [`Bins`] for each of `columns`, from every event on show.
-fn bins(model: &Model, state: &State, columns: &[Column], events: &[&Event]) -> Vec<Bins> {
-    columns
-        .iter()
-        .map(|column| {
-            let values: Vec<_> = events
-                .iter()
-                .map(|e| column.value(e, model, &state.equivalences))
-                .collect();
-            let mut bins = Bins {
-                column: column.clone(),
-                ranges: Ranges::new(column, values.iter()),
-                order: sort_order(state, column),
-                widths: (0, 0),
-            };
-            for (value, count) in bins.count(model, &state.equivalences, events) {
-                bins.widths.0 = bins.widths.0.max(value.chars().count() + 1);
-                bins.widths.1 = bins.widths.1.max(count.to_string().len());
-            }
-            bins
-        })
-        .collect()
-}
-
-/// `events` counted by each column's values: a column of `value: count`
-/// cells, the value to the left and the count to the right. Columns hold
-/// different numbers of values, so the shorter ones are blank at the foot.
-fn histogram(
-    model: &Model,
-    equivalences: &Equivalences,
-    bins: &[Bins],
-    events: &[&Event],
-) -> Table {
-    let columns: Vec<Vec<String>> = bins
-        .iter()
-        .map(|b| {
-            let (value_width, count_width) = b.widths;
-            b.count(model, equivalences, events)
-                .into_iter()
-                .map(|(value, count)| {
-                    format!(
-                        "{:<value_width$} {count:>count_width$}",
-                        format!("{value}:")
-                    )
-                })
-                .collect()
-        })
-        .collect();
-    let height = columns.iter().map(Vec::len).max().unwrap_or(0);
-    let rows = (0..height)
-        .map(|i| {
-            columns
-                .iter()
-                .map(|c| c.get(i).cloned().unwrap_or_default())
-                .collect()
-        })
-        .collect();
-    Table::new(rows, Vec::new())
-}
-
 /// Range sizes in steps of 1, 2 and 5 times a power of ten, from one no
 /// bigger than `smallest` up to the first which is bigger than `span`, and so
 /// holds every value in one range.
@@ -751,76 +1081,6 @@ fn sizes(smallest: f64, span: f64) -> Vec<f64> {
             }
         }
         exponent += 1;
-    }
-}
-
-/// Every span in the window, each with a table of its own events which are
-/// on show.
-///
-/// Every table is sorted as the state says, on its own, and so is every list
-/// of sibling spans; see [`span_nodes`].
-///
-/// In a histogram, each span's table counts every event on show inside it,
-/// however deep, and the root's every event on show.
-fn span_tree(model: &Model, state: &State, filter: Option<&Filter>, columns: &[Column]) -> Tree {
-    let window = state.filter.as_ref().and_then(Predicate::span_window);
-    let bins = state.histogram.then(|| {
-        let all = shown_events(model, state, filter, true, model.events());
-        bins(model, state, columns, &all)
-    });
-    let bins = bins.as_deref();
-    let children = match &window {
-        // A path is ids, so it is one span's at most.
-        Some(path) => windows(model, model.root_spans(), path)
-            .into_iter()
-            .flat_map(|id| {
-                span_nodes(
-                    model,
-                    state,
-                    filter,
-                    columns,
-                    bins,
-                    model.span(id).children(),
-                )
-            })
-            .collect(),
-        None => span_nodes(model, state, filter, columns, bins, model.root_spans()),
-    };
-    let unspanned = model.events().iter().filter(|e| e.span.is_none());
-    let times = || model.events().iter().filter_map(|e| e.time);
-    // It has no fields, and its time is every event's.
-    let root = SpanNode {
-        id: None,
-        name: ROOT_NAME.to_owned(),
-        path: String::new(),
-        row: span_row(
-            times().min(),
-            times().max(),
-            vec![String::new(); columns.len()],
-            columns,
-        ),
-        found: Vec::new(),
-        name_found: Vec::new(),
-        events: node_events(
-            model,
-            state,
-            filter,
-            columns,
-            bins,
-            model.events(),
-            unspanned,
-        ),
-        children,
-        count: 0,
-        spans: Vec::new(),
-    }
-    .counted();
-    Tree {
-        heading: heading(&Column::Span, state),
-        window,
-        widths: widest(root.rows()),
-        root,
-        histogram: state.histogram,
     }
 }
 
@@ -840,222 +1100,6 @@ fn windows(model: &Model, spans: &[SpanId], path: &str) -> Vec<SpanId> {
             }
         })
         .collect()
-}
-
-/// The nodes for a list of sibling spans. Under a filter, a span is kept
-/// where it holds something on show -- an event, or a span which is kept --
-/// so that the spans around an event the filter keeps are drawn for the
-/// event to be inside.
-///
-/// A filter which asks about a field, which spans carry as events do, also
-/// keeps a span which passes it itself, so that the spans a field is found
-/// in are drawn with what is inside them. What is inside a span reads the
-/// span's fields as its own; see [`Subject`](crate::data::filter).
-///
-/// A search leaves out a span in the same way: one is kept where the term is
-/// in it, or in something inside it.
-///
-/// The siblings are sorted as events are, by what each span has of its own
-/// for the sort columns, `span` being its name. A column no span has a value
-/// for -- the level, the message -- tells no two apart and is passed over,
-/// so siblings it would have sorted keep the order they started in.
-fn span_nodes(
-    model: &Model,
-    state: &State,
-    filter: Option<&Filter>,
-    columns: &[Column],
-    bins: Option<&[Bins]>,
-    spans: &[SpanId],
-) -> Vec<SpanNode> {
-    let (to_read, sort) = columns_to_read(columns, &state.sort);
-    let mut spans: Vec<(SpanId, Vec<Option<ColumnValue>>)> = spans
-        .iter()
-        .map(|&id| (id, span_values(model.span(id), &to_read, state)))
-        .collect();
-    spans.sort_by(|(_, a), (_, b)| compare_rows(a, b, &sort));
-
-    let nodes = spans
-        .into_iter()
-        .filter_map(|(id, values)| {
-            let span = model.span(id);
-            let events = node_events(
-                model,
-                state,
-                filter,
-                columns,
-                bins,
-                events_under(model, span),
-                own_events(model, span),
-            );
-            let children = span_nodes(model, state, filter, columns, bins, span.children());
-            let (searched, found) = span_found(span, state);
-            if events.rows.is_empty()
-                && children.is_empty()
-                && (!searched
-                    || state
-                        .filter
-                        .as_ref()
-                        .zip(filter)
-                        .is_some_and(|(predicate, filter)| {
-                            !asks_about_a_field(predicate) || !span_matches(model, span, filter)
-                        }))
-            {
-                return None;
-            }
-            let name_found = found
-                .iter()
-                .filter(|f| f.column == Column::Span)
-                .map(|f| f.position..f.position + f.length)
-                .collect();
-            Some(
-                SpanNode {
-                    id: Some(id),
-                    name: span.name.clone(),
-                    path: span.path.clone(),
-                    row: span_row(
-                        span.first_time(),
-                        span.last_time(),
-                        stringify_row(&values, columns),
-                        columns,
-                    ),
-                    found: found_cells(found, columns),
-                    name_found,
-                    events,
-                    children,
-                    count: 0,
-                    spans: vec![id],
-                }
-                .counted(),
-            )
-        })
-        .collect();
-    match state.squash.spans {
-        true => squash_nodes(model, state, filter, columns, bins, nodes),
-        false => nodes,
-    }
-}
-
-/// Sibling nodes with those next to each other whose names start alike
-/// squashed into one; see [`squash_prefix`].
-fn squash_nodes(
-    model: &Model,
-    state: &State,
-    filter: Option<&Filter>,
-    columns: &[Column],
-    bins: Option<&[Bins]>,
-    nodes: Vec<SpanNode>,
-) -> Vec<SpanNode> {
-    let name = |node: &SpanNode| squash_prefix(&model.span(node.spans[0]).name);
-    let mut runs: Vec<Vec<SpanNode>> = Vec::new();
-    for node in nodes {
-        match runs.last_mut() {
-            Some(run) if name(&run[0]) == name(&node) => run.push(node),
-            _ => runs.push(vec![node]),
-        }
-    }
-    let unsquashed = |run: &[SpanNode]| {
-        run.iter().flat_map(|n| &n.spans).any(|&id| {
-            state
-                .squash
-                .unsquashed
-                .contains(&CurrentSelection::Span(id))
-        })
-    };
-    runs.into_iter()
-        .flat_map(|run| match run.len() {
-            1 => run,
-            _ if unsquashed(&run) => run,
-            _ => vec![squashed_node(model, state, filter, columns, bins, run)],
-        })
-        .collect()
-}
-
-/// One node for spans squashed together, holding the events of all of them
-/// and the spans inside all of them -- which are sorted and squashed again,
-/// since those of one span can now sit next to those of another.
-///
-/// The node is the first span's to the view, which keeps what it has opened
-/// and selected by its id.
-fn squashed_node(
-    model: &Model,
-    state: &State,
-    filter: Option<&Filter>,
-    columns: &[Column],
-    bins: Option<&[Bins]>,
-    mut nodes: Vec<SpanNode>,
-) -> SpanNode {
-    let mut children: Vec<SpanNode> = nodes
-        .iter_mut()
-        .flat_map(|n| std::mem::take(&mut n.children))
-        .collect();
-    let (to_read, sort) = columns_to_read(columns, &state.sort);
-    let sort_values = |node: &SpanNode| span_values(model.span(node.spans[0]), &to_read, state);
-    children.sort_by(|a, b| compare_rows(&sort_values(a), &sort_values(b), &sort));
-    let children = squash_nodes(model, state, filter, columns, bins, children);
-
-    let first = nodes.remove(0);
-    let ids: Vec<SpanId> = first
-        .spans
-        .iter()
-        .chain(nodes.iter().flat_map(|n| &n.spans))
-        .copied()
-        .collect();
-    let spans: Vec<&Span> = ids.iter().map(|&id| model.span(id)).collect();
-
-    let (cells, found) = squashed_cells(
-        columns,
-        |_, c| {
-            let values: Vec<_> = spans
-                .iter()
-                .map(|s| c.span_value(s, &state.equivalences))
-                .collect();
-            squashed_cell(c, &values.iter().collect::<Vec<_>>())
-        },
-        first.found,
-    );
-    let row = span_row(
-        spans.iter().filter_map(|s| s.first_time()).min(),
-        spans.iter().filter_map(|s| s.last_time()).max(),
-        cells,
-        columns,
-    );
-
-    let names: Vec<String> = spans.iter().map(|s| s.name.clone()).collect();
-    let (name, same_name) = squashed_text(&names);
-    let count = count_prefix(ids.len());
-    let shift = count.chars().count();
-    let name_found = match same_name {
-        true => first
-            .name_found
-            .into_iter()
-            .map(|r| r.start + shift..r.end + shift)
-            .collect(),
-        false => Vec::new(),
-    };
-
-    let events = node_events(
-        model,
-        state,
-        filter,
-        columns,
-        bins,
-        spans.iter().flat_map(|s| events_under(model, s)),
-        spans.iter().flat_map(|s| own_events(model, s)),
-    );
-
-    SpanNode {
-        id: first.id,
-        name: format!("{count}{name}"),
-        path: first.path,
-        row,
-        found,
-        name_found,
-        events,
-        children,
-        count: 0,
-        spans: ids,
-    }
-    .counted()
 }
 
 /// How many characters of a message or a span's name two rows next to each
@@ -1102,16 +1146,23 @@ fn squashed_cell(column: &Column, values: &[&Option<ColumnValue>]) -> (String, b
         return (text, true);
     }
 
-    let numbers: Option<Vec<f64>> = values
+    let numbers: Option<Vec<Number>> = values
         .iter()
         .map(|v| match v {
             Some(ColumnValue::Number(n)) => Some(*n),
             _ => None,
         })
         .collect();
-    if let Some(numbers) = numbers {
-        let min = numbers.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if let Some(numbers) = numbers
+        && let Some(min) = numbers
+            .iter()
+            .copied()
+            .reduce(|a, b| if b < a { b } else { a })
+        && let Some(max) = numbers
+            .iter()
+            .copied()
+            .reduce(|a, b| if b > a { b } else { a })
+    {
         let text = |n| column.stringify(ColumnValue::Number(n));
         return (format!("{}..={}", text(min), text(max)), false);
     }
@@ -1175,40 +1226,6 @@ fn events_under<'a>(model: &'a Model, span: &'a Span) -> Box<dyn Iterator<Item =
 /// The events recorded directly in a span, and not in any span inside it.
 fn own_events<'a>(model: &'a Model, span: &'a Span) -> impl Iterator<Item = &'a Event> + 'a {
     span.events().iter().map(|&e| model.event(e))
-}
-
-/// A node's table: a histogram of those of `under` -- every event inside it,
-/// however deep -- which are on show, or else a table of its `own` events.
-fn node_events<'a>(
-    model: &Model,
-    state: &State,
-    filter: Option<&Filter>,
-    columns: &[Column],
-    bins: Option<&[Bins]>,
-    under: impl IntoIterator<Item = &'a Event>,
-    own: impl IntoIterator<Item = &'a Event>,
-) -> Table {
-    match bins {
-        Some(bins) => histogram(
-            model,
-            &state.equivalences,
-            bins,
-            &shown_events(model, state, filter, true, under),
-        ),
-        None => table(model, state, filter, columns, true, own),
-    }
-}
-
-/// A span's value for each of `columns`, to sort siblings by.
-fn span_values<'a>(
-    span: &'a Span,
-    columns: &[Column],
-    state: &State,
-) -> Vec<Option<ColumnValue<'a>>> {
-    columns
-        .iter()
-        .map(|c| c.span_value(span, &state.equivalences))
-        .collect()
 }
 
 /// The cells of rows squashed into one, `cell` giving each column's and
@@ -1281,103 +1298,6 @@ fn time_range(first: Timestamp, last: Timestamp) -> String {
         0
     };
     format!("{first_text}-{}", &last_text[start..])
-}
-
-/// A table of those of `events` the state leaves, in the order it sorts by.
-/// Rows no sort column separates keep the order `events` is in. `nested`
-/// says whether they are drawn inside their spans; see [`shown`].
-fn table<'a>(
-    model: &Model,
-    state: &State,
-    filter: Option<&Filter>,
-    columns: &[Column],
-    nested: bool,
-    events: impl IntoIterator<Item = &'a Event>,
-) -> Table {
-    let events = events.into_iter().filter_map(|e| {
-        let (searched, found) = filtered(model, e, nested, state, filter)?;
-        Some((e, searched, found))
-    });
-    sorted_table(model, state, columns, events)
-}
-
-/// A table of `events`, each with whether the search keeps it and where the
-/// search and highlighted terms are in it, in the order the state sorts by.
-///
-/// An event the search does not keep is shown only within the search's
-/// context of one it does, which is counted in rows of this table -- so only
-/// once it has been sorted.
-fn sorted_table<'a>(
-    model: &Model,
-    state: &State,
-    columns: &[Column],
-    events: impl IntoIterator<Item = (&'a Event, bool, Vec<Found>)>,
-) -> Table {
-    let (to_read, sort) = columns_to_read(columns, &state.sort);
-    let mut rows: Vec<_> = events
-        .into_iter()
-        .map(|(e, searched, found)| {
-            let values: Vec<_> = to_read
-                .iter()
-                .map(|c| c.value(e, model, &state.equivalences))
-                .collect();
-            (values, searched, found, model.event_id(e))
-        })
-        .collect();
-    rows.sort_by(|(a, ..), (b, ..)| compare_rows(a, b, &sort));
-
-    let searched: Vec<bool> = rows.iter().map(|(_, searched, ..)| *searched).collect();
-    let rows: Vec<_> = rows
-        .into_iter()
-        .zip(in_context(&searched, state.search_context))
-        .filter(|(_, kept)| *kept)
-        .map(|((values, _, found, id), _)| (values, found, id))
-        .collect();
-
-    // The spans view draws the count in the tree column, which is empty
-    // beside an event.
-    let prefix = state.view != ViewMode::Spans;
-    let mut ids = Vec::new();
-    let mut counts = Vec::new();
-    let (rows, found) = rows
-        .chunk_by(|(.., a), (.., b)| {
-            state.squash.events && squash_key(model.event(*a)) == squash_key(model.event(*b))
-        })
-        // Only the spans view un-squashes, so only there are its rows left
-        // apart.
-        .flat_map(|run| {
-            match !prefix
-                && state
-                    .squash
-                    .unsquashed
-                    .contains(&CurrentSelection::Event(run[0].2))
-            {
-                true => run.chunks(1),
-                false => run.chunks(run.len()),
-            }
-        })
-        .map(|run| {
-            let (values, found, id) = &run[0];
-            ids.push(*id);
-            counts.push(run.len());
-            let found = found_cells(found.clone(), columns);
-            if run.len() == 1 {
-                return (stringify_row(values, columns), found);
-            }
-            squashed_row(
-                columns,
-                run.iter().map(|(values, ..)| values),
-                found,
-                prefix,
-            )
-        })
-        .unzip();
-
-    Table {
-        ids,
-        counts,
-        ..Table::new(rows, found)
-    }
 }
 
 /// One row for events squashed together, and where the search and
@@ -1567,7 +1487,9 @@ impl Column {
             // A line is a number rather than its text so that it orders and
             // compares as one: line 9 comes before line 10, and `line > 100`
             // means what it says.
-            Column::Line => event.line_number.map(|n| ColumnValue::Number(n.into())),
+            Column::Line => event
+                .line_number
+                .map(|n| ColumnValue::Number(Number::Int(n.into()))),
             // Where the event was logged, as a compiler writes it: the file
             // on its own when the formatter emitted no line number, and
             // nothing at all when it emitted no file -- a line number with no
@@ -1602,7 +1524,7 @@ impl Column {
                 .thread
                 .as_ref()
                 .and_then(|t| t.id)
-                .map(|id| ColumnValue::Number(id as f64)),
+                .map(|id| ColumnValue::Number(id.into())),
             // Whatever the log line put under that name, as whichever kind of
             // value it turned out to be: a number compares and orders as one,
             // and everything else is read as the text it is drawn with.
@@ -1649,8 +1571,8 @@ impl Column {
 /// building a column for each would mean a `String` per field per event.
 pub(super) fn field_value(value: &Value) -> ColumnValue<'_> {
     match value {
-        Value::Int(i) => ColumnValue::Number(*i as f64),
-        Value::Float(x) => ColumnValue::Number(*x),
+        Value::Int(i) => ColumnValue::Number(Number::Int(*i)),
+        Value::Float(x) => ColumnValue::Number((*x).into()),
         Value::String(s) => ColumnValue::String(Cow::Borrowed(s)),
         value => ColumnValue::String(Cow::Owned(value.to_string())),
     }
@@ -1663,7 +1585,7 @@ pub(super) enum ColumnValue<'a> {
     Timestamp(Timestamp),
     String(Cow<'a, str>),
     Level(Level),
-    Number(f64),
+    Number(Number),
     Thread(&'a Thread),
 }
 
@@ -1683,7 +1605,7 @@ impl ColumnValue<'_> {
     /// as numbers: grouping by range, and picking outliers.
     pub(super) fn as_number(&self) -> Option<f64> {
         match self {
-            ColumnValue::Number(n) => Some(*n),
+            ColumnValue::Number(n) => Some(n.as_f64()),
             ColumnValue::Timestamp(t) => Some(t.as_microsecond() as f64),
             _ => None,
         }
@@ -1700,9 +1622,6 @@ impl<'a> ColumnValue<'a> {
             ColumnValue::Timestamp(t) => t.strftime("%T.%6f").to_string(),
             ColumnValue::String(s) => return s,
             ColumnValue::Level(l) => l.to_string(),
-            // Written back as a whole number, which is what every column
-            // holding one has: `Display` for `f64` prints `20f64` as `20`,
-            // not `20.0`.
             ColumnValue::Number(n) => n.to_string(),
             // A thread is drawn by its name, which is what a person reading
             // the log knows it as; the id is what is left when there is no
@@ -2127,32 +2046,27 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_of_a_model_and_a_state_follows_both_of_them() {
-        let two = Model::from_lines([FIRST_READ, SECOND_READ]);
-        let state = State::default();
-        let before = hash(&two, &state);
-
-        // The same pair again, built from scratch: the interning tables the
-        // model's hash leaves out are rebuilt in the same order, so nothing
-        // about a second reading of the same lines can differ.
-        assert_eq!(
-            before,
-            hash(
-                &Model::from_lines([FIRST_READ, SECOND_READ]),
-                &State::default()
-            )
-        );
-
-        // A different model, same state.
-        assert_ne!(before, hash(&Model::from_lines([FIRST_READ]), &state));
-
-        // Same model, a state which shows the same events in another order --
-        // the part of the state which a table is made from.
+    fn a_model_which_has_moved_on_drops_the_renderings_of_what_it_was() {
+        let mut cache = Cache::new();
         let sorted = State {
             sort: vec![(Column::Message, Order::Descending)],
             ..State::default()
         };
-        assert_ne!(before, hash(&two, &sorted));
+        let one = Model::from_lines([FIRST_READ]);
+        cache.render(&one, &State::default());
+        cache.render(&one, &sorted);
+        assert_eq!(cache.entries.len(), 2);
+        // The same events read again are the same model.
+        cache.render(&Model::from_lines([FIRST_READ]), &sorted);
+        assert_eq!(cache.entries.len(), 2);
+
+        let two = Model::from_lines([FIRST_READ, SECOND_READ]);
+        let state = State {
+            view: ViewMode::Events,
+            ..State::default()
+        };
+        assert_eq!(cache.render(&two, &state).table().rows.len(), 2);
+        assert_eq!(cache.entries.len(), 1);
     }
 
     /// A cache of entries which hold nothing, for the tests about which entry
@@ -2184,9 +2098,7 @@ mod tests {
         let mut cache = Cache::new();
         let rendered = cache.render(&model, &state);
 
-        let found = cache
-            .get(hash(&model, &state))
-            .expect("the rendering was not kept");
+        let found = cache.get(hash(&state)).expect("the rendering was not kept");
         assert_eq!(rendered.headers, found.headers);
         assert_eq!(rendered.table().rows, found.table().rows);
     }

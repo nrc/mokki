@@ -38,21 +38,36 @@ struct File {
 }
 
 impl FileInput {
-    /// Opens and reads every path, in order.
-    ///
-    /// Files that cannot be read, and lines that are not tracing events, are
-    /// reported in the error; the events that *were* read are kept, so a
-    /// caller that wants to carry on despite the errors can use [`new_lossy`].
-    ///
-    /// [`new_lossy`]: FileInput::new_lossy
+    /// Opens and reads every path as [`new_lossy`](FileInput::new_lossy)
+    /// does, for a test which expects nothing to be wrong with them.
+    #[cfg(test)]
     pub fn new(paths: Vec<PathBuf>) -> Result<FileInput, Error> {
         let (input, errors) = FileInput::new_lossy(paths);
         unless_errors(input, errors)
     }
 
-    /// Like [`new`](FileInput::new), but hands back the input alongside any
-    /// errors rather than discarding it.
+    /// [`read_into`](FileInput::read_into) with the events left to be handed
+    /// out, for a test to look at.
+    #[cfg(test)]
     pub fn new_lossy(paths: Vec<PathBuf>) -> (FileInput, Vec<Error>) {
+        let mut events = VecDeque::new();
+        let (mut input, errors) = FileInput::read_into(paths, &mut events);
+        input.events = events;
+        (input, errors)
+    }
+
+    /// Opens and reads every path, in order, putting the events onto `events`.
+    ///
+    /// Straight there rather than by way of [`Input::next_event`], since
+    /// holding every [`Event`] of a log at once takes some ten times the
+    /// memory of the log itself.
+    ///
+    /// Files that cannot be read, and lines that are not tracing events, are
+    /// handed back as errors beside everything which could be read.
+    pub fn read_into(
+        paths: Vec<PathBuf>,
+        events: &mut impl Extend<Event>,
+    ) -> (FileInput, Vec<Error>) {
         let mut input = FileInput {
             files: paths
                 .into_iter()
@@ -67,7 +82,7 @@ impl FileInput {
         let mut errors = Vec::new();
         for file in &mut input.files {
             // Nothing read yet, so nothing can have been written again.
-            let _ = file.read_more(&mut input.events, &mut errors);
+            let _ = file.read_more(events, &mut errors);
         }
         (input, errors)
     }
@@ -82,7 +97,7 @@ impl File {
     /// Read what has been added to the file since the last read, onto
     /// `events`. `false` if it has not only been added to, but cut short or
     /// written again -- or is not there to say -- and nothing was read.
-    fn read_more(&mut self, events: &mut VecDeque<Event>, errors: &mut Vec<Error>) -> bool {
+    fn read_more(&mut self, events: &mut impl Extend<Event>, errors: &mut Vec<Error>) -> bool {
         let name = || self.path.display().to_string();
         let added = match self.added() {
             Ok(Some(added)) => added,
@@ -94,34 +109,40 @@ impl File {
         };
         // A last line with no newline yet may still be being written, so it
         // is read only once it is whole -- or once it reads as an event
-        // anyway, which a line cut short in the middle never does.
-        let mut consumed = added.rfind('\n').map_or(0, |end| end + 1);
-        let whole = &added[..consumed];
-        let rest = &added[consumed..];
+        // anyway, which a line cut short in the middle never does. Split
+        // before it is read as UTF-8, since it can be cut short in the middle
+        // of a character too.
+        let mut consumed = added
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |end| end + 1);
+        let whole = String::from_utf8_lossy(&added[..consumed]);
+        let rest = String::from_utf8_lossy(&added[consumed..]);
         // What was left off the end the last time it read as an event has its
         // newline at the front of this read, which is no line of its own.
         let whole = match self.tail.last() {
-            Some(b'\n') | None => whole,
-            Some(_) => whole.strip_prefix('\n').unwrap_or(whole),
+            Some(b'\n') | None => &whole,
+            Some(_) => whole.strip_prefix('\n').unwrap_or(&whole),
         };
         for line in whole.lines() {
             self.lines += 1;
             parse_line(&self.path, self.lines, line, events, errors);
         }
         if !rest.trim().is_empty() {
-            match parse(rest) {
+            match parse(&rest) {
                 Ok(event) => {
                     self.lines += 1;
-                    events.push_back(event);
+                    events.extend([event]);
                     consumed = added.len();
                 }
                 Err(e) => errors.push(Error::Json(name(), self.lines + 1, e)),
             }
         }
 
-        let consumed = &added.as_bytes()[..consumed];
+        let consumed = &added[..consumed];
         self.read += consumed.len() as u64;
-        self.tail.extend_from_slice(consumed);
+        self.tail
+            .extend_from_slice(&consumed[consumed.len().saturating_sub(TAIL)..]);
         let excess = self.tail.len().saturating_sub(TAIL);
         self.tail.drain(..excess);
         true
@@ -129,7 +150,7 @@ impl File {
 
     /// The bytes added to the file since the last read, or `None` if it has
     /// been cut short or written again.
-    fn added(&self) -> io::Result<Option<String>> {
+    fn added(&self) -> io::Result<Option<Vec<u8>>> {
         let mut file = fs::File::open(&self.path)?;
         let tail = self.tail.len() as u64;
         if file.metadata()?.len() < self.read {
@@ -142,9 +163,7 @@ impl File {
             return Ok(None);
         }
         bytes.drain(..self.tail.len());
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        Ok(Some(bytes))
     }
 }
 
@@ -154,14 +173,14 @@ fn parse_line(
     path: &Path,
     number: usize,
     line: &str,
-    events: &mut VecDeque<Event>,
+    events: &mut impl Extend<Event>,
     errors: &mut Vec<Error>,
 ) {
     if line.trim().is_empty() {
         return;
     }
     match parse(line) {
-        Ok(event) => events.push_back(event),
+        Ok(event) => events.extend([event]),
         Err(e) => errors.push(Error::Json(path.display().to_string(), number, e)),
     }
 }
@@ -250,6 +269,22 @@ mod tests {
             .collect();
         assert_eq!(messages, ["one", "two", "three"]);
         assert!(input.next_event().is_none());
+    }
+
+    #[test]
+    fn the_first_read_holds_on_to_neither_the_events_nor_the_text() {
+        // Either would be kept for as long as the file is watched, at the size
+        // of the log or more.
+        let dir = TempDir::new();
+        let a = dir.write("a.log", &LINES.repeat(100));
+
+        let mut events = Vec::new();
+        let (input, errors) = FileInput::read_into(vec![a], &mut events);
+
+        assert!(errors.is_empty());
+        assert_eq!(events.len(), 200);
+        assert_eq!(input.events.capacity(), 0);
+        assert!(input.files[0].tail.capacity() <= 2 * TAIL);
     }
 
     #[test]
@@ -522,6 +557,31 @@ mod tests {
         input.refresh().unwrap();
         assert!(!input.rewritten(), "only added to");
         assert_eq!(input.next_event().unwrap().message(), Some("one"));
+    }
+
+    #[test]
+    fn a_line_cut_short_inside_a_character_is_read_once_it_is_whole() {
+        // Half a character is not UTF-8, which must not be taken for the file
+        // having been written again: that would drop every event in it.
+        let dir = TempDir::new();
+        let one = format!(
+            "{LINES}{}\n",
+            r#"{"level":"INFO","fields":{"message":"café"}}"#
+        );
+        let cut = one.find('é').unwrap() + 1;
+        let a = dir.path("a.log");
+        fs::write(&a, &one.as_bytes()[..cut]).unwrap();
+
+        let (mut input, errors) = FileInput::new_lossy(vec![a.clone()]);
+        assert_eq!(errors.len(), 1);
+        assert!(input.next_event().is_some());
+        assert!(input.next_event().is_some());
+        assert!(input.next_event().is_none());
+
+        fs::write(&a, &one).unwrap();
+        input.refresh().unwrap();
+        assert!(!input.rewritten(), "only added to");
+        assert_eq!(input.next_event().unwrap().message(), Some("café"));
     }
 
     #[test]
