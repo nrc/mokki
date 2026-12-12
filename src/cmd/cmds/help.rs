@@ -149,7 +149,6 @@ In the fields side panel, `left` and `right` are used to step out or in to a gro
 
 Main panel shortcuts:
 
-- `q`: quit.
 - `h`: show help.
 - ```: search.
 - `f`: show fields of selected span or event.

@@ -435,18 +435,6 @@ impl Tui {
             }
         }
 
-        // A bare q closes the side bar as esc does, as it would a pager -- but
-        // only while the bar has the focus, since at the prompt it is a letter
-        // of a command.
-        let key = if self.focus == Focus::Side
-            && key.code == KeyCode::Char('q')
-            && key.modifiers.is_empty()
-        {
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
-        } else {
-            key
-        };
-
         // Everything else goes to the side bar's controller while its panel has
         // the focus, whatever modifiers are on it. Esc is the exception: it closes the bar, which
         // is what the status bar tells the user it does, so the controller
@@ -500,7 +488,6 @@ impl Tui {
             Focus::Main => {
                 match key.code {
                     KeyCode::Char('h') => return self.session().handle_input("help", self),
-                    KeyCode::Char('q') => return self.session().exit(),
                     KeyCode::Char('`') => {
                         self.focus = Focus::Input;
                         return self.prompt.restart("`");
@@ -977,22 +964,6 @@ mod tests {
         assert!(tui.shown.borrow().side_bar.is_none());
     }
     #[test]
-    fn q_closes_the_side_bar_only_while_it_has_the_focus() {
-        // At the prompt q is a letter of a command, and typing `quit` must not
-        // close the side bar on its first key.
-        let (mut tui, session) = bound();
-        show_side_bar(&tui, &session, "help", "text");
-        tui.handle_event(press(KeyCode::Char('q')));
-        assert_eq!(tui.prompt.input, "q");
-        assert!(session.lock().unwrap().has_sidebar());
-
-        tui.focus = Focus::Side;
-        tui.handle_event(press(KeyCode::Char('q')));
-        assert_eq!(tui.focus, Focus::Input);
-        assert!(!session.lock().unwrap().has_sidebar());
-        assert_eq!(tui.prompt.input, "q");
-    }
-    #[test]
     fn tab_walks_the_candidates_once_a_cycle_is_open() {
         // Tab is what opened the cycle, so it is what the user presses again
         // for the next candidate. Taking the one on show and completing that
@@ -1465,13 +1436,6 @@ mod tests {
         tui.focus = Focus::Main;
         tui.handle_event(press(KeyCode::Char('h')));
         assert!(session.lock().unwrap().sidebar_text().contains("`help`"));
-    }
-    #[test]
-    fn q_in_the_main_panel_quits() {
-        let (mut tui, session) = bound();
-        tui.focus = Focus::Main;
-        tui.handle_event(press(KeyCode::Char('q')));
-        assert!(session.lock().unwrap().terminated());
     }
     #[test]
     fn backtick_in_the_main_panel_starts_a_fresh_line_with_it() {
