@@ -118,6 +118,23 @@ impl Tui {
         }
     }
 
+    /// Handle a key while the user is being asked whether to run the saved
+    /// command: only an answer does anything.
+    fn handle_confirm_key(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('y' | 'Y') => self.session().answer_run(true),
+            KeyCode::Char('n' | 'N') => self.session().answer_run(false),
+            KeyCode::Char('x' | 'X') => self.session().exit(),
+            _ => {}
+        }
+    }
+
     /// The line which ran the frame the session's history has been walked to,
     /// or `None` when it is not being walked.
     fn anchor(&self) -> Option<String> {
@@ -218,7 +235,9 @@ impl Tui {
                 ..
             }) => {}
             Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
-            Event::Paste(text) => self.prompt.take_paste(&text),
+            // There is no prompt on the screen to paste into while the user is
+            // being asked about a command.
+            Event::Paste(text) if !self.shown.borrow().confirm_run => self.prompt.take_paste(&text),
             _ => {}
         }
 
@@ -324,6 +343,10 @@ impl Tui {
             // session file, another view -- sees the same ending.
             self.session().exit();
             return;
+        }
+
+        if self.shown.borrow().confirm_run {
+            return self.handle_confirm_key(key);
         }
 
         // The ring is the panels on the screen, so a key for the side panel
@@ -456,6 +479,40 @@ mod tests {
     use crate::session::Session;
     use crate::tui::test_utils::*;
 
+    #[test]
+    fn only_an_answer_does_anything_while_the_saved_command_is_asked_about() {
+        let (mut tui, session) = confirming("true");
+        for code in [KeyCode::Char('a'), KeyCode::Enter, KeyCode::Esc] {
+            tui.handle_event(press(code));
+        }
+        tui.handle_event(Event::Paste("y".to_owned()));
+        tui.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(session.lock().unwrap().view_state().confirm_run);
+
+        // The answer is taken without enter, and is not typed at the prompt.
+        tui.handle_event(press(KeyCode::Char('n')));
+        assert!(!tui.shown.borrow().confirm_run);
+        assert!(!tui.terminated());
+        assert_eq!(tui.prompt.input, "");
+        let drawn = drawn(&tui, 80, 16);
+        assert!(drawn.contains("Command not run"), "{drawn}");
+    }
+    #[test]
+    fn the_saved_command_is_run_by_y_and_the_program_ended_by_x_or_ctrl_c() {
+        let (mut tui, _session) = confirming("true");
+        tui.handle_event(press(KeyCode::Char('y')));
+        let drawn = drawn(&tui, 80, 16);
+        assert!(drawn.contains("Running `true` (pid"), "{drawn}");
+
+        for end in [press(KeyCode::Char('x')), ctrl_c()] {
+            let (mut tui, _session) = confirming("true");
+            tui.handle_event(end);
+            assert!(tui.terminated());
+        }
+    }
     #[test]
     fn keys_with_nothing_bound_to_them_are_ignored() {
         // `up` is bound only while cycling, and `insert` not at all.

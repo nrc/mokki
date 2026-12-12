@@ -92,6 +92,27 @@ impl Screen {
     }
 }
 
+impl Screen {
+    /// The layout while the status bar asks a question `lines` tall: the
+    /// other panels are empty, so they give way to it however long it is.
+    pub(super) fn asking(area: Rect, lines: u16) -> Screen {
+        let [status_bar, main_panel, input] = Layout::vertical([
+            Constraint::Length(lines.max(STATUS_BAR_HEIGHT).saturating_add(BORDER_HEIGHT)),
+            Constraint::Fill(1),
+            // Weaker than a `Length`, so it is this which is squeezed.
+            Constraint::Max(INPUT_HEIGHT + BORDER_HEIGHT),
+        ])
+        .areas(area);
+
+        Screen {
+            status_bar,
+            main_panel,
+            side_panel: None,
+            input,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

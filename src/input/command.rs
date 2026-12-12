@@ -34,6 +34,7 @@ pub struct CommandInput {
     /// Problems reading the pipes, kept apart from the events so that a
     /// refresh can report them without having to read the events first.
     errors: Arc<Mutex<Vec<Error>>>,
+    #[cfg(test)]
     output: Output,
 }
 
@@ -203,12 +204,14 @@ impl CommandInput {
             watchdog,
             receiver,
             errors,
+            #[cfg(test)]
             output,
         })
     }
 
     /// Where the command's ordinary output is kept.
-    pub fn output(&self) -> &Output {
+    #[cfg(test)]
+    fn output(&self) -> &Output {
         &self.output
     }
 

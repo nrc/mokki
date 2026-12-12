@@ -47,6 +47,10 @@ pub struct ViewState {
     /// taken out while a line runs; see [`ViewState::close_sidebar_of`].
     close_sidebar_of: Option<&'static str>,
     shown_init_sidebar_msg: bool,
+    /// Whether the user is being asked if the command the session was saved
+    /// reading should be run, which the view shows in place of everything
+    /// else; see [`Session::answer_run`](crate::session::Session::answer_run).
+    pub(crate) confirm_run: bool,
     pub terminate: bool,
     /// Moved each time the content is replaced other than by more of the
     /// input arriving: the view sizes the main panel's columns when this

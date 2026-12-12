@@ -278,6 +278,10 @@ impl Session {
             Err(e) => (None, (named || opts.persist).then_some(e)),
         };
 
+        // A session file found lying in the working directory may be anyone's,
+        // so a command in it is not run without asking.
+        let confirm_run = !named && matches!(opts.input(), InputSource::None);
+
         // Whatever the user named wins over what the session was saved from:
         // a line naming an input is a line asking to look at that input, and
         // the saved one is only what to fall back on.
@@ -310,19 +314,9 @@ impl Session {
             });
         }
 
-        // A command is opened as itself rather than as any input, since the
-        // session keeps it running, as `run` does, and says its pid.
-        let (model, watched, command) = match &source {
-            InputSource::CommandLine(line, dir) => {
-                let mut command =
-                    CommandInput::with_output(line.clone(), dir.as_deref(), Output::default())?;
-                (
-                    parse_input(&mut command),
-                    None,
-                    Some((line.clone(), command)),
-                )
-            }
-            InputSource::None => (Model::new(), None, None),
+        let (model, watched) = match &source {
+            // A command is started once there is a session to keep it.
+            InputSource::None | InputSource::CommandLine(..) => (Model::new(), None),
             // What cannot be read is said in the status bar and carried on
             // from, as `open` does: one bad line is no reason not to show the
             // rest of the log.
@@ -342,7 +336,7 @@ impl Session {
                     watcher,
                     changes,
                 });
-                (model, watched, None)
+                (model, watched)
             }
         };
 
@@ -350,22 +344,51 @@ impl Session {
             Some(saved) => Session::from_file(source, model, out_file, saved),
             None => Session::new(source, model, out_file),
         };
-        if let Some((line, command)) = command {
-            // Said before any problem, which is said over it.
-            session
-                .view_state
-                .status
-                .set_message(format!("Running `{line}` (pid {})", command.pid()));
-            // Taken from the command rather than started into, since the
-            // session is made from what the command has printed.
-            session.output = command.output().clone();
-            session.command = Some(command);
+        if let InputSource::CommandLine(line, dir) = session.input().clone() {
+            if confirm_run {
+                session.view_state.confirm_run = true;
+            } else {
+                // Said before any problem, which is said over it.
+                session.start_command(line, dir)?;
+            }
         }
         if !problems.is_empty() {
             session.view_state.status.message = StatusMessage::Error(problems.join("; "));
         }
 
         Ok((Arc::new(Mutex::new(session)), watched))
+    }
+
+    /// Start `line` in `dir` and read it, for a command the session starts on
+    /// rather than one a typed line asks for.
+    fn start_command(&mut self, line: String, dir: Option<PathBuf>) -> Result<(), Error> {
+        let command = CommandInput::with_output(line.clone(), dir.as_deref(), self.output.clone())?;
+        let message = format!("Running `{line}` (pid {})", command.pid());
+        self.run_command(line, dir, command);
+        self.view_state
+            .set_content(self.render_cache.render(&self.model, &self.state));
+        self.view_state.status.set_message(message);
+        Ok(())
+    }
+
+    /// Take the user's answer to [`ViewState::confirm_run`].
+    ///
+    /// A command which is not run is still the session's input, so that it is
+    /// not lost from the session file and `refresh` can start it.
+    pub fn answer_run(&mut self, run: bool) {
+        self.view_state.confirm_run = false;
+        let InputSource::CommandLine(line, dir) = self.input().clone() else {
+            return;
+        };
+        if !run {
+            self.view_state
+                .status
+                .set_message("Command not run, use `refresh` to run it".to_owned());
+        } else if let Err(e) = self.start_command(line.clone(), dir) {
+            self.view_state
+                .status
+                .set_error(format!("`{line}` could not be run: {e}"));
+        }
     }
 
     pub fn exit(&mut self) {
@@ -2706,6 +2729,92 @@ mod tests {
 
         let session = started(opts(Some(path), Vec::new()));
         assert_eq!(session.history.input, InputSource::Files(vec![log]));
+    }
+
+    /// A session file which says to run `touch ran` in `dir`.
+    fn saved_command(dir: &crate::TempDir) -> (PathBuf, InputSource) {
+        let path = dir.path("session.json");
+        let input = InputSource::CommandLine("touch ran".to_owned(), Some(dir.0.clone()));
+        save(&path, State::default(), input.clone(), &["search one"]);
+        (path, input)
+    }
+
+    #[test]
+    fn a_saved_command_nobody_named_is_run_only_once_the_user_says_so() {
+        let dir = crate::TempDir::new();
+        let (path, input) = saved_command(&dir);
+
+        let mut session = started_from(opts(None, Vec::new()), (path, false));
+        assert!(session.view_state.confirm_run);
+        assert!(session.command.is_none());
+
+        session.answer_run(true);
+        assert!(!session.view_state.confirm_run);
+        assert!(session.command.is_some());
+        assert_eq!(session.history.input, input);
+        let message = session.view_state.status.message.to_string();
+        assert!(message.starts_with("Running `touch ran`"), "{message}");
+    }
+
+    #[test]
+    fn a_saved_command_which_is_turned_down_is_kept_for_refresh() {
+        let dir = crate::TempDir::new();
+        let (path, input) = saved_command(&dir);
+
+        let mut session = started_from(opts(None, Vec::new()), (path.clone(), false));
+        session.out_file = Some(path.clone());
+        session.answer_run(false);
+        assert!(!session.view_state.confirm_run);
+        assert!(session.command.is_none());
+
+        // Saving is what would lose the command, were it not still the input.
+        session.handle_input("search two", &Recorder::default());
+        assert_eq!(saved(&path).history.input, input);
+        assert!(session.command.is_none());
+        assert!(!dir.path("ran").exists());
+
+        session.handle_input("refresh", &Recorder::default());
+        assert!(session.command.is_some());
+    }
+
+    #[test]
+    fn a_saved_command_which_cannot_be_started_is_reported() {
+        let dir = crate::TempDir::new();
+        let path = dir.path("session.json");
+        let input = InputSource::CommandLine("true".to_owned(), Some(dir.path("gone")));
+        save(&path, State::default(), input, &[]);
+
+        let mut session = started_from(opts(None, Vec::new()), (path, false));
+        session.answer_run(true);
+        assert!(session.command.is_none());
+        assert!(matches!(
+            session.view_state.status.message,
+            StatusMessage::Error(_)
+        ));
+    }
+
+    /// Naming the session file, or a command to run instead of the saved one,
+    /// is asking for what it runs.
+    #[test]
+    fn a_command_the_user_asked_for_is_run_without_confirmation() {
+        let dir = crate::TempDir::new();
+        let (path, _) = saved_command(&dir);
+
+        let session = started(opts(Some(path.clone()), Vec::new()));
+        assert!(!session.view_state.confirm_run);
+        assert!(session.command.is_some());
+
+        let options = Options {
+            cmd_line: Some("true".to_owned()),
+            ..opts(None, Vec::new())
+        };
+        let session = started_from(options, (path, false));
+        assert!(!session.view_state.confirm_run);
+        assert!(session.command.is_some());
+        assert_eq!(
+            session.history.input,
+            InputSource::CommandLine("true".to_owned(), None)
+        );
     }
 
     /// A session saved in the middle of a walk is put back in the middle of

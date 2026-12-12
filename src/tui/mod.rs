@@ -62,6 +62,7 @@ use events::{Focus, SpansMoved};
 use prompt::Prompt;
 use screen::{Screen, panel_block};
 use span_tree::SpanNav;
+use status_bar::draw_confirm_run;
 
 /// The state of the TUI: the crate's one [`View`].
 pub struct Tui {
@@ -172,6 +173,8 @@ struct Shown {
     /// What the session has to say about the line last run, drawn in the input
     /// panel under it. Empty when there is nothing to say.
     input_message: String,
+    /// See [`ViewState::confirm_run`].
+    confirm_run: bool,
     /// See [`ViewState::layout`].
     layout: u64,
 }
@@ -201,6 +204,7 @@ impl Shown {
                 tails: side_bar.tails(),
             }),
             input_message: state.input_message.clone(),
+            confirm_run: state.confirm_run,
             layout: state.layout,
         }
     }
@@ -350,13 +354,16 @@ impl Tui {
 
     fn draw(&self, frame: &mut Frame) {
         let shown = self.shown.borrow();
+        if shown.confirm_run {
+            return draw_confirm_run(frame, &shown.status);
+        }
         let screen = Screen::new(frame.area(), shown.side_bar.is_some());
 
         // Unwrapped, unlike the side bar: `status_text` gives exactly the
         // three lines the bar is tall, so wrapping a long one would push the
         // lines below it off the bar altogether. A line too wide for the
         // screen is truncated instead.
-        let block = panel_block().title("Mokki");
+        let block = panel_block().title("Mökki");
         let text = self.status_text(&shown.status, block.inner(screen.status_bar).width);
         frame.render_widget(Paragraph::new(text).block(block), screen.status_bar);
         self.draw_main(frame, screen.main_panel, &shown.content, shown.layout);
@@ -593,8 +600,8 @@ mod tests {
         // The status bar is not in the ring, so it keeps its plain title
         // whatever has the focus.
         for drawn in [&input, &side, &main] {
-            assert!(drawn.contains("Mokki"), "{drawn}");
-            assert!(!drawn.contains("> Mokki <"), "{drawn}");
+            assert!(drawn.contains("Mökki"), "{drawn}");
+            assert!(!drawn.contains("> Mökki <"), "{drawn}");
         }
     }
     #[test]
@@ -677,7 +684,7 @@ mod tests {
         let (tui, session) = bound();
         let full_width = drawn(&tui, 40, 16);
         // The status bar wears the session's own title.
-        assert!(full_width.contains("Mokki"), "{full_width}");
+        assert!(full_width.contains("Mökki"), "{full_width}");
         // Only the status bar and the side bar are labelled, so the borders
         // around the main panel and the command input carry no text at all.
         // Looked for along the borders alone rather than anywhere on the

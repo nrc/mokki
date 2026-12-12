@@ -11,6 +11,7 @@ Currently just a TUI, but designed to support multiple frontends. Can run a prog
   - From a file, use something like `mokki -f out.json` (Mökki will watch the file and changes should be quickly available).
 - In either case, Mökki will create a session file to store session state, by default called `mokki-session.json`. This does not store the tracing data itself, but will apply session history to the current data.
 - After first use, you can run Mökki in the same location to carry on where you left off with the same data and session.
+  - See note below.
 - In Mökki, you enter commands in the command panel (at the bottom) and data is displayed in the main panel (large panel in the middle). A short status is displayed at the top, and some commands will open a side panel (close it by hitting `esc`). Navigate between panels using `ctrl` + `tab` or using `f1`, `f2`, or  `f3`. Type `h` to get help and `q` to quit.
 - Some useful examples:
   - Filter by level, show only warnings and errors: `f &= level >= warn`.
@@ -20,6 +21,8 @@ Currently just a TUI, but designed to support multiple frontends. Can run a prog
   - To group by message and a field: `g message field(foo)`.
   - To find outliers in a column (keeping the current filter): `f &= out(field(foo))`.
 - tracing's JSON output has no span ids, so Mökki tells spans apart by name, fields, and parent. Recording a field after a span has started (`Span::record`) therefore shows as a second span from that point on.
+
+Note: if using the default session file and that file would cause a command to be executed, Mökki will ask for confirmation before running it. If you specify the session file, this will not be checked. CAUTION: never use `-s` to use a session file you do not trust!
 
 ## Usage
 

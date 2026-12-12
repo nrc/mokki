@@ -1,5 +1,9 @@
+use ratatui::Frame;
+use ratatui::widgets::Paragraph;
+
 use super::Tui;
-use super::wrap::truncate;
+use super::screen::{Screen, panel_block};
+use super::wrap::{truncate, wrap};
 use crate::session::Status;
 
 /// What the status bar's input line says before the input's own name.
@@ -76,6 +80,40 @@ fn message_line(status: &Status, width: u16) -> String {
     let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
     format!("{}{continued}", truncate(&line, room))
 }
+
+/// Draw the question of whether to run the command the session was saved
+/// reading, with every other panel empty.
+///
+/// The command is wrapped and the bar grows to fit it: the user is agreeing to
+/// run all of it, so none of it may be lost over the edge. It comes last, so
+/// that one too long for the whole screen still leaves the choices on it.
+pub(super) fn draw_confirm_run(frame: &mut Frame, status: &Status) {
+    let area = frame.area();
+    let width = panel_block().inner(area).width;
+    let text = format!(
+        "Run the command saved in the default session file? Only run if you trust the file. Yes/No/eXit:\n  {}",
+        status.input().replace('\n', "\n  ")
+    );
+    let text = wrap(&text, width);
+    let mut lines: Vec<&str> = text.lines().collect();
+
+    let screen = Screen::asking(area, u16::try_from(lines.len()).unwrap_or(u16::MAX));
+    let block = panel_block().title("Mökki");
+    let rows = usize::from(block.inner(screen.status_bar).height);
+    if lines.len() > rows {
+        lines.truncate(rows);
+        if let Some(last) = lines.last_mut() {
+            *last = "  ... (too long to show)";
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines.join("\n")).block(block),
+        screen.status_bar,
+    );
+    frame.render_widget(panel_block(), screen.main_panel);
+    frame.render_widget(panel_block(), screen.input);
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -203,6 +241,33 @@ mod tests {
             message_line(&status, 10),
             "a message much too long for the bar"
         );
+    }
+    #[test]
+    fn the_question_is_all_there_is_on_the_screen() {
+        let (tui, _session) = confirming("cargo run");
+        let drawn = drawn(&tui, 80, 16);
+        assert!(drawn.contains("Run the command saved"), "{drawn}");
+        assert!(drawn.contains("y: run it, n: continue"), "{drawn}");
+        assert!(drawn.contains("  cargo run"), "{drawn}");
+        assert!(!drawn.contains("Showing all events"), "{drawn}");
+        // Neither the prompt nor the marks of a panel with the focus.
+        assert!(!drawn.contains('>'), "{drawn}");
+        assert_eq!(cursor(&tui, 80, 16), None);
+    }
+    #[test]
+    fn a_long_command_is_shown_whole_before_it_is_run() {
+        // Long enough to need the room of both of the other panels.
+        let command = format!("{}; rm -rf x", "word ".repeat(80));
+        let (tui, _session) = confirming(&command);
+        let text = drawn(&tui, 40, 20);
+        assert_eq!(text.matches("word").count(), 80, "{text}");
+        assert!(text.contains("; rm -rf x"), "{text}");
+
+        // With no room for it all, the user is told that they are not seeing
+        // it, and can still see how to turn it down.
+        let text = drawn(&tui, 40, 12);
+        assert!(text.contains("too long to show"), "{text}");
+        assert!(text.contains("x: exit"), "{text}");
     }
     #[test]
     fn an_unwatched_input_line_is_left_to_the_panel_to_clip() {

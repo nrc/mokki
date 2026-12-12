@@ -388,3 +388,12 @@ pub(super) fn watching(input: &str) -> (Tui, Arc<Mutex<Session>>) {
     let session = Arc::new(Mutex::new(session));
     (Tui::new(Arc::clone(&session)), session)
 }
+/// A [`Tui`] asking whether to run `command`, saved in the session, and that
+/// session.
+pub(super) fn confirming(command: &str) -> (Tui, Arc<Mutex<Session>>) {
+    let input = InputSource::CommandLine(command.to_owned(), None);
+    let mut session = Session::new(input, Model::new(), None);
+    session.view_state.confirm_run = true;
+    let session = Arc::new(Mutex::new(session));
+    (Tui::new(Arc::clone(&session)), session)
+}
