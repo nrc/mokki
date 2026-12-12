@@ -851,11 +851,9 @@ impl<'a> Renderer<'a> {
                 squash.events
                     && squash_key(self.model.event(*a)) == squash_key(self.model.event(*b))
             })
-            // Only the spans view un-squashes, so only there are its rows left
-            // apart.
             .flat_map(|run| {
                 let first = CurrentSelection::Event(run[0].2);
-                match self.nested() && squash.unsquashed.contains(&first) {
+                match squash.unsquashed.contains(&first) {
                     true => run.chunks(1),
                     false => run.chunks(run.len()),
                 }

@@ -282,12 +282,12 @@ pub(super) fn taken_as_new(tui: &Tui, session: &mut Session) {
 /// Draw a frame and then feed a key press, in the order the event loop
 /// does them.
 ///
-/// Scrolling is clamped against the height of the last frame drawn, so a
+/// How far a page is comes from the height of the last frame drawn, so a
 /// key which arrives before anything has been drawn has no panel to go on.
 ///
 /// The focus goes to the main panel, since the scrolling keys reach it
 /// only there; which panel they reach is what
-/// [`the_main_panel_scrolls_only_while_it_has_the_focus`] is about.
+/// [`the_main_panels_selection_moves_only_while_it_has_the_focus`] is about.
 pub(super) fn press_after_drawing(tui: &mut Tui, code: KeyCode) {
     tui.focus = Focus::Main;
     drawn(tui, 40, 20);

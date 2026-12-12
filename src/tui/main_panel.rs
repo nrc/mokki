@@ -1,20 +1,27 @@
 use std::ops::Range;
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Margin, Rect};
-use ratatui::style::{Style, Stylize};
+use ratatui::style::Stylize;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
+    Block, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, Widget,
 };
 
 use super::events::Focus;
 use super::screen::{panel_block, panel_title};
 use super::{Tui, WidthsKey, centred, styled_line};
 use crate::data::display::{self, Data, DataKind};
+use crate::data::model::EventId;
+use crate::session::CurrentSelection;
 
 /// The columns left blank between one table column and the next.
 const COLUMN_GAP: u16 = 2;
+
+/// The width no column is shrunk below to fit a table into the panel: one
+/// which still does not fit is scrolled sideways instead.
+const SHRINK_LIMIT: u16 = 40;
 
 /// Which row of a table the cursor is on, for the panel's bottom border, or
 /// `None` when there is no row to name.
@@ -35,8 +42,8 @@ fn scroll_label(cursor: usize, total: usize) -> Option<String> {
 /// same cap is put on all of them and lowered until the table fits, so the
 /// columns which lose room are the ones with most of it.
 ///
-/// A table too wide even then -- more columns than the panel has columns -- is
-/// left to the renderer, which cuts it off at the right edge.
+/// The cap stops at [`SHRINK_LIMIT`]. A table too wide even then is wider than
+/// the panel, and is scrolled; see [`Tui::draw_columns`].
 fn column_widths(headers: &[String], widths: &[usize], width: u16) -> impl Iterator<Item = u16> {
     // A column past the end of the header row has nowhere to be drawn, so its
     // width is not asked for either.
@@ -61,11 +68,43 @@ fn column_widths(headers: &[String], widths: &[usize], width: u16) -> impl Itera
     };
 
     let mut cap = natural.iter().copied().max().unwrap_or(0);
-    while cap > 1 && total(cap) > room {
+    while cap > SHRINK_LIMIT && total(cap) > room {
         cap -= 1;
     }
 
     natural.into_iter().map(move |w| w.min(cap))
+}
+
+/// Where each column of a table starts, and last where one after them all
+/// would.
+fn column_starts(widths: &[u16]) -> Vec<u16> {
+    let mut starts = vec![0];
+    let mut next = 0u16;
+    for width in widths {
+        next = next.saturating_add(*width).saturating_add(COLUMN_GAP);
+        starts.push(next);
+    }
+    starts
+}
+
+/// Where a step left and a step right take a table scrolled sideways to `x`:
+/// to the start of the column before and of the one after, as far as `max`.
+///
+/// `view` is how much of the table is on show. A column wider than that is
+/// stepped through a view at a time, or some of it could never be read.
+fn column_steps(starts: &[u16], x: u16, view: u16, max: u16) -> (u16, u16) {
+    let left = match starts.iter().rev().find(|s| **s < x) {
+        Some(&start) if x - start > view.saturating_add(COLUMN_GAP) => x - view,
+        Some(&start) => start,
+        None => 0,
+    };
+    let seen = x.saturating_add(view);
+    let right = match starts.iter().find(|s| **s > x) {
+        Some(&start) if start - COLUMN_GAP > seen => seen,
+        Some(&start) => start,
+        None => max,
+    };
+    (left, right.min(max))
 }
 
 /// The columns a cell takes, counted as the wrapping and the cursor count
@@ -85,21 +124,14 @@ impl Tui {
                     area,
                     &content.headers,
                     &widths,
-                    &table_lines(table).collect::<Vec<_>>(),
+                    &table_lines(&content.kind),
                 )
             }
             DataKind::Grouped(groups) if !groups.is_empty() => {
-                let lines: Vec<TableLine> = groups
-                    .iter()
-                    .flat_map(|(description, table)| {
-                        std::iter::once(TableLine::Heading(description.join(", ")))
-                            .chain(table_lines(table))
-                            .chain([TableLine::Blank])
-                    })
-                    .collect();
                 let widths = self.laid_out((layout, false), || {
                     display::widest(groups.iter().flat_map(|(_, table)| &table.rows))
                 });
+                let lines = table_lines(&content.kind);
                 self.draw_table(frame, area, &content.headers, &widths, &lines)
             }
             DataKind::Tree(tree) if !tree.is_empty() => {
@@ -111,6 +143,7 @@ impl Tui {
             // `ViewState::set_content` puts the reason in the status bar.
             _ => {
                 self.body_height.set(0);
+                self.x_steps.set((0, 0));
                 frame.render_widget(self.main_block(), area);
             }
         }
@@ -138,8 +171,42 @@ impl Tui {
         panel_block().title(panel_title("", self.focus == Focus::Main))
     }
 
-    /// Draw a table, with its header held still above the rows the scroll has
-    /// reached, and both marks of where in it those rows are.
+    /// Which of `rows` is selected, in the events and grouped views.
+    pub(super) fn selected_row(&self, rows: &[(usize, Option<EventId>)]) -> usize {
+        let (event, at) = self.selected;
+        event
+            .and_then(|event| rows.iter().position(|(_, id)| *id == Some(event)))
+            .unwrap_or_else(|| at.min(rows.len().saturating_sub(1)))
+    }
+
+    /// The event selected in the events or grouped view: none on a histogram's
+    /// row, which is no event, or in the spans view.
+    pub(super) fn selected_event(&self) -> Option<CurrentSelection> {
+        let shown = self.shown.borrow();
+        let rows = rows_of(&table_lines(&shown.content.kind));
+        let (_, event) = rows.get(self.selected_row(&rows))?;
+        event.map(CurrentSelection::Event)
+    }
+
+    /// [`Tui::selected_event`], if its row is squashed.
+    pub(super) fn squashed_row(&self) -> Option<CurrentSelection> {
+        let current = self.selected_event();
+        let shown = self.shown.borrow();
+        let tables: Vec<_> = match &shown.content.kind {
+            DataKind::Table(table) => vec![table],
+            DataKind::Grouped(groups) => groups.iter().map(|(_, table)| table).collect(),
+            _ => Vec::new(),
+        };
+        current.filter(|current| {
+            tables
+                .iter()
+                .flat_map(|table| table.ids.iter().zip(&table.counts))
+                .any(|(id, n)| CurrentSelection::Event(*id) == *current && *n > 1)
+        })
+    }
+
+    /// Draw a table, with its header held still above the rows around the
+    /// selected one, and both marks of where in it those rows are.
     fn draw_table(
         &self,
         frame: &mut Frame,
@@ -155,49 +222,42 @@ impl Tui {
         let visible = inner.height.saturating_sub(1);
         self.body_height.set(visible);
 
-        // Clamped again here, and not only where the keys move it: the content
-        // can be replaced by a shorter table while the scroll stays where it
-        // was, which would otherwise leave the panel empty.
-        //
-        // To the last page rather than to the last row, which is where
-        // scrolling down stops -- see `scroll_main`. Clamping to the last row
-        // leaves a table which now fits showing its last row alone under a
-        // panel of blanks, so a filter which leaves eight events reads as one
-        // event found.
         let total = lines.len();
-        // At least one row of panel, so that a panel with no room for any
-        // still shows the row the scroll is at rather than nothing.
-        let page = usize::from(visible).max(1);
-        let offset = self.scroll.min(total.saturating_sub(page));
-
-        // The table has no selection, so its cursor is the row the arrows move.
-        frame.render_widget(labelled(block, offset, total), area);
+        let rows = rows_of(lines);
+        let at = self.selected_row(&rows);
+        let selected = rows.get(at).map(|(line, _)| *line);
+        let offset = centred(selected.unwrap_or(0), visible, total);
+        let label = scroll_label(at, rows.len()).unwrap_or_default();
+        frame.render_widget(labelled(block, &label), area);
 
         if inner.is_empty() {
             return;
         }
 
-        let widths = column_widths(headers, widths, inner.width).map(Constraint::Length);
+        let widths: Vec<u16> = column_widths(headers, widths, inner.width).collect();
         let header = Row::new(headers.iter().map(String::as_str)).bold();
         // A heading's row is left empty here and its text drawn over it
         // afterwards, so that it runs across the columns rather than being cut
         // to the first one. Only the rows on the screen are built.
+        let page = usize::from(visible).max(1);
         let shown = &lines[offset..(offset + page).min(total)];
-        let rows = shown.iter().map(|line| match line {
-            TableLine::Row(row, found) => Row::new(
-                row.iter()
-                    .enumerate()
-                    .map(|(column, cell)| found_cell(cell, column, found)),
-            ),
+        let rows = shown.iter().enumerate().map(|(i, line)| match line {
+            TableLine::Row(row, found, _) => {
+                let row = Row::new(
+                    row.iter()
+                        .enumerate()
+                        .map(|(column, cell)| found_cell(cell, column, found)),
+                );
+                match Some(offset + i) == selected {
+                    true => row.reversed(),
+                    false => row,
+                }
+            }
             _ => Row::default().height(1),
         });
 
-        frame.render_widget(
-            Table::new(rows, widths)
-                .header(header)
-                .column_spacing(COLUMN_GAP),
-            inner,
-        );
+        let table = Table::new(rows, widths.iter().copied().map(Constraint::Length)).header(header);
+        self.draw_columns(frame, area, table, 0, &widths, &label);
         for (y, line) in (inner.y + 1..inner.bottom()).zip(shown) {
             if let TableLine::Heading(heading) = line {
                 let row = Rect::new(inner.x, y, inner.width, 1);
@@ -232,8 +292,8 @@ impl Tui {
         let selected = self.span_nav.selected(&lines);
         let offset = centred(selected, visible, total);
         let at = lines.get(selected).map_or(0, |l| l.ordinal);
-        let label = labelled(block, at, self.span_nav.total(tree));
-        frame.render_widget(label, area);
+        let label = scroll_label(at, self.span_nav.total(tree)).unwrap_or_default();
+        frame.render_widget(labelled(block, &label), area);
 
         if inner.is_empty() {
             return;
@@ -249,12 +309,9 @@ impl Tui {
         });
         let (&tree_width, widths) = widths.split_first().unwrap_or((&0, &[]));
         let tree_width = u16::try_from(tree_width).unwrap_or(u16::MAX);
-        let rest = inner
-            .width
-            .saturating_sub(tree_width.saturating_add(COLUMN_GAP));
-        let widths = std::iter::once(tree_width)
-            .chain(column_widths(headers, widths, rest))
-            .map(Constraint::Length);
+        let pinned = tree_width.saturating_add(COLUMN_GAP);
+        let rest = inner.width.saturating_sub(pinned);
+        let widths: Vec<u16> = column_widths(headers, widths, rest).collect();
         let header = Row::new(
             std::iter::once(tree.heading.as_str()).chain(headers.iter().map(String::as_str)),
         )
@@ -265,60 +322,148 @@ impl Tui {
         let page = usize::from(visible).max(1);
         let rows = lines[offset..(offset + page).min(total)]
             .iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(i, line)| {
                 let found = line.found();
                 let cell = match line.marked.is_empty() {
                     true => Text::raw(line.drawn(usize::from(tree_width))),
                     false => styled_line(&line.cell, None, &line.marked).into(),
                 };
-                Row::new(
+                let row = Row::new(
                     std::iter::once(cell).chain(
                         line.row()
                             .iter()
                             .enumerate()
                             .map(|(column, cell)| found_cell(cell, column, found)),
                     ),
-                )
+                );
+                match offset + i == selected {
+                    true => row.reversed(),
+                    false => row,
+                }
             });
 
-        let mut state = TableState::new().with_selected(selected.checked_sub(offset));
+        let constraints = std::iter::once(tree_width)
+            .chain(widths.iter().copied())
+            .map(Constraint::Length);
+        let table = Table::new(rows, constraints).header(header);
+        self.draw_columns(frame, area, table, pinned, &widths, &label);
+        draw_scrollbar(frame, area, offset, visible, total);
+    }
+
+    /// Draw `table` inside the border of `area`, from where it is scrolled to
+    /// sideways, with a scrollbar along the border if it is too wide to fit.
+    ///
+    /// `widths` are those of the columns which scroll, and `pinned` is how much
+    /// of the table there is to the left of them, which stays where it is. The
+    /// scrollbar stops short of `label`, which is in the same border.
+    ///
+    /// ratatui scrolls a table only by rows, so this one is drawn at its full
+    /// width out of sight, and what is on show is copied from there.
+    fn draw_columns(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        table: Table,
+        pinned: u16,
+        widths: &[u16],
+        label: &str,
+    ) {
+        let inner = panel_block().inner(area);
+        let starts = column_starts(widths);
+        let end = starts.last().map_or(0, |s| s.saturating_sub(COLUMN_GAP));
+        let width = pinned.saturating_add(end).max(inner.width);
+        let max = width - inner.width;
+        // Clamped again here, and not only where the keys move it: the table
+        // can be replaced by a narrower one while this stays where it was.
+        let x = self.scroll_x.min(max);
+        let view = inner.width.saturating_sub(pinned);
+        self.x_steps.set(column_steps(&starts, x, view, max));
+
+        let mut whole = Buffer::empty(Rect::new(0, 0, width, inner.height));
+        Widget::render(table.column_spacing(COLUMN_GAP), whole.area, &mut whole);
+        let buffer = frame.buffer_mut();
+        for row in 0..inner.height {
+            for column in 0..inner.width {
+                let from = if column < pinned { column } else { column + x };
+                buffer[(inner.x + column, inner.y + row)] = whole[(from, row)].clone();
+            }
+        }
+
+        if max == 0 {
+            return;
+        }
+        // The length is of the places the scroll can be rather than of the
+        // table, so that the thumb is at the end of its track at the last.
+        let mut state = ScrollbarState::new(usize::from(max) + 1)
+            .position(usize::from(x))
+            .viewport_content_length(usize::from(view));
+        let mut track = area.inner(Margin::new(1, 0));
+        track.width = track.width.saturating_sub(text_width(label));
         frame.render_stateful_widget(
-            Table::new(rows, widths)
-                .header(header)
-                .column_spacing(COLUMN_GAP)
-                .row_highlight_style(Style::new().reversed()),
-            inner,
+            Scrollbar::new(ScrollbarOrientation::HorizontalBottom)
+                .begin_symbol(None)
+                .end_symbol(None),
+            track,
             &mut state,
         );
-        draw_scrollbar(frame, area, offset, visible, total);
     }
 }
 
 /// A line of the main panel's table: a row of cells with where the search
-/// term was found in them, or a grouped table's heading over a group, or the
-/// blank line after one.
-enum TableLine<'a> {
-    Row(&'a Vec<String>, &'a [(usize, Range<usize>)]),
+/// term was found in them and the event it is, if it is one, or a grouped
+/// table's heading over a group, or the blank line after one.
+pub(super) enum TableLine<'a> {
+    Row(
+        &'a Vec<String>,
+        &'a [(usize, Range<usize>)],
+        Option<EventId>,
+    ),
     Heading(String),
     Blank,
 }
 
-fn table_lines(table: &display::Table) -> impl Iterator<Item = TableLine<'_>> {
-    table
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| TableLine::Row(row, table.found.get(i).map_or(&[][..], Vec::as_slice)))
+/// The lines of the events or grouped view, in the order drawn, and none for
+/// anything else.
+pub(super) fn table_lines(content: &DataKind) -> Vec<TableLine<'_>> {
+    fn rows(table: &display::Table) -> impl Iterator<Item = TableLine<'_>> {
+        table.rows.iter().enumerate().map(|(i, row)| {
+            let found = table.found.get(i).map_or(&[][..], Vec::as_slice);
+            TableLine::Row(row, found, table.ids.get(i).copied())
+        })
+    }
+    match content {
+        DataKind::Table(table) => rows(table).collect(),
+        DataKind::Grouped(groups) => groups
+            .iter()
+            .flat_map(|(description, table)| {
+                std::iter::once(TableLine::Heading(description.join(", ")))
+                    .chain(rows(table))
+                    .chain([TableLine::Blank])
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
-/// The main panel's block with the cursor's row along its bottom: the
+/// The rows among `lines`, which are what can be selected: the line each is on
+/// and the event it is, if it is one.
+pub(super) fn rows_of(lines: &[TableLine]) -> Vec<(usize, Option<EventId>)> {
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| match line {
+            TableLine::Row(_, _, event) => Some((i, *event)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The main panel's block with `label`, the cursor's row, along its bottom: the
 /// scrollbar beside the rows says how far down they are, and this says which
 /// row the cursor is on and how many there are in all.
-fn labelled(block: Block<'static>, cursor: usize, total: usize) -> Block<'static> {
-    match scroll_label(cursor, total) {
-        Some(label) => block.title_bottom(Line::from(label).right_aligned()),
-        None => block,
-    }
+fn labelled<'a>(block: Block<'a>, label: &'a str) -> Block<'a> {
+    block.title_bottom(Line::from(label).right_aligned())
 }
 
 /// The main panel's scrollbar, drawn into its right border and inset a row at
@@ -368,13 +513,14 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::KeyCode;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::style::Modifier;
 
     use super::*;
     use crate::data::model::Model;
     use crate::input::InputSource;
     use crate::session::{Session, State, View, ViewState};
+    use crate::tui::screen::Screen;
     use crate::tui::test_utils::*;
 
     /// The scrollbar's thumb, as ratatui draws it: what the tests look for to
@@ -533,18 +679,45 @@ mod tests {
     }
     #[test]
     fn the_column_with_the_most_room_is_the_one_which_gives_it_up() {
-        // 36 columns, less the 2 of the gap, leaves 34 to share. The narrow
+        // 56 columns, less the 2 of the gap, leaves 54 to share. The narrow
         // column is under the cap wherever the cap lands, so it keeps all 4
         // and the wide one takes what is left.
         let wide = "w".repeat(60);
-        assert_eq!(widths(&["a", "b"], &[&["1234", &wide]], 36), [4, 30]);
+        assert_eq!(widths(&["a", "b"], &[&["1234", &wide]], 56), [4, 50]);
     }
     #[test]
-    fn a_panel_with_no_room_still_leaves_every_column_a_column() {
-        // The cap stops at one rather than at nothing: a column of no width
-        // would be a column the renderer draws nothing in at all.
+    fn no_column_is_shrunk_below_the_limit_or_what_it_asks_for() {
+        // However little room there is: the table is scrolled instead.
         let wide = "w".repeat(60);
-        assert_eq!(widths(&["a", "b"], &[&["1234", &wide]], 0), [1, 1]);
+        let nearly = "n".repeat(39);
+        for width in [0, 36, 85] {
+            assert_eq!(
+                widths(&["a", "b", "c"], &[&["1234", &wide, &nearly]], width),
+                [4, 40, 39]
+            );
+        }
+    }
+    #[test]
+    fn a_step_sideways_is_a_column_and_stops_at_the_end_of_the_last() {
+        // Columns of 10, 20 and 30 in a view of 40: the 64 of the table leave
+        // 24 to scroll, so the last step stops short of the third column.
+        let starts = column_starts(&[10, 20, 30]);
+        assert_eq!(starts, [0, 12, 34, 66]);
+        assert_eq!(column_steps(&starts, 0, 40, 24), (0, 12));
+        assert_eq!(column_steps(&starts, 12, 40, 24), (0, 24));
+        assert_eq!(column_steps(&starts, 24, 40, 24), (12, 24));
+    }
+    #[test]
+    fn a_column_wider_than_the_view_is_stepped_through_a_view_at_a_time() {
+        // Else the middle of it would be stepped over, and never read.
+        let starts = column_starts(&[40, 4]);
+        let max = 46 - 15;
+        assert_eq!(column_steps(&starts, 0, 15, max), (0, 15));
+        assert_eq!(column_steps(&starts, 15, 15, max), (0, 30));
+        assert_eq!(column_steps(&starts, 30, 15, max), (15, 31));
+        // One which just fits is a single step, the gap after it not counted.
+        assert_eq!(column_steps(&starts, 0, 40, 6), (0, 6));
+        assert_eq!(column_steps(&column_starts(&[40, 40]), 42, 40, 42), (0, 42));
     }
     #[test]
     fn a_table_with_no_columns_asks_for_no_widths() {
@@ -651,32 +824,148 @@ mod tests {
     }
     #[test]
     fn a_table_too_wide_for_the_panel_gives_up_its_widest_columns_first() {
-        // 40 columns leaves the panel 36, and the gap takes 2 of those: the
-        // narrow column keeps all 4 while the wide one is cut to 30.
+        // 60 columns leaves the panel 56, and the gap takes 2 of those: the
+        // narrow column keeps all 4 while the wide one is cut to 50.
         let wide = "w".repeat(60);
         let (tui, session) = bound();
         show_table(&tui, &session, &["a", "b"], &[&["1234", &wide]]);
 
-        let rows = main_panel(&tui, 40, 20);
-        assert_eq!(rows[1], format!("1234  {}", "w".repeat(30)));
+        let rows = main_panel(&tui, 60, 20);
+        assert_eq!(rows[1], format!("1234  {}", "w".repeat(50)));
+        assert!(!drawn(&tui, 60, 20).contains(THUMB));
+    }
+    /// The bottom border of the main panel, in a terminal `width` by 20.
+    fn bottom_border(tui: &Tui, width: u16) -> String {
+        let main = Screen::new(Rect::new(0, 0, width, 20), false).main_panel;
+        let drawn = drawn(tui, width, 20);
+        drawn
+            .lines()
+            .nth(usize::from(main.bottom() - 1))
+            .unwrap()
+            .to_owned()
     }
     #[test]
-    fn the_arrows_scroll_the_rows_under_a_header_which_stays_put() {
-        // The panel holds a header and five rows at this size.
+    fn left_and_right_scroll_a_table_too_wide_for_the_panel_by_a_column() {
+        // The panel has 36 columns and the table 44: 8 to scroll.
+        let (mut tui, session) = bound();
+        let wide = "w".repeat(26);
+        show_table(
+            &tui,
+            &session,
+            &["a", "b", "c"],
+            &[&["1234", &wide, "0123456789"]],
+        );
+        let unscrolled = format!("1234  {wide}  01");
+        let before = bottom_border(&tui, 40);
+        assert_eq!(main_panel(&tui, 40, 20)[1], unscrolled);
+
+        press_after_drawing(&mut tui, KeyCode::Right);
+        let panel = main_panel(&tui, 40, 20);
+        assert_eq!(panel[0], format!("b{}c", " ".repeat(27)));
+        assert_eq!(panel[1], format!("{wide}  01234567"));
+
+        // As far as the end of the last column, and no debt past it.
+        for _ in 0..5 {
+            press_after_drawing(&mut tui, KeyCode::Right);
+        }
+        assert_eq!(
+            main_panel(&tui, 40, 20)[1],
+            format!("{}  0123456789", &wide[2..])
+        );
+        let after = bottom_border(&tui, 40);
+
+        // The bar moves from one end of its track to the other, and leaves
+        // the count beside it alone.
+        for border in [&before, &after] {
+            assert!(border.contains(" 1 of 1 "), "{border}");
+        }
+        assert!(before.contains(&format!("└{THUMB}")), "{before}");
+        assert!(after.contains(&format!("{THUMB} 1 of 1 ")), "{after}");
+
+        press_after_drawing(&mut tui, KeyCode::Left);
+        press_after_drawing(&mut tui, KeyCode::Left);
+        assert_eq!(main_panel(&tui, 40, 20)[1], unscrolled);
+    }
+    #[test]
+    fn a_table_which_fits_is_shown_from_its_first_column() {
+        // Wherever the one before it was scrolled to.
+        let (mut tui, session) = bound();
+        let wide = "w".repeat(40);
+        show_table(&tui, &session, &["a", "b"], &[&["1234", &wide]]);
+        press_after_drawing(&mut tui, KeyCode::Right);
+        assert_eq!(main_panel(&tui, 40, 20)[1], wide[..36]);
+
+        show_table(&tui, &session, &["a", "b"], &[&["1234", "x"]]);
+        assert_eq!(main_panel(&tui, 40, 20)[1], "1234  x");
+    }
+    #[test]
+    fn a_groups_heading_stays_put_as_its_table_is_scrolled_sideways() {
+        let (mut tui, session) = bound();
+        let wide = "w".repeat(40);
+        let rows = vec![vec!["1234".to_owned(), wide.clone()]];
+        let content = Data {
+            headers: vec!["a".to_owned(), "b".to_owned()],
+            kind: DataKind::Grouped(vec![(
+                vec!["level = info".to_owned()],
+                Arc::new(display::Table::new(rows, Vec::new())),
+            )]),
+        };
+        show_content(&tui, &session, content);
+        press_after_drawing(&mut tui, KeyCode::Right);
+
+        assert_eq!(
+            main_panel(&tui, 40, 20)[..3],
+            ["b", "level = info", &wide[..36]]
+        );
+    }
+    #[test]
+    fn alt_and_the_arrows_scroll_the_spans_view_beside_its_tree() {
+        let (mut tui, session) = bound();
+        let columns = ["n", "a_heading_of_twenty_", "another_of_twenty___"];
+        let columns = columns.map(|c| crate::cmd::Column::Field(c.to_owned()));
+        show_content(&tui, &session, spans(columns.to_vec(), &[&["outer"]]));
+        tui.focus = Focus::Main;
+        let before = main_panel(&tui, 40, 20);
+        assert!(before[0].starts_with("span ▲"), "{before:?}");
+        assert!(before[0].contains("  n  a_heading"), "{before:?}");
+
+        // The arrows alone are the tree's.
+        tui.handle_event(press(KeyCode::Right));
+        show_content(&tui, &session, spans(columns.to_vec(), &[&["outer"]]));
+        assert_eq!(main_panel(&tui, 40, 20)[0], before[0]);
+
+        tui.handle_event(Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+        let after = main_panel(&tui, 40, 20);
+        let tree = before[0].split("  n").next().unwrap();
+        assert!(
+            after[0].starts_with(&format!("{tree}  a_heading_of_twenty_")),
+            "{after:?}"
+        );
+        assert!(after[1].starts_with("outer"), "{after:?}");
+
+        tui.handle_event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+        assert_eq!(main_panel(&tui, 40, 20)[0], before[0]);
+    }
+    #[test]
+    fn the_rows_scroll_under_the_header_to_keep_the_selected_one_in_the_middle() {
+        // The panel holds a header and five rows at this size, so the first
+        // two presses only take the selection to the middle.
         let (mut tui, session) = bound();
         show_content(&tui, &session, numbered(20));
-        assert_eq!(main_panel(&tui, 40, 20)[..3], ["head", "row0", "row1"]);
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "row0");
 
-        press_after_drawing(&mut tui, KeyCode::Down);
-        press_after_drawing(&mut tui, KeyCode::Down);
-        // The header is not a row, so it does not scroll away with them.
-        assert_eq!(main_panel(&tui, 40, 20)[..3], ["head", "row2", "row3"]);
+        for (n, top) in [(1, "row0"), (2, "row0"), (3, "row1"), (4, "row2")] {
+            press_after_drawing(&mut tui, KeyCode::Down);
+            assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", top]);
+            assert_eq!(selected(&tui, 40, 20).trim_end(), format!("row{n}"));
+        }
 
         press_after_drawing(&mut tui, KeyCode::Up);
-        assert_eq!(main_panel(&tui, 40, 20)[..3], ["head", "row1", "row2"]);
+        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row1"]);
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "row3");
     }
     #[test]
-    fn scrolling_up_stops_at_the_first_row() {
+    fn the_selection_stops_at_the_first_row() {
         // And keeps no debt: pressing up at the top must not have to be undone
         // by as many presses of down before anything moves.
         let (mut tui, session) = bound();
@@ -684,10 +973,74 @@ mod tests {
         for _ in 0..5 {
             press_after_drawing(&mut tui, KeyCode::Up);
         }
-        assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "row0");
 
         press_after_drawing(&mut tui, KeyCode::Down);
-        assert_eq!(main_panel(&tui, 40, 20)[1], "row1");
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "row1");
+    }
+    #[test]
+    fn the_selection_steps_over_the_headings_and_blanks_between_groups() {
+        // Which are no rows, so are not counted in the border either.
+        let (mut tui, session) = bound();
+        let group = |name: &str, rows: &[&str]| {
+            let rows = rows.iter().map(|r| vec![(*r).to_owned()]).collect();
+            let table = Arc::new(display::Table::new(rows, Vec::new()));
+            (vec![name.to_owned()], table)
+        };
+        let content = Data {
+            headers: vec!["message".to_owned()],
+            kind: DataKind::Grouped(vec![
+                group("a", &["one", "two"]),
+                group("b", &["three"]),
+                group("c", &["four"]),
+            ]),
+        };
+        show_content(&tui, &session, content);
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "one");
+
+        for (n, row) in [(2, "two"), (3, "three"), (4, "four"), (4, "four")] {
+            press_after_drawing(&mut tui, KeyCode::Down);
+            assert_eq!(selected(&tui, 40, 20).trim_end(), row);
+            let screen = drawn(&tui, 40, 20);
+            assert!(screen.contains(&format!(" {n} of 4 ")), "{screen}");
+        }
+        // A page is five lines, the headings and blanks among them: one of
+        // five rows would go past some which were never on show.
+        press_after_drawing(&mut tui, KeyCode::PageUp);
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "three");
+        press_after_drawing(&mut tui, KeyCode::Home);
+        assert_eq!(main_panel(&tui, 40, 20)[..3], ["message", "a", "one"]);
+    }
+    #[test]
+    fn the_selection_stays_on_its_event_as_the_table_changes_around_it() {
+        // Whichever way the rows come to be in another place: sorted the other
+        // way round, or under the headings of a grouped table.
+        let lines: Vec<String> = ["INFO", "WARN", "INFO", "WARN"]
+            .iter()
+            .enumerate()
+            .map(|(i, level)| {
+                format!(
+                    r#"{{"timestamp":"2026-08-24T07:04:38.{i:06}Z","level":"{level}","fields":{{"message":"m{i}"}}}}"#
+                )
+            })
+            .collect();
+        let model = Model::from_lines(lines);
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view events"]);
+        press_after_drawing(&mut tui, KeyCode::Down);
+        assert!(selected(&tui, 40, 20).contains(" m1 "));
+
+        for (line, n) in [("sort -time", 3), ("group level", 4)] {
+            run_lines(&mut tui, &[line]);
+            assert!(selected(&tui, 40, 20).contains(" m1 "), "{line}");
+            let screen = drawn(&tui, 40, 20);
+            assert!(screen.contains(&format!(" {n} of 4 ")), "{screen}");
+        }
+
+        // No longer on show, so the row in its place is selected instead.
+        run_lines(&mut tui, &["filter level == info"]);
+        assert!(selected(&tui, 40, 20).contains(" m0 "));
     }
     #[test]
     fn scrolling_down_stops_with_the_last_row_at_the_foot_of_the_panel() {
@@ -711,53 +1064,42 @@ mod tests {
         assert_eq!(main_panel(&tui, 40, 20)[..3], ["head", "row0", "row1"]);
     }
     #[test]
-    fn a_shorter_table_is_shown_from_the_last_page_it_has() {
-        // The scroll is where the last table left it, which the new one may
-        // have no row at. The panel shows a full page ending at the last row
-        // rather than the last row on its own: a filter which leaves three
-        // events has to read as three events found.
+    fn a_shorter_table_has_its_last_row_selected_and_fills_the_panel() {
+        // The selection is where the last table left it, which the new one
+        // may have no row at. The panel still shows all it has room for: a
+        // filter which leaves three events has to read as three events found.
         let (mut tui, session) = bound();
         show_content(&tui, &session, numbered(20));
         for _ in 0..10 {
             press_after_drawing(&mut tui, KeyCode::Down);
         }
 
-        // Five rows fit, so a table of three fits whole and is shown from the
-        // top however far down the last one was scrolled.
         show_content(&tui, &session, numbered(3));
         assert_eq!(
             main_panel(&tui, 40, 20)[..4],
             ["head", "row0", "row1", "row2"]
         );
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "row2");
 
-        // One which is still longer than the panel keeps the scroll it can:
-        // eight rows, five of them on show, so the last page starts at the
-        // fourth.
-        show_content(&tui, &session, numbered(20));
-        for _ in 0..15 {
-            press_after_drawing(&mut tui, KeyCode::Down);
-        }
         show_content(&tui, &session, numbered(8));
         assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row3"]);
-        // And the count says so: the last page starts at the fourth of eight.
         let screen = drawn(&tui, 40, 20);
-        assert!(screen.contains(" 4 of 8 "), "{screen}");
+        assert!(screen.contains(" 8 of 8 "), "{screen}");
     }
     #[test]
-    fn the_page_keys_move_a_whole_panel_at_a_time() {
-        // Five rows fit, so a page down puts the row after the last one on
-        // show at the top: nothing is stepped over, and nothing is read twice.
+    fn the_page_keys_move_the_selection_a_whole_panel_at_a_time() {
+        // Five rows fit.
         let (mut tui, session) = bound();
         show_content(&tui, &session, numbered(20));
 
-        press_after_drawing(&mut tui, KeyCode::PageDown);
-        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row5"]);
-
-        press_after_drawing(&mut tui, KeyCode::PageDown);
-        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row10"]);
-
-        press_after_drawing(&mut tui, KeyCode::PageUp);
-        assert_eq!(main_panel(&tui, 40, 20)[..2], ["head", "row5"]);
+        for (key, row) in [
+            (KeyCode::PageDown, "row5"),
+            (KeyCode::PageDown, "row10"),
+            (KeyCode::PageUp, "row5"),
+        ] {
+            press_after_drawing(&mut tui, key);
+            assert_eq!(selected(&tui, 40, 20).trim_end(), row);
+        }
     }
     #[test]
     fn home_and_end_scroll_the_main_panel_to_its_first_and_last_pages() {

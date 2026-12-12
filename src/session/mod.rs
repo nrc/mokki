@@ -455,7 +455,7 @@ impl Session {
         self.changed(view);
     }
 
-    /// Have the side bar follow what the spans view has selected; see
+    /// Have the side bar follow what the main panel has selected; see
     /// [`SidebarController::set_current`]. Whether its text changed.
     pub fn set_sidebar_current(
         &mut self,
@@ -1279,7 +1279,7 @@ pub struct State {
 pub struct Squash {
     pub events: bool,
     pub spans: bool,
-    /// What `s` in the spans view has un-squashed: a squashed event by the
+    /// What `s` in the main panel has un-squashed: a squashed event by the
     /// first event of its row, and a squashed span by every span in it -- a
     /// node's children are squashed once in each span and again together, so
     /// every one of those passes has to know to leave them be.
@@ -1436,7 +1436,7 @@ const DEFAULT_SORT_COLUMNS: [(Column, Order); 2] = [
     (Column::Span, Order::Ascending),
 ];
 
-/// What the spans view has selected, for a side bar which follows it.
+/// What the main panel has selected, for a side bar which follows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CurrentSelection {
     Span(SpanId),
@@ -1554,7 +1554,7 @@ pub trait SidebarController: Send {
     /// spans; nothing for any other.
     fn set_span_fold(&mut self, _fold: &tree::Fold, _view: &dyn View) {}
 
-    /// Follow what the spans view has selected, and say whether that changes
+    /// Follow what the main panel has selected, and say whether that changes
     /// what the side bar shows; nothing for a side bar which does not follow
     /// it.
     fn set_current(&mut self, _current: Option<CurrentSelection>) -> bool {

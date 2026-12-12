@@ -247,7 +247,7 @@ mod tests {
         let (tui, _session) = confirming("cargo run");
         let drawn = drawn(&tui, 80, 16);
         assert!(drawn.contains("Run the command saved"), "{drawn}");
-        assert!(drawn.contains("y: run it, n: continue"), "{drawn}");
+        assert!(drawn.contains("Yes/No/eXit"), "{drawn}");
         assert!(drawn.contains("  cargo run"), "{drawn}");
         assert!(!drawn.contains("Showing all events"), "{drawn}");
         // Neither the prompt nor the marks of a panel with the focus.
@@ -267,7 +267,7 @@ mod tests {
         // it, and can still see how to turn it down.
         let text = drawn(&tui, 40, 12);
         assert!(text.contains("too long to show"), "{text}");
-        assert!(text.contains("x: exit"), "{text}");
+        assert!(text.contains("Yes/No/eXit"), "{text}");
     }
     #[test]
     fn an_unwatched_input_line_is_left_to_the_panel_to_clip() {

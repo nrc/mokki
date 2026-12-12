@@ -33,7 +33,7 @@ With no arguments, this command lists the names of all available fields. Using a
 
 `by event`: groups fields by the events which have those fields. Each group has an id that can be used with `group(ID)` in most places a column could; the id is highlighted. 
 `by span`: groups fields by spans.
-`by current`: shows the fields of the currently selected span or event. Shortcut: `f` in the spans view.
+`by current`: shows the fields of the currently selected span or event. Shortcut: `f` in the main panel.
 
 `FILTER`: list only the fields whose names contain this text. If there is a `by` clause then a group whose span or event contains the filter is shown with all its fields. A group id can be used as a filter to show that specific group of fields. It must be unquoted and contain a dot; use `.0` for ids without a dot.
 
@@ -56,7 +56,7 @@ enum By {
     All,
     Event,
     Span,
-    /// The group of the span or event the spans view has selected.
+    /// The group of the span or event the main panel has selected.
     Current,
 }
 
@@ -237,7 +237,7 @@ impl std::fmt::Display for Filter {
 struct FieldsSidebar {
     by: By,
     filter: Filter,
-    /// By current, what the spans view has selected.
+    /// By current, what the main panel has selected.
     current: Option<CurrentSelection>,
     listing: Listing,
     /// The fields in the filter on the screen, as of the last refresh; see
@@ -394,7 +394,7 @@ impl SidebarController for FieldsSidebar {
             return self.listing.lines.join("\n");
         }
         if self.by == By::Current && self.current.is_none() {
-            return "Nothing selected: select a span or an event in the spans view.".to_owned();
+            return "Nothing selected: select a span or an event in the main panel.".to_owned();
         }
         match (self.by, &self.filter) {
             (_, Filter::None) => "No fields.".to_owned(),
@@ -2523,13 +2523,13 @@ mod tests {
 
     #[test]
     fn by_current_with_nothing_selected_says_where_to_select_something() {
-        // Which is what it shows outside the spans view, the only one with a
-        // selection.
+        // Which is what it shows over an empty main panel, or on a
+        // histogram's row.
         assert_eq!(
             listed(model(), "by current"),
             (
                 "Fields of selected".to_owned(),
-                "Nothing selected: select a span or an event in the spans view.".to_owned()
+                "Nothing selected: select a span or an event in the main panel.".to_owned()
             )
         );
     }

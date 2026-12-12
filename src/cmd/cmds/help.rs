@@ -137,7 +137,7 @@ Use `tab` for autocomplete.
 
 Use `up`/`down` in the command panel to recall previous lines, and `shift` + `up`/`down` to browse history.
 
-Use `up`/`down` in the main and side panels to scroll; `page up`, `page down`, `home`, and `end` have the usual scrolling behavior.
+Use `up`/`down` in the main and side panels to scroll or move the selection; `page up`, `page down`, `home`, and `end` have the usual scrolling behavior. Use `left`/`right` in the main panel to scroll horizontally (`alt` + `left`/`right` in the spans view).
 
 In the spans view, `left` and `right` are used to collapse or open sub-trees (through three possible states). Use with `shift` to apply the same state to all nested spans. `tab` opens the current span and every other span with the same name. `shift` + `tab` opens the current span, every span with the same name, and any nested spans.
 
@@ -152,8 +152,8 @@ Main panel shortcuts:
 - `q`: quit.
 - `h`: show help.
 - ```: search.
-- `f`: show fields of selected span or event (spans view only).
-- `s`: un-squash or re-squash a squashed span or event (spans view only).
+- `f`: show fields of selected span or event.
+- `s`: un-squash or re-squash a squashed span or event.
 
 Commands:
 

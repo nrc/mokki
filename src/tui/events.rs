@@ -2,8 +2,9 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 
 use std::sync::Arc;
 
+use super::Tui;
+use super::main_panel::{rows_of, table_lines};
 use super::prompt::Action;
-use super::{Tui, scrolled};
 use crate::data::display::{self, DataKind};
 use crate::session::{CurrentSelection, Key, Scroll, View};
 use std::mem::take;
@@ -161,9 +162,8 @@ impl Tui {
     /// and its events, and left steps it back, with shift the spans inside
     /// it as well -- and they move the window, past the deepest level or back
     /// up from the top. Tab is right for every span on show with the same
-    /// name, and shift-tab is shift-right for them. `f` lists the fields of
-    /// what is selected.
-    fn tree_key(&mut self, key: KeyEvent, tree: &display::Tree, unsquashed: Vec<CurrentSelection>) {
+    /// name, and shift-tab is shift-right for them.
+    fn tree_key(&mut self, key: KeyEvent, tree: &display::Tree) {
         let all = key.modifiers.contains(KeyModifiers::SHIFT);
         self.spans_moved = Some(SpansMoved::Tree);
         let page = self.body_height.get();
@@ -173,26 +173,6 @@ impl Tui {
             KeyCode::Right => shift = self.span_nav.expand(tree, all, false),
             KeyCode::Tab => shift = self.span_nav.expand(tree, false, true),
             KeyCode::BackTab => shift = self.span_nav.expand(tree, true, true),
-            // The focus stays here, so the arrows keep moving the selection
-            // the side bar follows: the opening is taken before the view sees
-            // it, which typing the line does not do.
-            KeyCode::Char('f') => {
-                let mut session = self.session();
-                session.handle_input("fields by current", self);
-                session.take_sidebar_opened();
-                return;
-            }
-            KeyCode::Char('s') => {
-                if !unsquashed.is_empty() {
-                    return self.session().unsquash(&unsquashed, false, self);
-                }
-                let rows = self.span_nav.squashed(tree);
-                if !rows.is_empty() {
-                    self.session().unsquash(&rows, true, self);
-                    self.unsquashed = rows;
-                }
-                return;
-            }
             _ => {
                 if let Some(by) = scroll_of(key) {
                     self.span_nav.step(tree, by, page)
@@ -208,6 +188,24 @@ impl Tui {
         }
     }
 
+    /// Un-squash the selected row, or squash again what the last key
+    /// un-squashed.
+    fn toggle_squashed(&mut self, unsquashed: Vec<CurrentSelection>) {
+        // The tree leads a side bar of spans, as for any other key to it.
+        self.spans_moved = Some(SpansMoved::Tree);
+        if !unsquashed.is_empty() {
+            return self.session().unsquash(&unsquashed, false, self);
+        }
+        let rows = match self.shown_tree() {
+            Some(tree) => self.span_nav.squashed(&tree),
+            None => self.squashed_row().into_iter().collect(),
+        };
+        if !rows.is_empty() {
+            self.session().unsquash(&rows, true, self);
+            self.unsquashed = rows;
+        }
+    }
+
     /// The spans view's tree, when that is what the main panel shows.
     fn shown_tree(&self) -> Option<Arc<display::Tree>> {
         match &self.shown.borrow().content.kind {
@@ -216,10 +214,16 @@ impl Tui {
         }
     }
 
-    /// Move the main panel up or down, as far as the table allows.
-    fn scroll_main(&mut self, by: Scroll) {
-        let rows = self.shown.borrow().rows();
-        self.scroll = scrolled(self.scroll, by, self.body_height.get(), rows);
+    /// Move the selection in the events or grouped view, which the panel is
+    /// scrolled to follow as it is drawn.
+    fn step_selected(&mut self, by: Scroll) {
+        let shown = self.shown.borrow();
+        let rows = rows_of(&table_lines(&shown.content.kind));
+        let page = usize::from(self.body_height.get());
+        let to = by.step(self.selected_row(&rows), rows.len(), |i| rows[i].0, page);
+        if let Some((_, event)) = rows.get(to) {
+            self.selected = (*event, to);
+        }
     }
 
     pub(super) fn handle_event(&mut self, event: Event) {
@@ -288,12 +292,13 @@ impl Tui {
         self.sync_current();
     }
 
-    /// Hand a side bar which follows the spans view's selection what is
-    /// selected now: nothing, unless the main panel shows the spans view.
+    /// Hand a side bar which follows the main panel's selection what is
+    /// selected now.
     pub(super) fn sync_current(&self) {
-        let current = self
-            .shown_tree()
-            .and_then(|tree| self.span_nav.current(&tree));
+        let current = match self.shown_tree() {
+            Some(tree) => self.span_nav.current(&tree),
+            None => self.selected_event(),
+        };
         let mut session = self.session();
         if session.set_sidebar_current(current, self) {
             self.invalidate(session.view_state());
@@ -412,6 +417,20 @@ impl Tui {
             return;
         }
 
+        // The spans view has its own use for the arrows alone, so there it is
+        // only alt and an arrow which scrolls sideways.
+        if self.focus == Focus::Main
+            && (key.modifiers == KeyModifiers::ALT
+                || key.modifiers.is_empty() && self.shown_tree().is_none())
+        {
+            let (left, right) = self.x_steps.get();
+            match key.code {
+                KeyCode::Left => return self.scroll_x = left,
+                KeyCode::Right => return self.scroll_x = right,
+                _ => {}
+            }
+        }
+
         // Modified keys are left alone, to keep them free for commands bound
         // later -- including during a cycle, so that a chord aimed at a command
         // yet to exist does not end one.
@@ -444,12 +463,23 @@ impl Tui {
                         self.focus = Focus::Input;
                         return self.prompt.restart("`");
                     }
+                    // The focus stays here, so the arrows keep moving the
+                    // selection the side bar follows: the opening is taken
+                    // before the view sees it, which typing the line does not
+                    // do.
+                    KeyCode::Char('f') => {
+                        let mut session = self.session();
+                        session.handle_input("fields by current", self);
+                        session.take_sidebar_opened();
+                        return;
+                    }
+                    KeyCode::Char('s') => return self.toggle_squashed(unsquashed),
                     _ => {}
                 }
                 if let Some(tree) = self.shown_tree() {
-                    self.tree_key(key, &tree, unsquashed)
+                    self.tree_key(key, &tree)
                 } else if let Some(by) = scroll_of(key) {
-                    self.scroll_main(by)
+                    self.step_selected(by)
                 }
             }
             // The side panel's keys are its controller's, and are handled
@@ -992,7 +1022,7 @@ mod tests {
         assert_eq!(tui.prompt.input, "abc");
     }
     #[test]
-    fn the_main_panel_scrolls_only_while_it_has_the_focus() {
+    fn the_main_panels_selection_moves_only_while_it_has_the_focus() {
         // The arrows are the command input's own while it has the focus --
         // they step a completion there -- so the panel they move is the one
         // being pointed at.
@@ -1002,11 +1032,11 @@ mod tests {
         drawn(&tui, 40, 20);
         tui.handle_event(press(KeyCode::Down));
         tui.handle_event(press(KeyCode::PageDown));
-        assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "row0");
 
         tui.focus = Focus::Main;
         tui.handle_event(press(KeyCode::Down));
-        assert_eq!(main_panel(&tui, 40, 20)[1], "row1");
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "row1");
     }
     #[test]
     fn the_side_panel_scrolls_while_it_has_the_focus() {
@@ -1185,6 +1215,28 @@ mod tests {
         assert_eq!(tui.focus, Focus::Side);
     }
     #[test]
+    fn f_lists_the_fields_of_the_selected_event_in_the_events_and_grouped_views() {
+        let model = Model::from_lines([
+            r#"{"level":"INFO","fields":{"message":"m","x":1}}"#,
+            r#"{"level":"INFO","fields":{"message":"n","y":1}}"#,
+        ]);
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        let text = || session.lock().unwrap().sidebar_text();
+        for line in ["view events", "group level"] {
+            run_lines(&mut tui, &[line]);
+            tui.focus = Focus::Main;
+            tui.handle_event(press(KeyCode::Home));
+            tui.handle_event(press(KeyCode::Char('f')));
+            assert_eq!(tui.focus, Focus::Main);
+            assert!(text().contains('x'), "{line}: {}", text());
+            // And follows the selection as it moves.
+            tui.handle_event(press(KeyCode::Down));
+            assert!(text().contains('y'), "{line}: {}", text());
+            assert!(!text().contains('x'), "{line}: {}", text());
+        }
+    }
+    #[test]
     fn the_selected_event_s_fields_are_let_go_of_with_the_files_it_was_in() {
         let dir = crate::TempDir::new();
         let file = dir.write(
@@ -1304,7 +1356,7 @@ mod tests {
     }
     #[test]
     fn s_unsquashes_the_selected_event() {
-        let (mut tui, session) = squashed_spans(&[&["a"], &["a"]]);
+        let (mut tui, _) = squashed_spans(&[&["a"], &["a"]]);
         tui.handle_event(press(KeyCode::Right));
         tui.handle_event(press(KeyCode::Down));
         let rows = |tui: &Tui| tui.shown_tree().unwrap().root.children[0].events.rows.len();
@@ -1313,14 +1365,32 @@ mod tests {
         assert_eq!(rows(&tui), 2);
         tui.handle_event(press(KeyCode::Char('s')));
         assert_eq!(rows(&tui), 1);
-        // The events view does not un-squash, so what it shows is left alone.
-        tui.handle_event(press(KeyCode::Char('s')));
-        run_lines(&mut tui, &["view events"]);
-        let content = session.lock().unwrap().view_state().content.clone();
-        let DataKind::Table(table) = content.kind else {
-            panic!("not a table");
-        };
-        assert_eq!(table.rows.len(), 1);
+    }
+    #[test]
+    fn s_unsquashes_the_selected_row_of_the_events_and_grouped_views() {
+        // The second row is squashed and the first is not.
+        let event = |message| format!(r#"{{"level":"INFO","fields":{{"message":"{message}"}}}}"#);
+        let model = Model::from_lines(["x", "m", "m"].map(event));
+        let session = Arc::new(Mutex::new(Session::new(InputSource::None, model, None)));
+        let mut tui = Tui::new(Arc::clone(&session));
+        run_lines(&mut tui, &["view events", "squash"]);
+
+        for line in ["view events", "group level"] {
+            run_lines(&mut tui, &[line]);
+            tui.focus = Focus::Main;
+            tui.handle_event(press(KeyCode::Home));
+            let label = |n: usize| format!(" of {n} ");
+            assert!(drawn(&tui, 40, 20).contains(&label(2)), "{line}");
+            tui.handle_event(press(KeyCode::Char('s')));
+            assert!(drawn(&tui, 40, 20).contains(&label(2)), "{line}");
+            assert!(session.lock().unwrap().state.squash.unsquashed.is_empty());
+
+            tui.handle_event(press(KeyCode::Down));
+            tui.handle_event(press(KeyCode::Char('s')));
+            assert!(drawn(&tui, 40, 20).contains(&label(3)), "{line}");
+            tui.handle_event(press(KeyCode::Char('s')));
+            assert!(drawn(&tui, 40, 20).contains(&label(2)), "{line}");
+        }
     }
     #[test]
     fn s_on_a_span_which_is_not_squashed_does_nothing() {
@@ -1349,8 +1419,8 @@ mod tests {
         assert_eq!(
             main_panel(&tui, 60, 20)[1..5],
             [
-                "a (1)       07:04:38.000000-0000",
-                "│           07:04:38.000000       m        info",
+                "a (1)       07:04:38.000000-000001",
+                "│           07:04:38.000000         m        info",
                 "│",
                 "└─ b (1) ▸  07:04:38.000001",
             ]
@@ -1359,7 +1429,7 @@ mod tests {
         tui.handle_event(press(KeyCode::Right));
         assert_eq!(
             main_panel(&tui, 60, 20)[1..3],
-            ["a (1) ▸     07:04:38.000000-0000", ""]
+            ["a (1) ▸     07:04:38.000000-000001", ""]
         );
 
         // With shift, `b` goes the same way as `a`: round to its events.
@@ -1368,14 +1438,17 @@ mod tests {
         tui.handle_event(shifted(KeyCode::Right));
         let panel = main_panel(&tui, 60, 20);
         assert_eq!(panel[4], "└─ b (1)    07:04:38.000001");
-        assert_eq!(panel[5], "            07:04:38.000001       m        info");
+        assert_eq!(
+            panel[5],
+            "            07:04:38.000001         m        info"
+        );
 
         // Left is the same steps backwards.
         tui.handle_event(shifted(KeyCode::Left));
         assert_eq!(
             main_panel(&tui, 60, 20)[1..4],
             [
-                "a (1) ▾     07:04:38.000000-0000",
+                "a (1) ▾     07:04:38.000000-000001",
                 "└─ b (1) ▸  07:04:38.000001",
                 "",
             ]
@@ -1453,7 +1526,7 @@ mod tests {
 
         tui.handle_event(press(KeyCode::Down));
         assert_eq!(tui.prompt.input, "export");
-        assert_eq!(main_panel(&tui, 40, 20)[1], "row0");
+        assert_eq!(selected(&tui, 40, 20).trim_end(), "row0");
     }
     #[test]
     fn shift_up_and_down_walk_the_history_while_the_command_input_has_the_focus() {

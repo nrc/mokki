@@ -41,7 +41,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::data::display::{self, DataKind};
+use crate::data::display;
+use crate::data::model::EventId;
 use crate::session::{
     Breaks, CurrentSelection, Scroll, Selection, Session, SidebarOverflow, Status, View, ViewState,
     ViewWaker,
@@ -73,11 +74,22 @@ pub struct Tui {
     prompt: Prompt,
     /// Which panel the keys go to; see [`Focus`].
     focus: Focus,
-    /// The first row of the main panel's table which is drawn: what the up and
-    /// down keys move.
-    scroll: usize,
+    /// The row selected in the events and grouped views: the event it is, once
+    /// the keys have moved and if it is one, and which of the rows it was.
+    ///
+    /// By event so that it holds as the table is rendered again and rows
+    /// arrive in front of it, and by row for when the event is no longer on
+    /// show; [`SpanNav`] keeps the spans view's the same way.
+    selected: (Option<EventId>, usize),
+    /// How many screen columns the main panel's table is scrolled to the right.
+    scroll_x: u16,
+    /// What [`Tui::scroll_x`] becomes on a step left and on a step right.
+    ///
+    /// Left here by the last frame, as [`Tui::body_height`] is: only drawing
+    /// knows how wide the columns came out.
+    x_steps: Cell<(u16, u16)>,
     /// What of the spans view's tree is open, and which span is selected: what
-    /// the arrows move in that view rather than [`Tui::scroll`]. Kept while the
+    /// the arrows move in that view rather than [`Tui::selected`]. Kept while the
     /// events view is shown, so going back to the spans finds them as they
     /// were left.
     span_nav: SpanNav,
@@ -90,10 +102,9 @@ pub struct Tui {
     /// How many rows of the table the last frame had room for, the header's
     /// row not counted.
     ///
-    /// Kept so that scrolling can stop with the last row at the foot of the
-    /// panel rather than run on into empty rows. Only drawing knows how tall
-    /// the panel is, and a frame is drawn before every key is read, so what it
-    /// leaves here is what the next key press works from.
+    /// Kept for how far a page is. Only drawing knows how tall the panel is,
+    /// and a frame is drawn before every key is read, so what it leaves here is
+    /// what the next key press works from.
     body_height: Cell<u16>,
     /// The first line of the side panel's text which is drawn: what the side
     /// bar's controller asks to be moved while that panel has the focus.
@@ -140,7 +151,7 @@ pub struct Tui {
     /// history moves under commands as well as under the arrows -- running a
     /// line ends the walk -- and this is only what to draw.
     history: Option<(String, usize, usize)>,
-    /// What `s` in the spans view last un-squashed, which a second `s` squashes
+    /// What `s` in the main panel last un-squashed, which a second `s` squashes
     /// again -- but only straight after: any other key leaves it un-squashed.
     unsquashed: Vec<CurrentSelection>,
 }
@@ -180,16 +191,6 @@ struct Shown {
 }
 
 impl Shown {
-    /// How many rows the main panel has to show, which is none unless it is
-    /// showing a table.
-    fn rows(&self) -> usize {
-        match &self.content.kind {
-            DataKind::Table(table) => table.rows.len(),
-            DataKind::Grouped(groups) => groups.iter().map(|(_, t)| t.rows.len() + 2).sum(),
-            _ => 0,
-        }
-    }
-
     fn new(state: &ViewState) -> Shown {
         Shown {
             content: state.content.clone(),
@@ -276,7 +277,9 @@ impl Tui {
             // The command input: the panel everything else is driven from, and
             // the one a user who has not asked for anything else wants.
             focus: Focus::Input,
-            scroll: 0,
+            selected: (None, 0),
+            scroll_x: 0,
+            x_steps: Cell::new((0, 0)),
             span_nav: SpanNav::default(),
             spans_moved: None,
             spans_synced: false,
@@ -383,7 +386,7 @@ impl Tui {
     }
 }
 
-/// Where a panel's first row is after one step of `by`, from `offset`.
+/// Where the side panel's first row is after one step of `by`, from `offset`.
 ///
 /// `height` is how many rows the last frame had room for, which is what a page
 /// is; a panel too short for even one row still moves by one, or the keys
@@ -551,6 +554,7 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
 
     use super::*;
+    use crate::session::Completion;
     use crate::tui::test_utils::*;
 
     #[test]
@@ -741,6 +745,74 @@ mod tests {
         let moved = cursor(&tui, 40, 16).expect("the cursor is shown while typing");
         assert_eq!(moved.x + 1, end.x);
         assert_eq!(moved.y, end.y);
+    }
+    #[test]
+    fn a_line_too_long_for_the_panel_is_scrolled_to_the_cursor_as_it_is_typed() {
+        // 20 columns leaves the line 14, after the border, the padding and the
+        // prompt, and the cursor has the last of them.
+        let mut tui = tui();
+        for c in "abcdefghijklmnopqrst".chars() {
+            type_str(&mut tui, &c.to_string());
+            drawn(&tui, 20, 16);
+        }
+        let screen = drawn(&tui, 20, 16);
+        assert!(screen.contains("│ > hijklmnopqrst  │"), "{screen}");
+        assert_eq!(cursor(&tui, 20, 16).unwrap().x, 17);
+
+        // Deleting from the end brings the start back rather than leaving room
+        // after a line which would fill it.
+        for _ in 0..7 {
+            tui.handle_event(press(KeyCode::Backspace));
+        }
+        let screen = drawn(&tui, 20, 16);
+        assert!(screen.contains("│ > abcdefghijklm  │"), "{screen}");
+    }
+    #[test]
+    fn typing_where_the_user_has_scrolled_back_to_does_not_scroll_away_again() {
+        let mut tui = tui();
+        type_str(&mut tui, "abcdefghijklmnopqrst");
+        drawn(&tui, 20, 16);
+
+        // Nothing moves but the cursor until it gets to the edge.
+        for _ in 0..13 {
+            tui.handle_event(press(KeyCode::Left));
+        }
+        let screen = drawn(&tui, 20, 16);
+        assert!(screen.contains("│ > hijklmnopqrst  │"), "{screen}");
+        tui.handle_event(press(KeyCode::Left));
+        let screen = drawn(&tui, 20, 16);
+        assert!(screen.contains("│ > ghijklmnopqrst │"), "{screen}");
+
+        tui.handle_event(press(KeyCode::Home));
+        drawn(&tui, 20, 16);
+        type_str(&mut tui, "xy");
+        let screen = drawn(&tui, 20, 16);
+        assert!(screen.contains("│ > xyabcdefghijkl │"), "{screen}");
+        assert_eq!(cursor(&tui, 20, 16).unwrap().x, 6);
+
+        // A shorter line in its place is not left scrolled out of sight.
+        tui.handle_event(press(KeyCode::End));
+        drawn(&tui, 20, 16);
+        tui.prompt.set_input("short".to_owned());
+        let screen = drawn(&tui, 20, 16);
+        assert!(screen.contains("│ > short "), "{screen}");
+    }
+    #[test]
+    fn the_end_of_a_long_completion_is_what_is_shown() {
+        let mut tui = tui();
+        tui.prompt
+            .complete_with(suggestions(&["", "abcdefghijklmnopqrst", "b"]));
+        // Clear of the indicator, rather than under it.
+        let screen = drawn(&tui, 20, 16);
+        assert!(screen.contains("│ > lmnopqrst "), "{screen}");
+        assert!(screen.contains(" 1/3 │"), "{screen}");
+
+        tui.handle_event(press(KeyCode::Esc));
+        tui.prompt.complete_with(Completion::Placeholder(
+            "abcdefghijklmnop<TERM?>".to_owned(),
+            7,
+        ));
+        assert_eq!(selected(&tui, 20, 16), "<TERM?>");
     }
     /// Put a message in the input panel, and tell the view, as a command
     /// which had something to say would.

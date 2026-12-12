@@ -6,6 +6,8 @@
 //! nothing but running a line needs the session, so the editing can be tested
 //! on its own.
 
+use std::cell::Cell;
+
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -54,6 +56,9 @@ pub(super) struct Prompt {
     /// deleting are `String` operations; it is always on a character boundary,
     /// which is what every move through it is careful to keep.
     pub(super) cursor: usize,
+    /// How many columns of `input` are scrolled off the left of the panel, as
+    /// the last frame left it; see [`Prompt::scroll_to_cursor`].
+    scroll: Cell<u16>,
     /// The line last handed to the session, drawn above the prompt so that
     /// what the screen shows has the line which asked for it in view. Empty
     /// until something has been run.
@@ -503,21 +508,7 @@ impl Prompt {
         // lines than rows.
         let hidden = lines.len().saturating_sub(usize::from(inner.height));
         let prompt_row = u16::try_from(lines.len() - hidden - 1).unwrap_or(u16::MAX);
-        let mut text: Vec<Line> = lines[hidden..].iter().map(Line::raw).collect();
-        // A placeholder is drawn as selected text, which is what says it is
-        // there to be written over rather than to be kept. It is at the end
-        // of the prompt, which is the last line and the only one never
-        // wrapped, so the split is a count back from the end of it.
-        if self.placeholder > 0
-            && let Some(line) = lines.last()
-            && let Some(last) = text.last_mut()
-        {
-            let split = byte_offset(line, line.chars().count() - self.placeholder);
-            *last = Line::from(vec![
-                Span::raw(&line[..split]),
-                Span::raw(&line[split..]).reversed(),
-            ]);
-        }
+        let text: Vec<Line> = lines[hidden..].iter().map(Line::raw).collect();
         frame.render_widget(Paragraph::new(text), inner);
 
         // Which frame of how many, against the right edge of the row the
@@ -532,20 +523,44 @@ impl Prompt {
 
         let y = inner.y.saturating_add(prompt_row).min(inner.bottom() - 1);
 
+        // What is typed is drawn in what is left of the row once the `PROMPT`,
+        // and the indicator while there is one, have had their share.
+        let mut field = Rect {
+            y,
+            height: 1,
+            ..inner
+        };
+        let prompt_width = columns(PROMPT).min(inner.width);
+        field.x += prompt_width;
+        field.width -= prompt_width;
+
         if let Some(cycle) = &self.cycle {
             // Which candidate of how many, against the right edge of the
-            // prompt's own row and drawn last, so that a long candidate runs
-            // under it rather than over it.
+            // prompt's own row, and a space clear of the candidate.
             let index = if cycle.index == 0 {
                 cycle.candidates.len()
             } else {
                 cycle.index
             };
-            draw_position(frame, inner, y, index, cycle.candidates.len());
+            let width = draw_position(frame, inner, y, index, cycle.candidates.len());
+            field.width = field.width.saturating_sub(width + 1);
+        }
 
-            // No cursor while cycling: the prompt holds a candidate rather
-            // than anything the user typed, so there is nowhere in it to point
-            // at, and leaving the cursor behind would suggest otherwise.
+        // A placeholder is drawn as selected text, which is what says it is
+        // there to be written over rather than to be kept.
+        let (typed, placeholder) = if self.placeholder > 0 {
+            self.input.split_at(self.cursor)
+        } else {
+            (self.input.as_str(), "")
+        };
+        let line = Line::from(vec![Span::raw(typed), Span::raw(placeholder).reversed()]);
+        let scroll = self.scroll_to_cursor(field.width);
+        frame.render_widget(Paragraph::new(line).scroll((0, scroll)), field);
+
+        // No cursor while cycling: the prompt holds a candidate rather than
+        // anything the user typed, so there is nowhere in it to point at, and
+        // leaving the cursor behind would suggest otherwise.
+        if self.cycle.is_some() {
             return;
         }
 
@@ -557,20 +572,42 @@ impl Prompt {
             return;
         }
 
-        // Counting characters is only right while the input is narrow enough
-        // to fit and plain enough for one column per character; scrolling and
-        // wide characters are for when the input actually does something.
-        let before = u16::try_from(self.input[..self.cursor].chars().count()).unwrap_or(u16::MAX);
-        let offset = u16::try_from(PROMPT.len())
-            .unwrap_or(u16::MAX)
-            .saturating_add(before);
-        let x = inner.x.saturating_add(offset).min(inner.right() - 1);
+        let before = columns(&self.input[..self.cursor]) - scroll;
+        let x = field.x.saturating_add(before).min(inner.right() - 1);
         frame.set_cursor_position((x, y));
+    }
+
+    /// Scroll the input no further than it takes to have the cursor in a field
+    /// `width` columns wide, and give back where that leaves it.
+    ///
+    /// Moving only when the cursor would leave the field is what follows the
+    /// end of the line as it is typed, and what leaves the line alone while
+    /// the user edits a part of it they have gone back to.
+    fn scroll_to_cursor(&self, width: u16) -> u16 {
+        let total = columns(&self.input);
+        let cursor = columns(&self.input[..self.cursor]);
+        // The cursor is in front of a placeholder, which has to be read to be
+        // any use.
+        let end = if self.placeholder > 0 { total } else { cursor };
+        // The scroll which has `column` in the last column of the field.
+        let showing = |column: u16| column.saturating_add(1).saturating_sub(width);
+
+        let scroll = self
+            .scroll
+            .get()
+            // A line cut short or replaced does not leave the field empty with
+            // the text off the left of it. The end of the line is a column of
+            // its own, for the cursor.
+            .min(showing(total))
+            .max(showing(end))
+            .min(cursor);
+        self.scroll.set(scroll);
+        scroll
     }
 
     /// The input panel's lines, top to bottom: `previous` -- the line last
     /// run, or the one history navigation has reached -- what the session said
-    /// about it, and the line being typed.
+    /// about it, and the [`PROMPT`] the line being typed is drawn after.
     ///
     /// Only the lines which have something in them, so the prompt starts at
     /// the top of an empty panel and moves down as the lines above it appear;
@@ -597,7 +634,7 @@ impl Prompt {
             lines.extend(wrap(message, room).lines().map(|l| format!("{indent}{l}")));
         }
 
-        lines.push(format!("{PROMPT}{}", self.input));
+        lines.push(PROMPT.to_owned());
 
         lines
     }
@@ -692,13 +729,20 @@ impl Prompt {
 
 /// `n/m` at the right end of row `y` of `inner`: where in a list of `m` the
 /// prompt is, as a walk through the history or a cycle through completions.
-fn draw_position(frame: &mut Frame, inner: Rect, y: u16, n: usize, m: usize) {
+/// Gives back how wide it is.
+fn draw_position(frame: &mut Frame, inner: Rect, y: u16, n: usize, m: usize) -> u16 {
     let indicator = format!("{n}/{m}");
     let width = u16::try_from(indicator.chars().count())
         .unwrap_or(u16::MAX)
         .min(inner.width);
     let area = Rect::new(inner.right() - width, y, width, 1);
     frame.render_widget(Paragraph::new(indicator).right_aligned(), area);
+    width
+}
+
+/// How many columns `text` takes on the screen.
+fn columns(text: &str) -> u16 {
+    u16::try_from(Span::raw(text).width()).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]

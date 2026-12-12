@@ -16,7 +16,7 @@ Currently just a TUI, but designed to support multiple frontends. Can run a prog
 - Some useful examples:
   - Filter by level, show only warnings and errors: `f &= level >= warn`.
   - Filter by module, show only events from ts_runtime: `f &= target >>> 'ts_runtime::'`
-  - To show all an event's fields, select the event in the main panel and press `f` (must be in spans view for this, switch with `v s`) to show its fields in the side panel. In the side panel, select the field or group of fields to show and press `+`, the column(s) should appear in the main panel.
+  - To show all an event's fields, select the event in the main panel and press `f` to show its fields in the side panel. In the side panel, select the field or group of fields to show and press `+`, the column(s) should appear in the main panel.
   - To sort by a field and hide any events without that field: `sort field(foo)!` (this might work better in events view, use `v e` to switch).
   - To group by message and a field: `g message field(foo)`.
   - To find outliers in a column (keeping the current filter): `f &= out(field(foo))`.
