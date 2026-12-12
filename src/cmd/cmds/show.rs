@@ -221,9 +221,9 @@ mod tests {
             state_text(&state()),
             "Filter: level >= \"warn\"\n\
              Search: \"it's\"\n\
+             Highlight: \"fail\"\n\
              Sort order: -level, span!\n\
              Columns: message, level\n\
-             Highlight: \"fail\"\n\
              Squash: events and spans\n\
              Ungrouped\n\
              View: spans, histogram"

@@ -11,7 +11,10 @@ use std::{
 use jiff::Timestamp;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::data::json::{self, Level};
+use crate::{
+    data::json::{self, Level},
+    session::CurrentSelection,
+};
 
 pub struct Model {
     events: Vec<Event>,
@@ -408,6 +411,21 @@ impl Model {
 
     pub(super) fn event(&self, id: EventId) -> &Event {
         &self.events[id.index()]
+    }
+
+    pub(super) fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
+    /// The path of the span an item is, or is directly in, as a filter
+    /// compares the `span` column with it. `None` for an event in no span,
+    /// and for an item from a model since replaced by a shorter one.
+    pub fn span_path_of(&self, item: CurrentSelection) -> Option<&str> {
+        let span = match item {
+            CurrentSelection::Span(id) => id,
+            CurrentSelection::Event(id) => self.events.get(id.index())?.span?,
+        };
+        Some(&self.spans.get(span.index())?.path)
     }
 
     /// The id of an event borrowed from [`Model::events`].

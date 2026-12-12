@@ -8,7 +8,9 @@ use crate::{
     cmd::{
         Column, Command, Shorthand,
         args::{ParsedArg, ParsedArgKind, shown},
-        cmds::{complete_word, id_label, placeholder_arg, typed_word},
+        cmds::{
+            NO_MESSAGE, NOTHING_SELECTED, complete_word, id_label, placeholder_arg, typed_word,
+        },
         filter_line,
         predicate::{Atom, Predicate},
     },
@@ -394,7 +396,7 @@ impl SidebarController for FieldsSidebar {
             return self.listing.lines.join("\n");
         }
         if self.by == By::Current && self.current.is_none() {
-            return "Nothing selected: select a span or an event in the main panel.".to_owned();
+            return NOTHING_SELECTED.to_owned();
         }
         match (self.by, &self.filter) {
             (_, Filter::None) => "No fields.".to_owned(),
@@ -656,9 +658,6 @@ impl Alias<'_> {
         }
     }
 }
-
-/// What labels the group of the events which have no message.
-const NO_MESSAGE: &str = "<no message>";
 
 /// The groups of `fields by event`: one for each set of field names some kind
 /// of event carries, with the messages of the kinds which carry it.

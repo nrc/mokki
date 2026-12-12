@@ -153,6 +153,7 @@ Main panel shortcuts:
 - `h`: show help.
 - ```: search.
 - `f`: show fields of selected span or event.
+- `d`: show the detail of selected span or event.
 - `s`: un-squash or re-squash a squashed span or event.
 
 Commands:

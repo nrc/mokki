@@ -1485,6 +1485,12 @@ pub trait SidebarController: Send {
         SidebarOverflow::WRAP
     }
 
+    /// The lines of [`display`](Self::display) which are cut short where
+    /// [`overflow`](Self::overflow) wraps the rest. None by default.
+    fn cut(&self) -> Range<usize> {
+        0..0
+    }
+
     /// Whether opening this side bar moves the focus onto it.
     ///
     /// A side bar which is only text to read leaves the keys with the command

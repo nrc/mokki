@@ -268,6 +268,9 @@ pub struct Table {
     /// has folded some together. None at all for a table whose rows are one
     /// event each, or no events.
     pub counts: Vec<usize>,
+    /// Each event folded into a row after its first, beside that first event,
+    /// which is the one in `ids`.
+    folded: Vec<(EventId, EventId)>,
 }
 
 impl Table {
@@ -278,7 +281,16 @@ impl Table {
             found,
             ids: Vec::new(),
             counts: Vec::new(),
+            folded: Vec::new(),
         }
+    }
+
+    /// The row `event` is drawn on, on its own or folded into it, if it is on
+    /// show.
+    pub fn row_of(&self, event: EventId) -> Option<usize> {
+        let folded = self.folded.iter().find(|(e, _)| *e == event);
+        let first = folded.map_or(event, |(_, first)| *first);
+        self.ids.iter().position(|id| *id == first)
     }
 
     /// How many events the rows stand for.
@@ -846,6 +858,7 @@ impl<'a> Renderer<'a> {
         let squash = &self.state.squash;
         let mut ids = Vec::new();
         let mut counts = Vec::new();
+        let mut folded = Vec::new();
         let (rows, found) = rows
             .chunk_by(|(.., a), (.., b)| {
                 squash.events
@@ -862,6 +875,7 @@ impl<'a> Renderer<'a> {
                 let (values, found, id) = &run[0];
                 ids.push(*id);
                 counts.push(run.len());
+                folded.extend(run[1..].iter().map(|(.., e)| (*e, *id)));
                 let found = found_cells(found.clone(), &self.columns);
                 if run.len() == 1 {
                     return (stringify_row(values, &self.columns), found);
@@ -878,6 +892,7 @@ impl<'a> Renderer<'a> {
         Table {
             ids,
             counts,
+            folded,
             ..Table::new(rows, found)
         }
     }
@@ -1275,7 +1290,7 @@ fn span_row(
 /// Two times as one, `09:00:00.001200-001350`: the second leaves off the
 /// hours, minutes and seconds it shares with the first, so what is left is
 /// what changed. A span whose events all came at once has the one time.
-fn time_range(first: Timestamp, last: Timestamp) -> String {
+pub(super) fn time_range(first: Timestamp, last: Timestamp) -> String {
     let text = |t| Column::Time.stringify(ColumnValue::Timestamp(t));
     let date = |t| Column::Date.stringify(ColumnValue::Timestamp(t));
     let (first_text, last_text) = (text(first), text(last));

@@ -4,7 +4,7 @@
 //! continuation line starts; a wrapped line here is indented so that it reads
 //! as part of the line above.
 
-use std::mem;
+use std::{mem, ops::Range};
 
 use crate::session::Breaks;
 
@@ -26,7 +26,7 @@ pub(super) fn wrap(text: &str, width: u16) -> String {
 /// can line them up with something in the line they carry on, or not indent
 /// them at all.
 pub(super) fn wrap_with(text: &str, width: u16, indent: usize) -> String {
-    wrap_lines(text, width, indent)
+    wrap_lines(text, width, indent, &(0..0))
         .into_iter()
         .map(|fitted| fitted.text)
         .collect::<Vec<_>>()
@@ -53,12 +53,14 @@ pub(super) struct Fitted {
 /// After its indent, a line is always a run of the text with nothing left out:
 /// the only characters wrapping drops are the spaces where a line was broken,
 /// which is always at the start of a continuation.
-pub(super) fn wrap_lines(text: &str, width: u16, indent: usize) -> Vec<Fitted> {
+///
+/// The lines in `cut` are left whole, for [`truncate`].
+pub(super) fn wrap_lines(text: &str, width: u16, indent: usize, cut: &Range<usize>) -> Vec<Fitted> {
     let mut lines = Vec::new();
     for (n, line) in text.split('\n').enumerate() {
         // Nothing fits in no columns at all, and every rule below would
         // divide that nothing up further.
-        if width == 0 {
+        if width == 0 || cut.contains(&n) {
             lines.push(Fitted::whole(n, line));
         } else {
             wrap_line(line, n, usize::from(width), indent, &mut lines);
@@ -189,10 +191,11 @@ fn wrap_line(line: &str, n: usize, width: usize, indent: usize, out: &mut Vec<Fi
             // itself, which leaves nothing of the word to put after it: the
             // gap is dropped by the break below rather than drawn as a line
             // of spaces, and the next time round there is room.
-            if !started && available > 0 {
+            if available > 0 && (!started || len + gap_len <= indent) {
                 // A word wider than the panel: broken at the edge, since
                 // moving it to a line of its own would not make it fit there
-                // either. The gap stays with it, this being the line it
+                // either -- nor would moving one which starts no further in
+                // than that line's indent. The gap stays with it, this being the line it
                 // starts on.
                 start = start.or_else(|| Some(offset(if gap.is_empty() { rest } else { gap })));
                 current.push_str(gap);
@@ -400,7 +403,7 @@ mod tests {
 
     /// Each line [`wrap_lines`] makes, as `(text, line, start, indent)`.
     fn origins(text: &str, width: u16) -> Vec<(String, usize, usize, usize)> {
-        wrap_lines(text, width, INDENT)
+        wrap_lines(text, width, INDENT, &(0..0))
             .into_iter()
             .map(|f| (f.text, f.line, f.start, f.indent))
             .collect()
@@ -468,7 +471,7 @@ mod tests {
         // A wide indent meets a narrow panel sooner than the usual one does,
         // and the same rule holds: a character has to fit after it.
         assert_eq!(wrap_with("ab cde", 4, 4), "ab\ncde");
-        assert_eq!(wrap_with("ab cde", 5, 4), "ab\n    c\n    d\n    e");
+        assert_eq!(wrap_with("ab cde", 5, 4), "ab cd\n    e");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::{
     },
     data::{
         display::{SpanNode, Tree},
-        model::{SPAN_SEPARATOR, SpanId},
+        model::{EventId, SPAN_SEPARATOR, SpanId},
     },
     session::{
         CurrentSelection, Scroll,
@@ -49,6 +49,22 @@ enum Opening {
     Full,
 }
 
+/// One of the rows of a span's table, for the selection to be kept by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SpanRow {
+    /// By event, so that it holds as a filter takes out the rows around it.
+    Event(EventId),
+    /// A histogram's row, which is no event, by its position.
+    Histogram(usize),
+}
+
+impl SpanRow {
+    fn new(node: &SpanNode, row: usize) -> SpanRow {
+        let event = node.events.ids.get(row).copied();
+        event.map_or(SpanRow::Histogram(row), SpanRow::Event)
+    }
+}
+
 /// What of the spans tree is open and which span is selected.
 ///
 /// Kept by span rather than by line, so that it holds as the tree is rendered
@@ -71,7 +87,7 @@ pub(super) struct SpanNav {
     /// The span the keys are on, once they have moved, and which of its
     /// events if they are on one of those rather than the span's own line.
     /// `None` for the span is the root.
-    selected: Option<(Option<SpanId>, Option<usize>)>,
+    selected: Option<(Option<SpanId>, Option<SpanRow>)>,
     /// The line it was on, for when it is no longer on show -- the tree
     /// was rendered again without it -- so the selection stays where it was
     /// on the screen rather than jumping back to the top.
@@ -109,15 +125,21 @@ impl Shift {
                 .and_then(|w| w.rsplit_once(SPAN_SEPARATOR))
                 .map(|(parent, _)| parent),
         };
-        match parent {
-            Some(path) => format!(
-                "view spans {}",
-                Predicate::Atom(Atom::String(path.to_owned()))
-            ),
-            // `view` has no path for the whole trace, so the window is taken
-            // out of the filter directly.
-            None => filter_line(Predicate::with_span_window(filter, None)),
-        }
+        window_line(parent, filter)
+    }
+}
+
+/// The line which moves the window in `filter` to the span at `path`, or to
+/// the whole trace for `None`.
+pub(super) fn window_line(path: Option<&str>, filter: Option<Predicate>) -> String {
+    match path {
+        Some(path) => format!(
+            "view spans {}",
+            Predicate::Atom(Atom::String(path.to_owned()))
+        ),
+        // `view` has no path for the whole trace, so the window is taken
+        // out of the filter directly.
+        None => filter_line(Predicate::with_span_window(filter, None)),
     }
 }
 
@@ -149,6 +171,12 @@ pub(super) struct TreeLine<'a> {
 }
 
 impl TreeLine<'_> {
+    /// What the selection is kept by when it is on this line.
+    fn key(&self) -> (Option<SpanId>, Option<SpanRow>) {
+        let row = self.event.map(|i| SpanRow::new(self.node, i));
+        (self.node.id, row)
+    }
+
     /// [`TreeLine::cell`] as drawn in a tree column `width` wide: for an
     /// event row `squash` folded several events into, with how many at the
     /// right of the column, rather than at the start of the row's first cell.
@@ -270,11 +298,7 @@ impl SpanNav {
     /// The index into `lines` of the selected one.
     pub(super) fn selected(&self, lines: &[TreeLine]) -> usize {
         self.selected
-            .and_then(|(id, event)| {
-                lines
-                    .iter()
-                    .position(|l| l.node.id == id && l.event == event)
-            })
+            .and_then(|selected| lines.iter().position(|l| l.key() == selected))
             .unwrap_or_else(|| {
                 let at = self.index.min(lines.len().saturating_sub(1));
                 // A gap is never first, so there is always a line above it.
@@ -309,7 +333,7 @@ impl SpanNav {
             _ => to,
         };
         self.index = to;
-        self.selected = lines.get(to).map(|l| (l.node.id, l.event));
+        self.selected = lines.get(to).map(TreeLine::key);
     }
 
     /// Move the selected span on to the next of collapsed, its spans on
@@ -491,6 +515,43 @@ impl SpanNav {
         }
     }
 
+    /// The window to move to for the span at `path` to be among the levels on
+    /// show: `window`, where it is the one there is and the span already is.
+    /// Otherwise the one which puts the span at the deepest level, or none
+    /// where the whole trace has it on show.
+    pub(super) fn window_onto(&mut self, path: &str, window: Option<String>) -> Option<String> {
+        let depth = |path: &str| path.split(SPAN_SEPARATOR).count();
+        let on_show = match &window {
+            Some(w) => tree::is_inside(path, w, SPAN_SEPARATOR) && depth(path) <= depth(w) + LEVELS,
+            // The root takes a level of its own.
+            None => depth(path) + usize::from(self.rooted) <= LEVELS,
+        };
+        if on_show {
+            return window;
+        }
+        self.rooted = false;
+        and_above(path, SPAN_SEPARATOR)
+            .nth(LEVELS)
+            .map(str::to_owned)
+    }
+
+    /// Select a span or event, opening what it is inside, if it is in the tree.
+    pub(super) fn select(&mut self, tree: &Tree, item: CurrentSelection) -> bool {
+        let mut above = Vec::new();
+        let Some((node, event)) = find(self.top(tree), item, &mut above) else {
+            return false;
+        };
+        for span in above {
+            self.collapsed.remove(&span.path);
+        }
+        if event.is_some() {
+            self.open(node, Opening::Full, 0);
+        }
+        self.selected = Some((node.id, event.map(|i| SpanRow::new(node, i))));
+        self.index = self.selected(&self.lines(tree));
+        true
+    }
+
     /// How much of what is inside `node`, at `level`, is on show, or `None`
     /// for a span with nothing inside it to show: no spans and no events.
     ///
@@ -657,6 +718,31 @@ impl SpanNav {
     }
 }
 
+/// The node among `nodes`, or inside them, which is the span `item`, or has
+/// the event `item` on one of its rows, and which row. The nodes it is inside
+/// are left in `above`.
+fn find<'a>(
+    nodes: &'a [SpanNode],
+    item: CurrentSelection,
+    above: &mut Vec<&'a SpanNode>,
+) -> Option<(&'a SpanNode, Option<usize>)> {
+    for node in nodes {
+        match item {
+            CurrentSelection::Span(id) if node.spans().contains(&id) => return Some((node, None)),
+            CurrentSelection::Event(id) if let Some(row) = node.events.row_of(id) => {
+                return Some((node, Some(row)));
+            }
+            _ => {}
+        }
+        above.push(node);
+        if let Some(found) = find(&node.children, item, above) {
+            return Some(found);
+        }
+        above.pop();
+    }
+    None
+}
+
 /// [`SpanNav::widest`] for `nodes`, siblings at `level`, as
 /// [`SpanNav::walk`] would draw them with every span opened all the way, but
 /// each marked as though collapsed: a span shows a mark of that width unless
@@ -748,7 +834,7 @@ mod tests {
         cmd::{Column, args::parse_args},
         data::{
             display::{Cache, DataKind},
-            model::{EventId, Model},
+            model::Model,
         },
         session::{State, ViewMode},
     };

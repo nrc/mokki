@@ -26,7 +26,9 @@ impl Tui {
         let block = panel_block().title(panel_title(&side_bar.title, self.focus == Focus::Side));
         let inner = block.inner(area);
         let fitted = match side_bar.overflow {
-            SidebarOverflow::Wrap { indent } => wrap_lines(&side_bar.text, inner.width, indent),
+            SidebarOverflow::Wrap { indent } => {
+                wrap_lines(&side_bar.text, inner.width, indent, &side_bar.cut)
+            }
             SidebarOverflow::Truncate => {
                 broken_lines(&side_bar.text, inner.width, &side_bar.breaks)
             }
@@ -34,13 +36,9 @@ impl Tui {
         let rows: Vec<&str> = fitted.iter().map(|f| f.text.as_str()).collect();
         let rows = rows.join("\n");
         let bold = wrapped_bold(&fitted, &side_bar.bold);
-        let (text, bold) = match side_bar.overflow {
-            SidebarOverflow::Wrap { .. } => (rows, bold),
-            SidebarOverflow::Truncate => (
-                truncate(&rows, inner.width),
-                truncated_bold(&rows, inner.width, &bold),
-            ),
-        };
+        // Which leaves a wrapped line alone, since it fits.
+        let text = truncate(&rows, inner.width);
+        let bold = truncated_bold(&rows, inner.width, &bold);
         let marked: Vec<usize> = fitted
             .iter()
             .enumerate()
@@ -59,7 +57,17 @@ impl Tui {
             .as_ref()
             .map_or_else(Vec::new, |s| fitted_selection(&fitted, s));
         let offset = match selection.first() {
-            Some(selection) => centred(selection.line, inner.height, lines),
+            // A line wrapped onto more rows than there are below the middle is
+            // moved up until the last of them is on show.
+            Some(selection) => {
+                let first = selection.line;
+                let line = fitted[first].line;
+                let rows = fitted[first..].iter().take_while(|f| f.line == line);
+                let end = first + rows.count();
+                centred(first, inner.height, lines)
+                    .max(end.saturating_sub(usize::from(inner.height)))
+                    .min(first)
+            }
             None => self.side_offset(side_bar.tails, lines, inner.height),
         };
         let offset = u16::try_from(offset).unwrap_or(u16::MAX);
@@ -221,6 +229,8 @@ mod tests {
     use ratatui::style::Modifier;
 
     use super::*;
+    use crate::data::model::Model;
+    use crate::input::InputSource;
     use crate::session::{Breaks, Key, Session, SidebarController, View};
     use crate::tui::test_utils::*;
 
@@ -284,6 +294,39 @@ mod tests {
     fn side_panel_now(tui: &Tui, session: &Arc<Mutex<Session>>) -> Vec<String> {
         tui.invalidate(session.lock().unwrap().view_state());
         side_panel(tui, 40, 18)
+    }
+    #[test]
+    fn a_wrapped_side_bar_can_have_lines_cut_short() {
+        let fitted = wrap_lines("aaa bbb\nccc ddd eee\nfff ggg", 6, 2, &(1..2));
+        let rows: Vec<&str> = fitted.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(rows, ["aaa", "  bbb", "ccc ddd eee", "fff", "  ggg"]);
+    }
+    #[test]
+    fn a_detail_longer_than_half_the_panel_is_shown_to_its_end() {
+        // The last field wraps onto more rows than there are below the middle
+        // of the panel, and there is nothing after it to move down to.
+        let long = "word ".repeat(60);
+        let line = format!(r#"{{"level":"INFO","fields":{{"a":1,"long":"{long}end"}}}}"#);
+        let session = Session::new(InputSource::None, Model::from_lines([line]), None);
+        let mut tui = Tui::new(Arc::new(Mutex::new(session)));
+        run_lines(&mut tui, &["view events", "detail"]);
+        tui.handle_event(press(KeyCode::End));
+        let panel = side_panel(&tui, 150, 28);
+        assert!(
+            panel.iter().any(|l| l.starts_with("field(long):")),
+            "{panel:?}"
+        );
+        assert!(panel.iter().any(|l| l.ends_with("end")), "{panel:?}");
+    }
+    #[test]
+    fn a_wide_word_starts_beside_its_name_when_the_next_line_has_no_more_room() {
+        let fitted = wrap_lines("url:  abcdefgh ij", 10, 6, &(0..0));
+        let rows: Vec<&str> = fitted.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(rows, ["url:  abcd", "      efgh", "      ij"]);
+        // The next line has more room than is left after a longer name.
+        let fitted = wrap_lines("longer: abcdefgh", 12, 6, &(0..0));
+        let rows: Vec<&str> = fitted.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(rows, ["longer:", "      abcdef", "      gh"]);
     }
     /// A side bar which does nothing with the keys it is given, to show that
     /// the panel moves only because a controller asks it to.
@@ -462,7 +505,7 @@ mod tests {
     fn a_bold_part_follows_its_line_onto_the_lines_it_is_wrapped_into() {
         // `bbb ccc` bold, broken after `bbb`: bold on both lines, and in the
         // continuation after its indent.
-        let fitted = wrap_lines("aaa bbb ccc", 7, 2);
+        let fitted = wrap_lines("aaa bbb ccc", 7, 2, &(0..0));
         let bold = wrapped_bold(&fitted, &[(0, 4..11)]);
         assert_eq!(bold, [(0, 4..7), (1, 2..5)]);
         // Cut short, the dots are not part of what was bold.
@@ -533,6 +576,7 @@ mod tests {
             title: "list".to_owned(),
             text: "one\n├─ aaaaaaaa, bbbbbbbb, cccccccc, dddddddd\ntwo".to_owned(),
             overflow: SidebarOverflow::Truncate,
+            cut: 0..0,
             marked: Vec::new(),
             bold: Vec::new(),
             breaks: vec![Breaks {
@@ -676,6 +720,7 @@ mod tests {
                 title: "help".to_owned(),
                 text: "the help text".to_owned(),
                 overflow: SidebarOverflow::WRAP,
+                cut: 0..0,
                 marked: Vec::new(),
                 bold: Vec::new(),
                 breaks: Vec::new(),

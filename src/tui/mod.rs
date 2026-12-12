@@ -133,6 +133,9 @@ pub struct Tui {
     /// the wrapping is the drawing's too: how many lines there are to scroll
     /// through depends on how wide the panel was when they were wrapped.
     side_extent: Cell<(usize, u16)>,
+    /// What a side bar has asked to be selected in the main panel, for the end
+    /// of the key it asked in: it arrives as [`Tui::sidebar_selection`] does.
+    picked: Cell<Option<CurrentSelection>>,
     /// What the session last said to draw; see [`Shown`].
     shown: RefCell<Shown>,
     /// The widest cell in each of the main panel's columns, before they are
@@ -199,6 +202,7 @@ impl Shown {
                 title: side_bar.title(),
                 text: side_bar.display(),
                 overflow: side_bar.overflow(),
+                cut: side_bar.cut(),
                 marked: side_bar.marked(),
                 bold: side_bar.bold(),
                 breaks: side_bar.breaks(),
@@ -221,6 +225,9 @@ struct SideBar {
     text: String,
     /// What to do with a line too wide for the panel.
     overflow: SidebarOverflow,
+    /// The lines cut short where the rest are wrapped; see
+    /// [`SidebarController::cut`].
+    cut: Range<usize>,
     /// The lines drawn picked out; see [`SidebarController::marked`].
     marked: Vec<usize>,
     /// The parts of lines drawn in bold; see [`SidebarController::bold`].
@@ -285,6 +292,7 @@ impl Tui {
             spans_synced: false,
             scroll_side: Cell::new(None),
             sidebar_selection: RefCell::new(None),
+            picked: Cell::new(None),
             side_extent: Cell::new((0, 0)),
             body_height: Cell::new(0),
             shown: RefCell::new(shown),
@@ -474,6 +482,10 @@ impl View for Tui {
 
     fn set_sidebar_selection(&self, selection: Option<Selection>) {
         *self.sidebar_selection.borrow_mut() = selection;
+    }
+
+    fn select_in_main(&self, item: CurrentSelection) {
+        self.picked.set(Some(item));
     }
 
     /// Run the TUI until the user quits.
@@ -1000,6 +1012,7 @@ mod tests {
             title: "a long side bar title".to_owned(),
             text: "side bar text".to_owned(),
             overflow: SidebarOverflow::WRAP,
+            cut: 0..0,
             marked: vec![0],
             // Past the end of the line as well as in it, and no less so
             // once the line is wrapped or cut.
@@ -1015,6 +1028,7 @@ mod tests {
         // text there is no room for at all.
         let listing = SideBar {
             overflow: SidebarOverflow::Truncate,
+            cut: 0..0,
             ..side_bar.clone()
         };
         // A selection past the end of the text, which a panel squeezed to

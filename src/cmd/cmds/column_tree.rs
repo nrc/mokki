@@ -340,7 +340,7 @@ fn value_of(predicate: &Predicate, axis: &Axis) -> Option<String> {
 
 /// The values of the column the filter holds the events to; see
 /// [`ReadValue`](crate::cmd::predicate::ReadValue).
-fn filtered(filter: &Predicate, axis: &Axis) -> Vec<String> {
+pub(super) fn filtered(filter: &Predicate, axis: &Axis) -> Vec<String> {
     filter.values(&|p| value_of(p, axis))
 }
 
@@ -369,7 +369,7 @@ fn is_inside(path: &str, parent: &str, separator: Option<&str>) -> bool {
 /// it: a level above would take it in along with everything else in that
 /// level, and the pick is for this value, not its neighbours. The axis's line
 /// for no value goes in as `!column`.
-fn toggle(
+pub(super) fn toggle(
     filter: Option<Predicate>,
     axis: &Axis,
     model: &Model,

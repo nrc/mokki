@@ -5,8 +5,10 @@ use std::sync::Arc;
 use super::Tui;
 use super::main_panel::{rows_of, table_lines};
 use super::prompt::Action;
+use super::span_tree::window_line;
+use crate::cmd::predicate::Predicate;
 use crate::data::display::{self, DataKind};
-use crate::session::{CurrentSelection, Key, Scroll, View};
+use crate::session::{CurrentSelection, Key, Scroll, View, ViewMode};
 use std::mem::take;
 
 /// The scroll `key` asks for in the main panel: read as a side bar's keys are,
@@ -226,6 +228,42 @@ impl Tui {
         }
     }
 
+    /// Select a span or event a side bar has picked, saying so where it is not
+    /// on show to be selected.
+    ///
+    /// In the spans view, since what is picked is in a span, and a span's
+    /// detail is only ever shown with that view.
+    fn select_item(&mut self, item: CurrentSelection) {
+        if !self.select_in_tree(item) {
+            let status = &mut self.session().view_state.status;
+            status.set_message("Not shown in the main panel, so cannot be selected".to_owned());
+        }
+    }
+
+    /// Select `item` in the spans view, switching to it and moving its window
+    /// as need be: run as lines, as any change to either is.
+    fn select_in_tree(&mut self, item: CurrentSelection) -> bool {
+        let session = self.session();
+        let Some(path) = session.model.span_path_of(item).map(str::to_owned) else {
+            return false;
+        };
+        let spans = session.state.view == ViewMode::Spans;
+        let filter = session.state.filter.clone();
+        drop(session);
+
+        if !spans {
+            self.session().handle_input("view spans", self);
+        }
+        let window = filter.as_ref().and_then(Predicate::span_window);
+        let to = self.span_nav.window_onto(&path, window.clone());
+        if to != window {
+            let line = window_line(to.as_deref(), filter);
+            self.session().handle_input(&line, self);
+        }
+        self.shown_tree()
+            .is_some_and(|tree| self.span_nav.select(&tree, item))
+    }
+
     pub(super) fn handle_event(&mut self, event: Event) {
         match event {
             // Terminals which report key repeats and releases would otherwise
@@ -243,6 +281,10 @@ impl Tui {
             // being asked about a command.
             Event::Paste(text) if !self.shown.borrow().confirm_run => self.prompt.take_paste(&text),
             _ => {}
+        }
+
+        if let Some(item) = self.picked.take() {
+            self.select_item(item);
         }
 
         // Commands hand the view its new state through `invalidate`, but the
@@ -473,6 +515,7 @@ impl Tui {
                         session.take_sidebar_opened();
                         return;
                     }
+                    KeyCode::Char('d') => return self.session().handle_input("detail", self),
                     KeyCode::Char('s') => return self.toggle_squashed(unsquashed),
                     _ => {}
                 }
@@ -1235,6 +1278,146 @@ mod tests {
             assert!(text().contains('y'), "{line}: {}", text());
             assert!(!text().contains('x'), "{line}: {}", text());
         }
+    }
+    /// A [`Tui`] with `lines` run over an event `m0`, `m1` and so on in each
+    /// of `paths` of spans.
+    fn over_spans(paths: &[&[&str]], lines: &[&str]) -> Tui {
+        let events = span_lines(paths)
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| line.replace(r#""m""#, &format!(r#""m{i}""#)));
+        let model = Model::from_lines(events);
+        let session = Session::new(InputSource::None, model, None);
+        let mut tui = Tui::new(Arc::new(Mutex::new(session)));
+        run_lines(&mut tui, lines);
+        tui
+    }
+    /// Press `key` on the line of the side bar ending in `name`.
+    fn press_on_side(tui: &mut Tui, name: &str, key: KeyCode) {
+        tui.focus = Focus::Side;
+        tui.handle_event(press(KeyCode::Home));
+        let text = tui.session().sidebar_text();
+        let line = text.lines().position(|l| l.ends_with(name)).unwrap();
+        while tui.sidebar_selection.borrow().as_ref().unwrap().line != line {
+            tui.handle_event(press(KeyCode::Down));
+        }
+        tui.handle_event(press(key));
+    }
+    /// The text of the main panel's selected row.
+    fn main_selected(tui: &mut Tui) -> String {
+        tui.session().close();
+        tui.invalidate(tui.session().view_state());
+        selected(tui, 100, 30)
+    }
+    const NESTED: &[&[&str]] = &[&["a"], &["a", "b"], &["a", "b", "c", "d", "e"], &["x"]];
+
+    #[test]
+    fn d_shows_the_detail_of_the_selection_and_follows_it() {
+        let mut tui = over_spans(NESTED, &["view events"]);
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Char('d')));
+        assert_eq!(tui.focus, Focus::Side);
+        let first = |tui: &Tui| {
+            tui.session()
+                .sidebar_text()
+                .lines()
+                .next()
+                .map(str::to_owned)
+        };
+        assert_eq!(first(&tui).unwrap(), "message:        m0");
+
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Down));
+        assert_eq!(first(&tui).unwrap(), "message:        m1");
+    }
+    #[test]
+    fn an_event_picked_in_the_detail_is_selected_and_the_detail_stays() {
+        let mut tui = over_spans(NESTED, &["view spans", "detail"]);
+        let before = tui.session().sidebar_text();
+        assert!(before.contains("span:           a"), "{before}");
+        press_on_side(&mut tui, "m1", KeyCode::Enter);
+        assert_eq!(tui.session().sidebar_text(), before);
+        assert_eq!(tui.focus, Focus::Side);
+        // Moving in the main panel is followed again.
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Home));
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Down));
+        let text = tui.session().sidebar_text();
+        assert!(text.contains("span:           b"), "{text}");
+    }
+    #[test]
+    fn filtering_by_a_value_in_the_detail_keeps_the_event_selected() {
+        // Which is no longer the second row of its span.
+        let mut tui = over_spans(&[&["x"], &["a"], &["a"]], &["view spans", "detail"]);
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Down));
+        press_on_side(&mut tui, "m2", KeyCode::Char('d'));
+        press_on_side(&mut tui, "  m2", KeyCode::Enter);
+        assert_eq!(tui.session().state.filter_text(), r#"message == "m2""#);
+        assert!(tui.session().sidebar_text().contains("message:        m2"));
+        let row = main_selected(&mut tui);
+        assert!(row.contains("m2"), "{row}");
+    }
+    #[test]
+    fn d_in_the_detail_selects_what_it_shows() {
+        let mut tui = over_spans(NESTED, &["view spans", "detail"]);
+        press_on_side(&mut tui, "m1", KeyCode::Char('d'));
+        assert!(tui.session().sidebar_text().contains("message:        m1"));
+        assert_eq!(tui.focus, Focus::Side);
+        let row = main_selected(&mut tui);
+        assert!(row.contains("m1"), "{row}");
+    }
+    #[test]
+    fn a_span_shown_from_the_events_view_is_selected_in_the_spans_view() {
+        let mut tui = over_spans(NESTED, &["view events"]);
+        tui.focus = Focus::Main;
+        tui.handle_event(press(KeyCode::Down));
+        tui.handle_event(press(KeyCode::Char('d')));
+        press_on_side(&mut tui, "  b", KeyCode::Char('d'));
+        assert_eq!(tui.session().state.view, ViewMode::Spans);
+        assert!(tui.session().sidebar_text().contains("─ m1"));
+        let row = main_selected(&mut tui);
+        assert!(row.starts_with("└─ b"), "{row}");
+    }
+    #[test]
+    fn the_window_moves_for_a_pick_outside_the_levels_on_show() {
+        let mut tui = over_spans(NESTED, &["view spans", "detail"]);
+        press_on_side(&mut tui, "─ e", KeyCode::Enter);
+        let filter = |tui: &Tui| tui.session().state.filter_text();
+        assert_eq!(filter(&tui), r#"span >>> "a.0 |> b.0""#);
+        let tree = tui.shown_tree().unwrap();
+        let e = tui.span_nav.current(&tree);
+
+        // Already on show, so the window stays.
+        press_on_side(&mut tui, "─ d", KeyCode::Enter);
+        assert_eq!(filter(&tui), r#"span >>> "a.0 |> b.0""#);
+        assert_ne!(tui.span_nav.current(&tui.shown_tree().unwrap()), e);
+
+        // Outside it, and back on show with no window at all.
+        press_on_side(&mut tui, "m0", KeyCode::Enter);
+        assert_eq!(filter(&tui), "");
+        let row = main_selected(&mut tui);
+        assert!(row.contains("m0"), "{row}");
+    }
+    #[test]
+    fn an_event_folded_into_a_squashed_row_selects_the_row() {
+        let model = Model::from_lines(span_lines(&[&["a"], &["a"], &["a"]]));
+        let session = Session::new(InputSource::None, model, None);
+        let mut tui = Tui::new(Arc::new(Mutex::new(session)));
+        run_lines(&mut tui, &["view spans", "squash", "detail"]);
+        // The last of the three.
+        press_on_side(&mut tui, "└─ m", KeyCode::Enter);
+        let row = main_selected(&mut tui);
+        assert!(row.contains("[3]"), "{row}");
+    }
+    #[test]
+    fn a_pick_the_filter_leaves_out_is_said_and_shown_all_the_same() {
+        let mut tui = over_spans(NESTED, &["view spans", "filter message == m0", "detail"]);
+        press_on_side(&mut tui, "m1", KeyCode::Char('d'));
+        assert!(tui.session().sidebar_text().contains("message:        m1"));
+        let drawn = drawn(&tui, 100, 30);
+        assert!(drawn.contains("Not shown in the main panel"), "{drawn}");
     }
     #[test]
     fn the_selected_event_s_fields_are_let_go_of_with_the_files_it_was_in() {

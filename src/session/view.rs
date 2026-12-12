@@ -9,7 +9,7 @@ use crate::{
         model::Model,
     },
     input::InputSource,
-    session::{SidebarController, State},
+    session::{CurrentSelection, SidebarController, State},
 };
 
 #[derive(Default)]
@@ -442,6 +442,15 @@ pub trait View {
     /// does nothing by default.
     fn set_sidebar_selection(&self, selection: Option<Selection>) {
         let _ = selection;
+    }
+
+    /// Select `item` in the main panel, for a side bar which lists spans or
+    /// events.
+    ///
+    /// Takes `&self` for the same reason [`View::scroll_sidebar`] does, and
+    /// does nothing by default.
+    fn select_in_main(&self, item: CurrentSelection) {
+        let _ = item;
     }
 
     /// How many rows the side panel has for its text, for a controller moving
