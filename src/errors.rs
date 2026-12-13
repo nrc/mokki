@@ -14,6 +14,9 @@ pub enum Error {
     FileOpen(std::io::Error, String),
     #[display("could not write to file {1}: {0}")]
     FileWrite(std::io::Error, String),
+    /// A command, and what could not be done with it.
+    #[display("{1}: {0}")]
+    Command(std::io::Error, String),
     #[display("multiple errors")]
     #[from]
     Multiple(Vec<Error>),
@@ -95,7 +98,7 @@ impl UserError {
 /// they line up with the columns the line is drawn in.
 #[derive(Debug, PartialEq)]
 pub(crate) struct InputError {
-    pub(crate) message: String,
+    message: String,
     /// `u32` rather than `usize` to keep the error small: it is the `Err` of
     /// most of the `Result`s in the crate, and a line too long to count in one
     /// is a line nobody typed. See [`narrow`] for what happens to one anyway.

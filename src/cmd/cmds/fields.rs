@@ -844,7 +844,7 @@ pub(super) fn group_fields<'a>(model: &'a Model, id: &str) -> Result<Vec<&'a str
         });
     }
 
-    let fields: std::collections::BTreeSet<&str> = chosen
+    let fields: BTreeSet<&str> = chosen
         .iter()
         .flat_map(|group| holding(group.fields.iter().map(String::as_str), ""))
         .collect();

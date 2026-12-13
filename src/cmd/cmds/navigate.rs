@@ -286,7 +286,7 @@ mod tests {
             let Err(UserError::InputError(e)) = exec_args(&Command::navigate(), line) else {
                 panic!("`{line}` names no tree");
             };
-            assert!(e.message.starts_with("Expected `spans`"), "{line}");
+            assert!(e.message().starts_with("Expected `spans`"), "{line}");
             assert_eq!(
                 e.suggestion_line().unwrap(),
                 "- expected one of: spans, dirs, fs, targets, threads"
@@ -307,7 +307,7 @@ mod tests {
         let Err(UserError::InputError(e)) = exec_args(&Command::navigate(), "t") else {
             panic!("`t` is the start of two trees");
         };
-        assert_eq!(e.message, "`t` is ambiguous");
+        assert_eq!(e.message(), "`t` is ambiguous");
         assert_eq!(
             e.suggestion_line().unwrap(),
             "- could be any of: targets, threads"

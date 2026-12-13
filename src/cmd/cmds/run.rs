@@ -80,13 +80,7 @@ pub(super) fn start_command(
         dir.as_deref(),
         session.command_output().clone(),
     )
-    .map_err(|e| match &dir {
-        Some(dir) => UserError::Other(format!(
-            "`{line}` could not be run in `{}`: {e}",
-            dir.display()
-        )),
-        None => UserError::Other(format!("`{line}` could not be run: {e}")),
-    })?;
+    .map_err(|e| UserError::Other(e.to_string()))?;
 
     // Before the message is set, since the first side bar opened puts a hint
     // in the status bar which would be said over it.

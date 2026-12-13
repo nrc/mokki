@@ -9,7 +9,7 @@ use crate::{
         predicate::{Atom, Predicate},
     },
     data::{
-        display::{SpanNode, Tree},
+        display::{ROOT_PATH, SpanNode, Tree},
         model::{EventId, SPAN_SEPARATOR, SpanId},
     },
     session::{
@@ -86,13 +86,13 @@ pub(super) struct SpanNav {
     full: HashSet<String>,
     /// The span the keys are on, once they have moved, and which of its
     /// events if they are on one of those rather than the span's own line.
-    /// `None` for the span is the root.
+    /// `None` for the span is the whole trace.
     selected: Option<(Option<SpanId>, Option<SpanRow>)>,
     /// The line it was on, for when it is no longer on show -- the tree
     /// was rendered again without it -- so the selection stays where it was
     /// on the screen rather than jumping back to the top.
     index: usize,
-    /// Whether the whole trace is drawn as a span, the [`Tree::root`], above
+    /// Whether the whole trace is drawn as a span, its [`Tree::root`], above
     /// the outermost spans: a level above the top of the tree with no window,
     /// which left reaches from there. Here and not in the filter as the
     /// window is, since it holds no event the whole trace does not.
@@ -164,9 +164,10 @@ pub(super) struct TreeLine<'a> {
     /// nothing: what the position along the panel's border counts, so that
     /// opening and closing spans leaves it alone.
     pub(super) ordinal: usize,
-    /// From one, at the top level on show.
+    /// From one, at the top level on show, or zero for the window's own span;
+    /// see [`SpanNav::top`].
     level: usize,
-    /// The span at the top level this one is inside, or itself.
+    /// The span at level one this one is inside, or itself.
     top: &'a SpanNode,
 }
 
@@ -218,10 +219,11 @@ impl SpanNav {
     /// Every span on show, in the order drawn.
     pub(super) fn lines<'a>(&self, tree: &'a Tree) -> Vec<TreeLine<'a>> {
         let mut lines = Vec::new();
+        let (top, level) = self.top(tree);
         self.walk(
-            self.top(tree),
+            top,
             tree.histogram,
-            1,
+            level,
             &mut String::new(),
             None,
             &mut 0,
@@ -233,22 +235,31 @@ impl SpanNav {
     /// The widest a line of the tree column can be, however its spans are
     /// opened and closed, so that the column holds still as they are.
     pub(super) fn widest(&self, tree: &Tree) -> usize {
-        widest(self.top(tree), tree.histogram, 1, &mut String::new())
+        let (top, level) = self.top(tree);
+        widest(top, tree.histogram, level, false, &mut String::new())
     }
 
     /// How many spans and events there are, on show or not.
     pub(super) fn total(&self, tree: &Tree) -> usize {
-        self.top(tree).iter().map(|n| n.count).sum()
+        self.top(tree).0.iter().map(|n| n.count).sum()
     }
 
-    fn top<'a>(&self, tree: &'a Tree) -> &'a [SpanNode] {
-        match self.shows_root(tree) {
-            true => std::slice::from_ref(&tree.root),
-            false => &tree.root.children,
+    /// The spans the tree hangs from, and their level.
+    ///
+    /// The window's own span is above the others only where it has events,
+    /// which have nowhere else to be drawn. It takes none of the [`LEVELS`].
+    fn top<'a>(&self, tree: &'a Tree) -> (&'a [SpanNode], usize) {
+        let root = std::slice::from_ref(&tree.root);
+        if self.shows_root(tree) {
+            (root, 1)
+        } else if tree.window.is_some() && !tree.root.events.rows.is_empty() {
+            (root, 0)
+        } else {
+            (&tree.root.children, 1)
         }
     }
 
-    /// Whether the root is at the top of the tree: where left has gone up to
+    /// Whether the whole trace is at the top of the tree: where left has gone up to
     /// it, see [`SpanNav::rooted`], and where there are events but no spans for
     /// them to be in, which would otherwise look like a log with nothing in it.
     pub(super) fn shows_root(&self, tree: &Tree) -> bool {
@@ -256,7 +267,7 @@ impl SpanNav {
         tree.window.is_none() && (self.rooted || only_root)
     }
 
-    /// The span or event selected: neither on the root, which is no span of
+    /// The span or event selected: neither on the whole trace, which is no span of
     /// the model's, nor on a histogram's row, which is no event.
     pub(super) fn current(&self, tree: &Tree) -> Option<CurrentSelection> {
         let lines = self.lines(tree);
@@ -395,7 +406,7 @@ impl SpanNav {
         };
         let node = line.node;
         let to = match self.opening(node, line.level, all) {
-            Some(Opening::Collapsed) | None if line.level == 1 && up => {
+            Some(Opening::Collapsed) | None if line.level <= 1 && up => {
                 self.selected = Some((node.id, None));
                 return self.up(tree);
             }
@@ -466,7 +477,7 @@ impl SpanNav {
     pub(super) fn fold(&self, tree: &Tree) -> Fold {
         let lines = self.lines(tree);
         let mut collapsed = self.collapsed.clone();
-        collapsed.remove(&tree.root.path);
+        collapsed.remove(ROOT_PATH);
         Fold {
             collapsed,
             selected: lines
@@ -487,21 +498,20 @@ impl SpanNav {
     /// spans with nothing between: a span it opens is opened all the way,
     /// and one it closes is closed.
     pub(super) fn follow(&mut self, tree: &Tree, fold: &Fold) {
-        // The side bar has no root to have opened or closed, so it is kept
-        // as it is.
-        let root = &tree.root.path;
-        let root_collapsed = self.collapsed.contains(root);
+        // The side bar has no whole trace to have opened or closed, so it is
+        // kept as it is.
+        let root_collapsed = self.collapsed.contains(ROOT_PATH);
         let opened: Vec<String> = self
             .collapsed
             .difference(&fold.collapsed)
-            .filter(|path| *path != root)
+            .filter(|path| *path != ROOT_PATH)
             .cloned()
             .collect();
         self.full.extend(opened);
         self.full.retain(|path| !fold.collapsed.contains(path));
         self.collapsed = fold.collapsed.clone();
         if root_collapsed {
-            self.collapsed.insert(root.clone());
+            self.collapsed.insert(ROOT_PATH.to_owned());
         }
         let Some(selected) = &fold.selected else {
             return;
@@ -538,7 +548,7 @@ impl SpanNav {
     /// Select a span or event, opening what it is inside, if it is in the tree.
     pub(super) fn select(&mut self, tree: &Tree, item: CurrentSelection) -> bool {
         let mut above = Vec::new();
-        let Some((node, event)) = find(self.top(tree), item, &mut above) else {
+        let Some((node, event)) = find(self.top(tree).0, item, &mut above) else {
             return false;
         };
         for span in above {
@@ -609,7 +619,8 @@ impl SpanNav {
     /// Add the lines for `nodes`, siblings at `level`, and those of what is
     /// on show inside them. `rails` is the tree drawn in front of their
     /// branches: a line down past them for each level above with more to
-    /// come below. `count` is the [`TreeLine::ordinal`] of the next line.
+    /// come below. `top` is the span `nodes` are drawn inside, at level one if it
+    /// is no higher, and `count` the [`TreeLine::ordinal`] of the next line.
     #[allow(
         clippy::too_many_arguments,
         reason = "the state of a recursive walk, which a struct would only rename"
@@ -626,10 +637,10 @@ impl SpanNav {
     ) {
         for (i, node) in nodes.iter().enumerate() {
             let last = i + 1 == nodes.len();
-            // The top level hangs from nothing, so has no branch to draw.
-            let branch = match level {
-                1 => "",
-                _ => tree::branch(last),
+            // The first spans hang from nothing, so have no branch to draw.
+            let branch = match top {
+                None => "",
+                Some(_) => tree::branch(last),
             };
             let opening = self.opening(node, level, false);
             let shown = shows_spans(node, level);
@@ -648,7 +659,8 @@ impl SpanNav {
                 n if n > 0 && !histogram => format!(" ({n}){mark}"),
                 _ => mark.to_owned(),
             };
-            let top = top.unwrap_or(node);
+            let hangs = top.is_some();
+            let top = top.filter(|_| level > 1).unwrap_or(node);
             let (cell, marked) = cell(
                 &format!("{rails}{branch}"),
                 &node.name,
@@ -669,7 +681,7 @@ impl SpanNav {
 
             let spans = shown && opening != Some(Opening::Collapsed);
             let len = rails.len();
-            if level > 1 {
+            if hangs {
                 rails.push_str(tree::rail(last));
             }
             if opening == Some(Opening::Full) {
@@ -746,15 +758,19 @@ fn find<'a>(
 /// [`SpanNav::widest`] for `nodes`, siblings at `level`, as
 /// [`SpanNav::walk`] would draw them with every span opened all the way, but
 /// each marked as though collapsed: a span shows a mark of that width unless
-/// it is open, and one open all the way shows none.
-fn widest(nodes: &[SpanNode], histogram: bool, level: usize, rails: &mut String) -> usize {
+/// it is open, and one open all the way shows none. `hangs` is whether they
+/// are drawn inside another.
+fn widest(
+    nodes: &[SpanNode],
+    histogram: bool,
+    level: usize,
+    hangs: bool,
+    rails: &mut String,
+) -> usize {
     let mut max = 0;
     for (i, node) in nodes.iter().enumerate() {
         let last = i + 1 == nodes.len();
-        let branch = match level {
-            1 => "",
-            _ => tree::branch(last),
-        };
+        let branch = if hangs { tree::branch(last) } else { "" };
         let events = node.events.rows.len();
         let mut mark = match node.events.events() {
             n if n > 0 && !histogram => format!(" ({n})"),
@@ -767,7 +783,7 @@ fn widest(nodes: &[SpanNode], histogram: bool, level: usize, rails: &mut String)
         max = max.max(cell.chars().count());
 
         let len = rails.len();
-        if level > 1 {
+        if hangs {
             rails.push_str(tree::rail(last));
         }
         if events > 0 {
@@ -780,7 +796,7 @@ fn widest(nodes: &[SpanNode], histogram: bool, level: usize, rails: &mut String)
             max = max.max(rails.chars().count() + format!("│ [{n}]").chars().count());
         }
         if shows_spans(node, level) {
-            max = max.max(widest(&node.children, histogram, level + 1, rails));
+            max = max.max(widest(&node.children, histogram, level + 1, true, rails));
         }
         rails.truncate(len);
     }
@@ -1170,12 +1186,13 @@ mod tests {
         assert_eq!(
             cells(&nav, &tree),
             [
-                "b (1) ▾",
-                "└─ c (1)",
-                "   │",
-                "   │",
-                "   └─ d (1) ▸",
-                "b2 (1) ▸"
+                "a (1) ▾",
+                "├─ b (1) ▾",
+                "│  └─ c (1)",
+                "│     │",
+                "│     │",
+                "│     └─ d (1) ▸",
+                "└─ b2 (1) ▸"
             ]
         );
     }
@@ -1330,10 +1347,47 @@ mod tests {
     fn a_window_with_nothing_in_it_still_has_a_way_up() {
         // The tree is empty, so there is no line to press left on: without
         // this, the only way out would be to retype the filter.
-        let tree = windowed(DEEP, Some("x |> y"));
+        let tree = windowed(DEEP, Some("x |> z"));
         assert!(cells(&SpanNav::default(), &tree).is_empty());
         let shift = SpanNav::default().collapse(&tree, false).unwrap();
         assert_eq!(shift.line(&tree, None), r#"view spans "x.0""#);
+    }
+
+    #[test]
+    fn a_window_s_own_events_are_shown_in_its_span() {
+        // They are in none of the spans inside it, so without it there would
+        // be nowhere to see them, though the filter keeps them.
+        let mut nav = SpanNav::default();
+        let tree = windowed(&[&["a", "b"], &["b", "c"], &["b"]], Some("b.1"));
+        assert_eq!(cells(&nav, &tree), ["b (1) ▾", "└─ c (1) ▸"]);
+        assert_eq!(nav.total(&tree), 4);
+        nav.expand(&tree, false, false);
+        assert_eq!(cells(&nav, &tree), ["b (1)", "│", "│", "└─ c (1) ▸"]);
+
+        // It is inside another span only once it has been closed.
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(nav.collapse(&tree, false), None);
+        assert_eq!(cells(&nav, &tree), ["b (1) ▸"]);
+        assert_eq!(nav.collapse(&tree, false), Some(Shift::Out));
+
+        let tree = windowed(DEEP, Some("x |> y"));
+        assert_eq!(cells(&SpanNav::default(), &tree), ["y (1) ▸"]);
+    }
+
+    #[test]
+    fn a_window_s_own_span_takes_none_of_the_levels() {
+        let paths: &[&[&str]] = &[&["a"], &["a", "b", "c", "d", "e"]];
+        let mut nav = SpanNav::default();
+        let tree = windowed(paths, Some("a"));
+        assert_eq!(
+            cells(&nav, &tree),
+            ["a (1) ▾", "└─ b ▾", "   └─ c ▾", "      └─ d ▸"]
+        );
+        select(&mut nav, &tree, "d");
+        assert_eq!(
+            nav.expand(&tree, false, false),
+            Some(Shift::Into("a.0 |> b.0".to_owned()))
+        );
     }
 
     #[test]

@@ -66,10 +66,14 @@ pub(crate) fn read(path: &Path) -> Result<SessionFile, Error> {
     let json =
         fs::read_to_string(path).map_err(|e| Error::FileOpen(e, path.display().to_string()))?;
     // Not a `FileOpen`: the file was opened and read, and what is wrong is
-    // what is in it, which is what `Json` is for -- and `serde_json` says
-    // which line, so the reader is pointed at it.
-    serde_json::from_str(&json)
-        .map_err(|e| Error::Json(path.display().to_string(), e.line(), e.to_string()))
+    // what is in it, which is what `Json` is for. It says the line itself, so
+    // only the column is left in what `serde_json` says.
+    serde_json::from_str(&json).map_err(|e| {
+        let message = e
+            .to_string()
+            .replace(&format!("line {} column", e.line()), "column");
+        Error::Json(path.display().to_string(), e.line(), message)
+    })
 }
 
 /// Write the session over whatever is at `path`.
@@ -529,10 +533,13 @@ mod tests {
         assert!(matches!(missing, Error::FileOpen(..)));
         assert!(missing.to_string().contains("session.json"));
 
-        std::fs::write(&path, "not a session").unwrap();
+        std::fs::write(&path, "\nnot a session").unwrap();
         let malformed = read(&path).unwrap_err();
         assert!(matches!(malformed, Error::Json(..)));
-        assert!(malformed.to_string().contains("session.json"));
+        assert_eq!(
+            malformed.to_string(),
+            format!("{}:2: expected ident at column 2", path.display())
+        );
     }
 
     /// Nothing to keep, so nothing is moved and nobody is told: a session

@@ -42,6 +42,9 @@ fn complete_arg(
 }
 
 fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
+    if let Some(extra) = args.get(1) {
+        return Err(extra.unexpected());
+    }
     let view = &mut session.view_state;
     let sidebar = match args.first() {
         Some(ParsedArg {
@@ -248,6 +251,14 @@ mod tests {
             e.suggestion_line().as_deref(),
             Some("- could be any of: highlight, history")
         );
+    }
+
+    #[test]
+    fn help_is_for_one_command() {
+        let Err(UserError::InputError(error)) = exec_args(&Command::help(), "filter foo") else {
+            panic!("`foo` is more than `help` takes");
+        };
+        assert_eq!(error.span(), (7, 3));
     }
 
     #[test]

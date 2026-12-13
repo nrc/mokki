@@ -1,6 +1,6 @@
 use std::{
     borrow::Borrow,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt,
     fmt::Write,
     hash::{DefaultHasher, Hash, Hasher},
@@ -40,7 +40,7 @@ pub struct Model {
     /// Every kind of event there is, ordered by message and then by field
     /// names, for `fields by event` to list. Kept as the events arrive for
     /// the same reason as `field_names`.
-    event_kinds: Vec<EventKind>,
+    event_kinds: BTreeSet<EventKind>,
     /// Every target the events carry, in alphabetical order, for
     /// `navigate targets` to list. Kept as the events arrive for the same reason as
     /// `field_names`. Shared with the events which carry each one.
@@ -187,7 +187,15 @@ pub const SPAN_SEPARATOR: &str = " |> ";
 /// How many characters of a span's name its id is made of.
 pub const SPAN_ID_WIDTH: usize = 8;
 
-/// The start of a span's name its id is made of: its first
+/// The names of `fields`, in alphabetical order.
+fn sorted_names(fields: &[(String, Value)]) -> Vec<&str> {
+    let mut names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    names
+}
+
+/// The start of a span's name its id is made of, and which spans and messages
+/// next to each other have to share for `squash` to fold them: its first
 /// [`SPAN_ID_WIDTH`] characters, or all of a shorter one.
 pub fn id_prefix(name: &str) -> &str {
     match name.char_indices().nth(SPAN_ID_WIDTH) {
@@ -392,7 +400,7 @@ impl Model {
             root_spans: Vec::new(),
             field_names: Vec::new(),
             span_field_names: Vec::new(),
-            event_kinds: Vec::new(),
+            event_kinds: BTreeSet::new(),
             targets: Vec::new(),
             unspanned: false,
             threadless: false,
@@ -437,12 +445,7 @@ impl Model {
     /// The names of the fields an event carries, message and all, in
     /// alphabetical order, as its [`EventKind`] has them.
     pub fn event_field_names(&self, id: EventId) -> Vec<&str> {
-        let mut names: Vec<&str> = match &self.event(id).fields {
-            Ok(fields) => fields.iter().map(|(name, _)| name.as_str()).collect(),
-            Err(_) => Vec::new(),
-        };
-        names.sort_unstable();
-        names
+        sorted_names(self.event(id).fields.as_deref().unwrap_or_default())
     }
 
     /// An event's message, if it has one which is a string, as its
@@ -483,7 +486,7 @@ impl Model {
 
     /// Every kind of event there is, ordered by message and then by field
     /// names.
-    pub fn event_kinds(&self) -> &[EventKind] {
+    pub fn event_kinds(&self) -> &BTreeSet<EventKind> {
         &self.event_kinds
     }
 
@@ -532,11 +535,7 @@ impl Model {
     /// earlier in the list.
     pub fn span_fields(&self) -> impl Iterator<Item = (Option<usize>, &str, Vec<&str>)> {
         self.spans.iter().map(|s| {
-            let mut names: Vec<&str> = match &s.fields {
-                Ok(fields) => fields.iter().map(|(name, _)| name.as_str()).collect(),
-                Err(_) => Vec::new(),
-            };
-            names.sort_unstable();
+            let names = sorted_names(s.fields.as_deref().unwrap_or_default());
             (s.parent.map(SpanId::index), s.name.as_str(), names)
         })
     }
@@ -589,33 +588,17 @@ impl Model {
 
     /// Add the kind of an event carrying `fields` to the kinds there are, if
     /// it is not one of them yet.
-    ///
-    /// Looked for with borrowed text, so the common case -- a kind already
-    /// seen -- builds no strings.
     fn intern_kind(&mut self, fields: &[(String, Value)]) {
         let message = fields
             .iter()
             .find(|(name, _)| name == "message")
             .and_then(|(_, value)| value.string())
-            .map(String::as_str);
-        let mut names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
-        names.sort_unstable();
-
-        let found = self.event_kinds.binary_search_by(|kind| {
-            kind.message.as_deref().cmp(&message).then_with(|| {
-                kind.fields
-                    .iter()
-                    .map(String::as_str)
-                    .cmp(names.iter().copied())
-            })
+            .cloned();
+        let fields = sorted_names(fields).into_iter().map(str::to_owned);
+        self.event_kinds.insert(EventKind {
+            message,
+            fields: fields.collect(),
         });
-        if let Err(at) = found {
-            let kind = EventKind {
-                message: message.map(str::to_owned),
-                fields: names.into_iter().map(str::to_owned).collect(),
-            };
-            self.event_kinds.insert(at, kind);
-        }
     }
 
     /// Add one deserialized event, interning its spans, source file and thread.
@@ -683,7 +666,7 @@ impl Model {
 
         let mut parent = None;
         for span in path {
-            let id = self.intern_span(parent, span);
+            let id = self.intern_span(parent, span, time);
 
             // Every span on the path was still open when the event was
             // recorded, so each one started no later than this and ended no
@@ -704,7 +687,14 @@ impl Model {
         parent
     }
 
-    fn intern_span(&mut self, parent: Option<SpanId>, span: &json::Span) -> SpanId {
+    /// The span inside `parent` which `span` is. `time` is that of the event it
+    /// is on, which a span not seen before starts at.
+    fn intern_span(
+        &mut self,
+        parent: Option<SpanId>,
+        span: &json::Span,
+        time: Option<Timestamp>,
+    ) -> SpanId {
         let mut key = std::mem::take(&mut self.span_key);
         write_span_key(&mut key, parent, span);
         if let Some(&id) = self.span_ids.get(key.as_str()) {
@@ -731,23 +721,20 @@ impl Model {
                 Some(error) => Err(error.clone()),
                 None => Ok(fields(&span.fields)),
             },
-            first_time: None,
-            last_time: None,
+            first_time: time,
+            last_time: time,
             parent,
             children: Vec::new(),
             events: Vec::new(),
         });
 
-        // `first_time` is still `None` here, so this only puts the span among
-        // the other spans whose time is not yet known; `lower_first_time` moves
-        // it once the first event that mentions it supplies one.
         match parent {
             Some(parent) => {
-                let at = self.span_position(&self.spans[parent.index()].children, None);
+                let at = self.span_position(&self.spans[parent.index()].children, time);
                 self.spans[parent.index()].children.insert(at, id);
             }
             None => {
-                let at = self.span_position(&self.root_spans, None);
+                let at = self.span_position(&self.root_spans, time);
                 self.root_spans.insert(at, id);
             }
         }
@@ -1166,7 +1153,7 @@ mod tests {
         };
         // Ordered by message, the events with none first, and then by fields.
         assert_eq!(
-            model.event_kinds(),
+            Vec::from_iter(model.event_kinds().iter().cloned()),
             [
                 kind(None, &["count"]),
                 kind(None, &["message"]),

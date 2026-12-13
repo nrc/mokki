@@ -646,9 +646,6 @@ fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
         | Symbol::Within
         | Symbol::And
         | Symbol::Or => Ok(symbol),
-        Symbol::Not => {
-            Err(arg.error(format!("`{op}` joins no two predicates")))
-        }
         // Reaching here, one is anywhere but at the front of a `filter` line,
         // which is the only place it means anything.
         Symbol::AndEq | Symbol::OrEq => Err(arg.error(format!(
@@ -656,10 +653,12 @@ fn parse_operator(arg: &ParsedArg) -> Result<Symbol, UserError> {
         ))),
         // A run of symbols was written to be an operator, whether or not it
         // spells one; a word was not.
-        Symbol::Unknown(_) if !op.is_empty() && op.chars().all(is_symbol) => {
+        Symbol::Unknown(_) if op.is_empty() || !op.chars().all(is_symbol) => {
+            Err(arg.error(format!("expected an operator, found `{op}`")))
+        }
+        Symbol::Not | Symbol::Unknown(_) => {
             Err(arg.error(format!("`{op}` joins no two predicates")))
         }
-        Symbol::Unknown(_) => Err(arg.error(format!("expected an operator, found `{op}`"))),
     }
 }
 

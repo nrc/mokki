@@ -16,7 +16,12 @@ struct Args {
     session_file: Option<PathBuf>,
 
     /// Directory to run the command line in.
-    #[arg(short = 'C', long = "dir", value_name = "dir")]
+    #[arg(
+        short = 'C',
+        long = "dir",
+        value_name = "dir",
+        conflicts_with = "files"
+    )]
     dir: Option<PathBuf>,
 
     /// Do not persist the session to a session file.
@@ -135,8 +140,9 @@ mod tests {
     }
 
     #[test]
-    fn the_session_file_is_optional() {
-        assert_eq!(options(&["cargo", "run"]).session_file, None);
+    fn a_directory_for_files_is_an_error() {
+        // They are read from where they are named, so it would do nothing.
+        assert!(Args::try_parse_from(["mokki", "-C", "../app", "-f", "a.log"]).is_err());
     }
 
     #[test]

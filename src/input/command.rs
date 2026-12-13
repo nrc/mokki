@@ -148,6 +148,10 @@ impl CommandInput {
         output: Output,
     ) -> Result<CommandInput, Error> {
         let cmd_line = cmd_line.into();
+        let failed = |e| {
+            let dir = dir.map_or(String::new(), |dir| format!(" in `{}`", dir.display()));
+            Error::Command(e, format!("`{cmd_line}` could not be run{dir}"))
+        };
 
         let mut command = Command::new("sh");
         command
@@ -169,7 +173,8 @@ impl CommandInput {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .process_group(0)
-                .spawn()?;
+                .spawn()
+                .map_err(failed)?;
             command.process_group(watchdog.id() as i32);
             watchdog
         };
@@ -178,7 +183,7 @@ impl CommandInput {
         if spawned.is_err() {
             let _ = watchdog.wait();
         }
-        let mut child = spawned?;
+        let mut child = spawned.map_err(failed)?;
 
         let (sender, receiver) = mpsc::channel();
 

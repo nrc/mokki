@@ -18,7 +18,7 @@ use crate::{
         equivalence::Equivalences,
         filter::{Filter, Found, filtered, shown, span_found, span_matches},
         json::Level,
-        model::{Event, EventId, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value},
+        model::{Event, EventId, Model, SPAN_SEPARATOR, Span, SpanId, Thread, Value, id_prefix},
         number::Number,
     },
     session::{CurrentSelection, Order, State, ViewMode, tree::is_inside},
@@ -77,11 +77,9 @@ pub struct Tree {
     /// filter's window; see [`Predicate::span_window`]. `None` for the whole
     /// trace.
     pub window: Option<String>,
-    /// The whole trace as a span: its children are the spans at the top of
-    /// the tree -- the outermost ones, or the children of the window -- and
-    /// its events those outside every span, which have nowhere else to be
-    /// drawn. Those are held out by a window's filter, so are only ever on
-    /// show without one.
+    /// The window's span or, without a window, the whole trace as a span: its
+    /// children are the spans at the top of the tree, and its events those in
+    /// none of them, which have nowhere else to be drawn.
     pub root: SpanNode,
     /// The widest cell in each column of every row in the tree, as
     /// [`Table::widths`] has them for a table: all of them, and not only those
@@ -100,15 +98,18 @@ impl Tree {
     }
 }
 
-/// The name drawn for [`Tree::root`].
+/// The name drawn for the whole trace as a span; see [`Tree::root`].
 pub const ROOT_NAME: &str = "<root>";
+
+/// The path of the whole trace as a span, which is no span's.
+pub const ROOT_PATH: &str = "";
 
 /// One span in the [`Tree`], and the spans opened inside it.
 #[derive(Debug, Clone)]
 pub struct SpanNode {
     /// Which span this is, for the view to keep what it has opened and
     /// selected by as the tree is rendered again under it. `None` for the
-    /// [`Tree::root`], which is no span of the model's.
+    /// whole trace, which is no span of the model's.
     pub id: Option<SpanId>,
     pub name: String,
     /// The names from the outermost span down to this one, as a filter
@@ -135,7 +136,7 @@ pub struct SpanNode {
     /// walking the tree for each count the view asks for.
     pub count: usize,
     /// The spans `squash` folded into this node, `id` first: only `id` for
-    /// a node which is one span, and none for the root.
+    /// a node which is one span, and none for the whole trace.
     spans: Vec<SpanId>,
 }
 
@@ -462,9 +463,15 @@ impl<'a> Renderer<'a> {
             let searched = events.iter().filter(|(_, _, searched, _)| *searched);
             let column_ranges = Ranges::new(column, searched.map(|(keys, ..)| &keys[i]));
             if let Some(r) = &column_ranges {
-                for (keys, ..) in &mut events {
-                    keys[i] = keys[i].take().map(|v| r.bucket(v));
-                }
+                // A value in no range is one only the search left out, so
+                // there is no group for its event to be in.
+                events.retain_mut(|(keys, ..)| match keys[i].take() {
+                    Some(value) => {
+                        keys[i] = r.bucket(value);
+                        keys[i].is_some()
+                    }
+                    None => true,
+                });
             }
             ranges.push(column_ranges);
         }
@@ -548,7 +555,7 @@ impl<'a> Renderer<'a> {
             .map(|e| {
                 let value = self.value(&bins.column, e);
                 match &bins.ranges {
-                    Some(r) => value.map(|v| r.bucket(v)),
+                    Some(r) => value.and_then(|v| r.bucket(v)),
                     None => value,
                 }
             })
@@ -604,21 +611,31 @@ impl<'a> Renderer<'a> {
     fn span_tree(&self) -> Tree {
         let model = self.model;
         let window = self.state.filter.as_ref().and_then(Predicate::span_window);
-        let children = match &window {
-            // A path is ids, so it is one span's at most.
-            Some(path) => windows(model, model.root_spans(), path)
-                .into_iter()
-                .flat_map(|id| self.span_nodes(model.span(id).children()))
-                .collect(),
-            None => self.span_nodes(model.root_spans()),
+        let root = match &window {
+            Some(path) => match span_at(model, model.root_spans(), path) {
+                Some(id) => self.span_node(id, &self.span_values(id)),
+                None => self.whole_trace(&[]),
+            },
+            None => self.whole_trace(model.root_spans()),
         };
-        let unspanned = model.events().iter().filter(|e| e.span.is_none());
-        let times = || model.events().iter().filter_map(|e| e.time);
-        // It has no fields, and its time is every event's.
-        let root = SpanNode {
+        Tree {
+            heading: heading(&Column::Span, self.state),
+            window,
+            widths: widest(root.rows()),
+            root,
+            histogram: self.state.histogram,
+        }
+    }
+
+    /// The whole trace as a span, with `spans` inside it. It has no fields, and
+    /// its time is every event's.
+    fn whole_trace(&self, spans: &[SpanId]) -> SpanNode {
+        let events = self.model.events();
+        let times = || events.iter().filter_map(|e| e.time);
+        SpanNode {
             id: None,
             name: ROOT_NAME.to_owned(),
-            path: String::new(),
+            path: ROOT_PATH.to_owned(),
             row: span_row(
                 times().min(),
                 times().max(),
@@ -627,19 +644,42 @@ impl<'a> Renderer<'a> {
             ),
             found: Vec::new(),
             name_found: Vec::new(),
-            events: self.table(model.events(), unspanned),
-            children,
+            events: self.table(events, events.iter().filter(|e| e.span.is_none())),
+            children: self.span_nodes(spans),
             count: 0,
             spans: Vec::new(),
         }
-        .counted();
-        Tree {
-            heading: heading(&Column::Span, self.state),
-            window,
-            widths: widest(root.rows()),
-            root,
-            histogram: self.state.histogram,
+        .counted()
+    }
+
+    /// The node for one span, whether or not there is anything on show in it.
+    /// `values` are its own for [`Renderer::to_read`].
+    fn span_node(&self, id: SpanId, values: &[Option<ColumnValue>]) -> SpanNode {
+        let span = self.model.span(id);
+        let (_, found) = span_found(span, self.state);
+        let name_found = found
+            .iter()
+            .filter(|f| f.column == Column::Span)
+            .map(|f| f.position..f.position + f.length)
+            .collect();
+        SpanNode {
+            id: Some(id),
+            name: span.name.clone(),
+            path: span.path.clone(),
+            row: span_row(
+                span.first_time(),
+                span.last_time(),
+                stringify_row(values, &self.columns),
+                &self.columns,
+            ),
+            found: found_cells(found, &self.columns),
+            name_found,
+            events: self.table(events_under(self.model, span), own_events(self.model, span)),
+            children: self.span_nodes(span.children()),
+            count: 0,
+            spans: vec![id],
         }
+        .counted()
     }
 
     /// The nodes for a list of sibling spans. Under a filter, a span is kept
@@ -666,43 +706,12 @@ impl<'a> Renderer<'a> {
 
         let nodes = spans
             .into_iter()
-            .filter_map(|(id, values)| {
-                let span = self.model.span(id);
-                let events =
-                    self.table(events_under(self.model, span), own_events(self.model, span));
-                let children = self.span_nodes(span.children());
-                let (searched, found) = span_found(span, self.state);
-                if events.rows.is_empty()
-                    && children.is_empty()
-                    && (!searched || !self.keeps_span(span))
-                {
-                    return None;
-                }
-                let name_found = found
-                    .iter()
-                    .filter(|f| f.column == Column::Span)
-                    .map(|f| f.position..f.position + f.length)
-                    .collect();
-                Some(
-                    SpanNode {
-                        id: Some(id),
-                        name: span.name.clone(),
-                        path: span.path.clone(),
-                        row: span_row(
-                            span.first_time(),
-                            span.last_time(),
-                            stringify_row(&values, &self.columns),
-                            &self.columns,
-                        ),
-                        found: found_cells(found, &self.columns),
-                        name_found,
-                        events,
-                        children,
-                        count: 0,
-                        spans: vec![id],
-                    }
-                    .counted(),
-                )
+            .map(|(id, values)| self.span_node(id, &values))
+            .filter(|node| {
+                let span = self.model.span(node.spans[0]);
+                !node.events.rows.is_empty()
+                    || !node.children.is_empty()
+                    || span_found(span, self.state).0 && self.keeps_span(span)
             })
             .collect();
         match self.state.squash.spans {
@@ -722,9 +731,9 @@ impl<'a> Renderer<'a> {
     }
 
     /// Sibling nodes with those next to each other whose names start alike
-    /// squashed into one; see [`squash_prefix`].
+    /// squashed into one; see [`id_prefix`].
     fn squash_nodes(&self, nodes: Vec<SpanNode>) -> Vec<SpanNode> {
-        let name = |node: &SpanNode| squash_prefix(&self.model.span(node.spans[0]).name);
+        let name = |node: &SpanNode| id_prefix(&self.model.span(node.spans[0]).name);
         let mut runs: Vec<Vec<SpanNode>> = Vec::new();
         for node in nodes {
             match runs.last_mut() {
@@ -1037,12 +1046,13 @@ impl Ranges {
         })
     }
 
-    /// Which range a value is in, counted from the first.
-    fn bucket<'a>(&self, value: ColumnValue<'a>) -> ColumnValue<'a> {
-        let n = value
-            .as_number()
-            .expect("only numbers and times are grouped by range");
-        ColumnValue::Number(((n - self.min) / self.size).floor().into())
+    /// Which range a value is in, counted from the first. `None` for one which
+    /// is neither a number nor a time.
+    fn bucket<'a>(&self, value: ColumnValue<'a>) -> Option<ColumnValue<'a>> {
+        let n = value.as_number()?;
+        Some(ColumnValue::Number(
+            ((n - self.min) / self.size).floor().into(),
+        ))
     }
 
     /// A range, by its index, as the filter writes one: `start..end`, the end
@@ -1097,41 +1107,25 @@ fn sizes(smallest: f64, span: f64) -> Vec<f64> {
     }
 }
 
-/// The spans among `spans`, or inside them, whose path is `path`: only those
-/// the path goes through are looked inside.
-fn windows(model: &Model, spans: &[SpanId], path: &str) -> Vec<SpanId> {
-    spans
-        .iter()
-        .flat_map(|&id| {
-            let span_path = &model.span(id).path;
-            if path == span_path {
-                vec![id]
-            } else if is_inside(path, span_path, SPAN_SEPARATOR) {
-                windows(model, model.span(id).children(), path)
-            } else {
-                Vec::new()
-            }
-        })
-        .collect()
-}
-
-/// How many characters of a message or a span's name two rows next to each
-/// other have to share to be squashed: a message or name shorter than this
-/// has to be the same.
-const SQUASH_PREFIX: usize = 8;
-
-/// The part of a message or a span's name which has to match for two rows to
-/// be squashed.
-fn squash_prefix(text: &str) -> &str {
-    text.char_indices()
-        .nth(SQUASH_PREFIX)
-        .map_or(text, |(i, _)| &text[..i])
+/// The span at `path` among `spans` and those inside them. A path is ids, so
+/// it is one span's at most.
+fn span_at(model: &Model, spans: &[SpanId], path: &str) -> Option<SpanId> {
+    spans.iter().find_map(|&id| {
+        let span = model.span(id);
+        if path == span.path {
+            Some(id)
+        } else if is_inside(path, &span.path, SPAN_SEPARATOR) {
+            span_at(model, span.children(), path)
+        } else {
+            None
+        }
+    })
 }
 
 /// What two events next to each other have to share to be squashed.
 fn squash_key(event: &Event) -> (Option<&str>, Option<&str>, Option<Level>) {
     (
-        event.message().map(squash_prefix),
+        event.message().map(id_prefix),
         event.target.as_deref(),
         event.level,
     )
@@ -3182,6 +3176,32 @@ mod tests {
                 &["c", "a", "b"]
             )]
         );
+    }
+
+    #[test]
+    fn a_value_which_is_no_number_is_in_no_range_of_what_a_search_keeps() {
+        // The ranges are of what the search keeps, so the text in `x` is no
+        // reason not to have them, but is in none of them.
+        let model = Model::from_lines([
+            r#"{"fields":{"message":"hit","x":1}}"#,
+            r#"{"fields":{"message":"hit","x":2}}"#,
+            r#"{"fields":{"message":"other","x":"abc"}}"#,
+        ]);
+        let state = State {
+            columns: vec![Column::Message],
+            search: Some("hit".to_owned()),
+            search_context: 1,
+            view: ViewMode::Grouped(vec![Column::Field("x".to_owned())]),
+            ..State::default()
+        };
+        let DataKind::Grouped(groups) = Cache::new().render(&model, &state).kind else {
+            panic!("not grouped");
+        };
+        let [(description, table)] = &groups[..] else {
+            panic!("not one group: {groups:?}");
+        };
+        assert_eq!(description, &["field(x) = 1..3"]);
+        assert_eq!(table.rows, [["hit"], ["hit"]]);
     }
 
     #[test]

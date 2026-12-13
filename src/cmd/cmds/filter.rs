@@ -104,14 +104,14 @@ Where:
   - `group(ID)` - any field which is part of a group (`fields by event` lists IDs; also allows prefixes of `group`).
 - Any fragment may be wrapped in parentheses for precedence.
 - A `string` is a single word or a quoted string.
-- `out(COL, n)` computes the outliers of `COL` (which may not be a group), `n` is a numeric parameter to the outlier detection algorithm, the meaning of which depends on the type of the column.
+- `out(COL, n)` computes the outliers of `COL` (which may not be a group), `n` is an optional numeric parameter to the outlier detection algorithm, the meaning of which depends on the type of the column.
 
 ## Operators
 
 - `==`, `!=`, `<`, `>`, `<=`, and `>=` have their usual meanings.
 - `>>` is the 'contains' operator - true if the rhs is contained within the lhs, works for ranges, spans, and other string-like columns.
 - `<<` is 'within', the inverse of 'contains': true if the lhs is contained within the rhs.
-- `>>>` is 'starts with' - true if the rhs is a prefix of the lhs.
+- `>>>` is 'starts with' - true if the rhs is a prefix of the lhs. For spans, the rhs must be a whole path, see below.
 - `>><` is 'ends with' - true if the rhs is a suffix of the lhs.
 - `..` and `..=` define ranges, exclusive or inclusive of the upper limit.
 
@@ -119,10 +119,16 @@ A `COL` as an expression with no operators is true if there is any value in that
 
 ## Spans
 
-Spans are identified using a path notation, using `|>` as the path operator. E.g., a span called `request` inside a span called `serve` is identified using `serve |> request`. These paths can be used in strings in the filter predicate syntax. Comparisons of spans are based on these paths. E.g., `span >>< request` finds all events whose span is `request`, wherever that is in the span tree. `span >>> serve` refers to all spans called `serve` and all spans nested inside them.
+Span ids are their name (or the first eight characters if long enough) and a number, e.g., `foo.3` (span ids are shown by `navigate spans` and `detail`). An id without a number is equivalent to `.0`.
+
+Spans are identified using a path notation, using span ids and `|>` as the separator. E.g., `serve |> request.3`. Comparisons of spans are based on these paths. E.g.,
+
+- `span == 'serve |> request.1'` finds events directly in `request.1` inside `serve.0`.
+- `span >>> serve` finds events transitively inside `serve.0`.
+- `span >>< request.1` finds events directly in `request.1`, wherever it is in the span tree.
+- `span >> request` finds events transitively inside every span whose id contains `request`.
 
 In the spans view, an event is treated as if it has all of its spans' fields (the event's field takes priority if a field is present in both). The effect is that if a span is shown based on its fields, then all of its events are shown. Likewise, if any event is shown, then its span will also be shown.
-
 ",
                 available_columns!()
             ),

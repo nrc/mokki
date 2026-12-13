@@ -138,7 +138,6 @@ fn complete_equivalence(
     }
 }
 
-// todo non-fatal errors should still render
 fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
     let state = &mut session.state;
     if let Some(first) = args.first()
@@ -221,6 +220,9 @@ fn columns(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError>
                         return Err(a.unexpected());
                     };
                     match parse_columns(&session.model, &name, pos, width)? {
+                        Named::Column(col) if cols.contains(&col) => {
+                            return Err(a.error(format!("Duplicate column: {col}")));
+                        }
                         Named::Column(col) => cols.push(col),
                         // A field already in the set is where it was put: a
                         // group is a way of naming many fields at once, and
@@ -315,6 +317,7 @@ mod tests {
         // The name alone when the name is what is wrong.
         assert_eq!(error_span("-origin"), Some((1, 6)));
         assert_eq!(error_span("(time origin)"), Some((6, 6)));
+        assert_eq!(error_span("(time level time)"), Some((12, 4)));
         // A pair carries no position, so there is nothing to point at.
         assert_eq!(error_span("n: v"), None);
     }

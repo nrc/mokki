@@ -2,7 +2,7 @@ use std::{fmt, str::FromStr};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{Error as _, MapAccess, Visitor},
+    de::{self, DeserializeOwned, Error as _, MapAccess, Visitor},
 };
 use serde_json::{Map, Value};
 
@@ -10,50 +10,100 @@ use serde_json::{Map, Value};
 ///
 /// Every field is optional because the JSON formatter gates each one behind a
 /// builder flag (`with_target`, `with_thread_ids`, `with_span_list`, ...).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Event {
     /// Formatted by the subscriber's timer, so the format is not fixed. With
     /// the default timer this is RFC 3339, but e.g. `Uptime` gives `"4.2s"`.
-    #[serde(default)]
     pub timestamp: Option<String>,
 
-    #[serde(default)]
     pub level: Option<Level>,
 
     /// The event's fields, including `message`. Absent when the formatter was
     /// built with `flatten_event(true)`, in which case the fields are in
     /// [`Event::extra`] instead. Prefer [`Event::fields`].
-    #[serde(default)]
     pub fields: Option<Map<String, Value>>,
 
-    #[serde(default)]
     pub target: Option<String>,
 
-    #[serde(default)]
     pub filename: Option<String>,
 
-    #[serde(default)]
     pub line_number: Option<u32>,
 
     /// The innermost span the event was recorded in.
-    #[serde(default)]
     pub span: Option<Span>,
 
     /// The full span stack, ordered from root to leaf.
-    #[serde(default)]
     pub spans: Option<Vec<Span>>,
 
-    #[serde(default, rename = "threadName")]
     pub thread_name: Option<String>,
 
     /// Rendered with `Debug`, so it looks like `"ThreadId(1)"`.
-    #[serde(default, rename = "threadId")]
     pub thread_id: Option<String>,
 
     /// Any remaining top-level keys. This is where the event's fields end up
     /// under `flatten_event(true)`.
-    #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Read by hand for a flattened event with a field called what one of the
+/// formatter's own keys is, which the line then has twice. The formatter writes
+/// the timestamp and the level in front of the fields and everything else
+/// after them, so which of the two is the field depends on the key. A derived
+/// impl turns the line down for the duplicate.
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Event, D::Error> {
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = Event;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an event")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Event, A::Error> {
+                let mut event = Event::default();
+                // As they were written, since a field can be of any type.
+                let mut after = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "timestamp" if event.timestamp.is_none() => {
+                            event.timestamp = map.next_value()?;
+                        }
+                        "level" if event.level.is_none() => event.level = map.next_value()?,
+                        "fields" => event.fields = map.next_value()?,
+                        "span" => event.span = map.next_value()?,
+                        "spans" => event.spans = map.next_value()?,
+                        "target" | "filename" | "line_number" | "threadName" | "threadId" => {
+                            if let Some(field) = after.insert(key.clone(), map.next_value()?) {
+                                event.extra.insert(key, field);
+                            }
+                        }
+                        _ => {
+                            event.extra.insert(key, map.next_value()?);
+                        }
+                    }
+                }
+                event.target = take(&mut after, "target")?;
+                event.filename = take(&mut after, "filename")?;
+                event.line_number = take(&mut after, "line_number")?;
+                event.thread_name = take(&mut after, "threadName")?;
+                event.thread_id = take(&mut after, "threadId")?;
+                Ok(event)
+            }
+        }
+
+        d.deserialize_map(EventVisitor)
+    }
+}
+
+/// The value of `key` out of `map`, if it is there.
+fn take<T: DeserializeOwned, E: de::Error>(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>, E> {
+    let value = map.remove(key).unwrap_or_default();
+    serde_json::from_value(value).map_err(E::custom)
 }
 
 impl Event {
@@ -244,6 +294,18 @@ mod tests {
         assert_eq!(event.target.as_deref(), Some("demo"));
         assert!(!event.fields().contains_key("target"));
         assert!(!event.fields().contains_key("span"));
+    }
+
+    #[test]
+    fn a_flattened_field_called_what_the_formatter_s_key_is_keeps_both() {
+        let event: Event = serde_json::from_str(r#"{"timestamp":"2026-12-13T00:09:23.975894Z","level":"INFO","message":"m","level":"high","target":7,"threadName":"mine","target":"demo","threadName":"main"}"#).unwrap();
+
+        assert_eq!(event.level, Some(Level::Info));
+        assert_eq!(event.target.as_deref(), Some("demo"));
+        assert_eq!(event.thread_name.as_deref(), Some("main"));
+        assert_eq!(event.fields()["level"], "high");
+        assert_eq!(event.fields()["target"], 7);
+        assert_eq!(event.fields()["threadName"], "mine");
     }
 
     #[test]

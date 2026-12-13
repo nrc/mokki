@@ -252,7 +252,7 @@ impl Session {
 
     /// The session `opts` asks for, and the view to show it in, without
     /// showing it yet.
-    pub(crate) fn init(opts: Options) -> Result<Started, Error> {
+    pub(crate) fn init(opts: Options) -> Started {
         let session_file = opts.in_session_file();
         Session::init_from(opts, session_file)
     }
@@ -265,7 +265,7 @@ impl Session {
     /// directory, and a test which means to find nothing there cannot empty
     /// the working directory -- it points this at a directory of its own
     /// instead.
-    fn init_from(opts: Options, (path, named): (PathBuf, bool)) -> Result<Started, Error> {
+    fn init_from(opts: Options, (path, named): (PathBuf, bool)) -> Started {
         let (saved, unreadable) = match persist::read(&path) {
             Ok(saved) => (Some(saved), None),
             // A file which is not there yet is not a failure to read one:
@@ -347,16 +347,15 @@ impl Session {
         if let InputSource::CommandLine(line, dir) = session.input().clone() {
             if confirm_run {
                 session.view_state.confirm_run = true;
-            } else {
-                // Said before any problem, which is said over it.
-                session.start_command(line, dir)?;
+            } else if let Err(e) = session.start_command(line, dir) {
+                problems.push(e.to_string());
             }
         }
         if !problems.is_empty() {
             session.view_state.status.message = StatusMessage::Error(problems.join("; "));
         }
 
-        Ok((Arc::new(Mutex::new(session)), watched))
+        (Arc::new(Mutex::new(session)), watched)
     }
 
     /// Start `line` in `dir` and read it, for a command the session starts on
@@ -384,10 +383,8 @@ impl Session {
             self.view_state
                 .status
                 .set_message("Command not run, use `refresh` to run it".to_owned());
-        } else if let Err(e) = self.start_command(line.clone(), dir) {
-            self.view_state
-                .status
-                .set_error(format!("`{line}` could not be run: {e}"));
+        } else if let Err(e) = self.start_command(line, dir) {
+            self.view_state.status.set_error(e.to_string());
         }
     }
 
@@ -1018,7 +1015,9 @@ impl Session {
         // tidied: the history is a list of what the session did, so two lines
         // which did the same thing read the same way; see
         // [`Command::canonical`].
-        let canonical = cmd.historic().then(|| cmd.canonical(&command, input));
+        let canonical = cmd
+            .historic(&command.args)
+            .then(|| cmd.canonical(&command, input));
         // Taken out of what the command is handed, and put back after it. The
         // side bar is the session's rather than the line's: a command which
         // says nothing about it leaves the one which is open alone, and a
@@ -2546,14 +2545,14 @@ mod tests {
 
     /// The session [`Session::init`] starts.
     fn started(opts: Options) -> Session {
-        let (session, _) = Session::init(opts).unwrap();
+        let (session, _) = Session::init(opts);
         into_session(session)
     }
 
     /// The same, for the tests which say where the session file is rather
     /// than leaving it to the options -- see [`Session::init_from`].
     fn started_from(opts: Options, session_file: (PathBuf, bool)) -> Session {
-        let (session, _) = Session::init_from(opts, session_file).unwrap();
+        let (session, _) = Session::init_from(opts, session_file);
         into_session(session)
     }
 
@@ -2797,6 +2796,37 @@ mod tests {
             session.view_state.status.message,
             StatusMessage::Error(_)
         ));
+    }
+
+    #[test]
+    fn a_command_named_at_startup_which_cannot_be_started_is_reported() {
+        let dir = crate::TempDir::new();
+        let options = Options {
+            cmd_line: Some("true".to_owned()),
+            working_dir: Some(dir.path("gone")),
+            ..opts(None, Vec::new())
+        };
+        let session = started_from(options, (dir.path("session.json"), false));
+        assert!(session.command.is_none());
+        let StatusMessage::Error(message) = &session.view_state.status.message else {
+            panic!("the failure is in the status bar");
+        };
+        assert!(
+            message.starts_with(&format!(
+                "`true` could not be run in `{}`",
+                dir.path("gone").display()
+            )),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn sort_is_a_frame_only_where_it_sets_the_order() {
+        let mut session = session();
+        session.handle_input("sort", &Recorder::default());
+        assert_eq!(session.history.entry_count(), 0);
+        session.handle_input("sort level", &Recorder::default());
+        assert_eq!(session.history.entry_count(), 1);
     }
 
     /// Naming the session file, or a command to run instead of the saved one,
@@ -3275,8 +3305,7 @@ mod tests {
                 ..opts(None, vec![a.clone()])
             },
             (dir.path("session.json"), false),
-        )
-        .unwrap();
+        );
         fs::write(&a, log(&["one", "two"])).unwrap();
 
         let view = Watching::default();

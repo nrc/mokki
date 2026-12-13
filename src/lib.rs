@@ -21,7 +21,7 @@ pub fn run_tui(opts: Options) -> Result<(), Error> {
     opts.validate()?;
 
     let watch = opts.watch;
-    let (session, watched) = session::Session::init(opts)?;
+    let (session, watched) = session::Session::init(opts);
     let mut view = Tui::new(Arc::clone(&session));
     session::wake_on_output(&session.lock().expect("session lock poisoned"), &view);
     if watch {
@@ -189,7 +189,7 @@ mod tests {
         // nothing to read is not an error anywhere along it.
         let opts = options(&[], None);
         opts.validate().unwrap();
-        assert!(session::Session::init(opts).is_ok());
+        session::Session::init(opts);
     }
 
     #[test]

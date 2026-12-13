@@ -102,8 +102,7 @@ impl FromStr for Column {
             return Ok(column.clone());
         }
         // `field(name)`, or any prefix of the word: `f(name)` is the same
-        // column, the way a command word is found by a prefix. A name with a
-        // paren in it is not reachable at all.
+        // column, the way a command word is found by a prefix.
         match parse_field(s) {
             Some(name) => Ok(Column::Field(name)),
             // Shown rather than pasted in: the name came from a line the user
@@ -137,25 +136,23 @@ pub(crate) fn parse_group(s: &str) -> Option<String> {
 fn parse_call(s: &str, call: &str) -> Option<String> {
     let inner = s.strip_suffix(')')?;
     let (word, name) = inner.split_once('(')?;
-    // What is in the quotes, for a name which has to have them. One without is
-    // taken as it is, spaces and all, which is how session files used to be
-    // written.
-    let name = match name.starts_with(['\'', '"']) {
-        true => match args::parse_args(name).ok()?.as_slice() {
-            [arg] => match &arg.kind {
-                ParsedArgKind::Atom(a) => a.text.clone(),
-                _ => return None,
-            },
-            _ => return None,
-        },
-        false => name.to_owned(),
-    };
-    // A word of nothing would make `(name)` a call, and a name of nothing
-    // names nothing.
-    if word.is_empty() || !call.starts_with(word) || name.is_empty() || name.contains(['(', ')']) {
+    // A word of nothing would make `(name)` a call.
+    if word.is_empty() || !call.starts_with(word) {
         return None;
     }
-    Some(name)
+    // What is in the quotes, for a name which has to have them. One without is
+    // taken as it is, spaces and all, which is how session files used to be
+    // written -- but not with a paren in it, nor with nothing in it at all.
+    match name.starts_with(['\'', '"']) {
+        true => match args::parse_args(name).ok()?.as_slice() {
+            [arg] => match &arg.kind {
+                ParsedArgKind::Atom(a) => Some(a.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        },
+        false => (!name.is_empty() && !name.contains(['(', ')'])).then(|| name.to_owned()),
+    }
 }
 
 /// The word in front of the parens of a field column, which is what
@@ -445,8 +442,9 @@ impl Command {
 
     /// Whether running it puts a frame in the session's history; see
     /// [`Command::historic`].
-    pub fn historic(&self) -> bool {
-        self.historic
+    pub fn historic(&self, args: &[ParsedArg]) -> bool {
+        // On its own, `sort` only says what the order is.
+        self.historic && !(self.name == "sort" && args.is_empty())
     }
 
     /// The part of the state the command sets; see [`Command::state`].
@@ -719,6 +717,9 @@ mod tests {
             ("it's", "field(\"it's\")"),
             ("a..b", "field('a..b')"),
             ("otel.kind", "field(otel.kind)"),
+            ("len(a)", "field('len(a)')"),
+            (")", "field(')')"),
+            ("", "field('')"),
         ] {
             let column = Column::Field(name.to_owned());
             assert_eq!(column.to_string(), written);
@@ -741,8 +742,7 @@ mod tests {
         for name in [
             // No name between the parens is no field.
             "field()",
-            // A paren in the name could not be written back out and read in
-            // again, so it is turned away rather than half-kept.
+            // A name with a paren in it has to be in quotes.
             "field(a(b))",
             "field(a)b)",
             // A word which is no prefix of `field`, and no word at all.

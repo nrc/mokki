@@ -96,7 +96,7 @@ impl FileInput {
 impl File {
     /// Read what has been added to the file since the last read, onto
     /// `events`. `false` if it has not only been added to, but cut short or
-    /// written again -- or is not there to say -- and nothing was read.
+    /// written again -- or is no longer there to say -- and nothing was read.
     fn read_more(&mut self, events: &mut impl Extend<Event>, errors: &mut Vec<Error>) -> bool {
         let name = || self.path.display().to_string();
         let added = match self.added() {
@@ -104,7 +104,8 @@ impl File {
             Ok(None) => return false,
             Err(e) => {
                 errors.push((e, name()).into());
-                return false;
+                // With nothing read from it, there is nothing to have lost.
+                return self.read == 0;
             }
         };
         // A last line with no newline yet may still be being written, so it
@@ -342,6 +343,28 @@ mod tests {
         );
         // The readable file was still read.
         assert_eq!(input.next_event().unwrap().message(), Some("one"));
+    }
+
+    #[test]
+    fn a_file_which_was_never_there_does_not_have_the_others_read_again() {
+        let dir = TempDir::new();
+        let a = dir.write("a.log", LINES);
+        let late = dir.path("late.log");
+        let (mut input, _) = FileInput::new_lossy(vec![a.clone(), late.clone()]);
+        while input.next_event().is_some() {}
+
+        let three = r#"{"level":"INFO","fields":{"message":"three"}}"#;
+        fs::write(&a, format!("{LINES}{three}\n")).unwrap();
+        assert_eq!(messages(input.refresh().unwrap_err()).len(), 1);
+        assert!(!input.rewritten());
+        assert_eq!(input.next_event().unwrap().message(), Some("three"));
+        assert!(input.next_event().is_none());
+
+        // And it is read once it is there.
+        fs::write(&late, LINES).unwrap();
+        input.refresh().unwrap();
+        assert!(!input.rewritten());
+        assert_eq!(input.events().count(), 2);
     }
 
     #[test]

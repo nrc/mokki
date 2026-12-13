@@ -620,7 +620,7 @@ fn complete_field_call(model: &Model, name: &Atom, args: &[ParsedArg]) -> Vec<St
             model
                 .field_names()
                 .iter()
-                .filter_map(|f| Some((f.clone(), writable(f)?)))
+                .map(|f| (f.clone(), typed(f)))
                 .collect(),
         ),
         _ if GROUP_CALL.starts_with(word) => (
@@ -635,7 +635,7 @@ fn complete_field_call(model: &Model, name: &Atom, args: &[ParsedArg]) -> Vec<St
 
     // One name goes between the parens, so anything else in there is no call
     // this can finish.
-    let typed = match args {
+    let start = match args {
         [] => "",
         [
             ParsedArg {
@@ -648,16 +648,9 @@ fn complete_field_call(model: &Model, name: &Atom, args: &[ParsedArg]) -> Vec<St
 
     names
         .iter()
-        .filter(|(name, _)| name.starts_with(typed))
+        .filter(|(name, _)| name.starts_with(start))
         .map(|(_, written)| format!("{sign}{call}({written}) "))
         .collect()
-}
-
-/// A field name as it has to be typed to name a column, or `None` for a name
-/// which cannot be written at all: a paren could not be read back out of what
-/// `Column` prints.
-fn writable(field: &str) -> Option<String> {
-    (!field.contains(['(', ')'])).then(|| typed(field))
 }
 
 /// Whether `text` reads back as itself typed without quotes: a word, which `.`
@@ -798,22 +791,22 @@ mod tests {
     fn a_field_name_which_needs_quoting_is_offered_with_its_quotes() {
         // A space would otherwise end the word, so the name has to be written
         // the way it has to be typed.
-        assert_eq!(writable("count").as_deref(), Some("count"));
-        assert_eq!(writable("elapsed_ms").as_deref(), Some("elapsed_ms"));
-        assert_eq!(writable("two words").as_deref(), Some("'two words'"));
-        assert_eq!(writable("a-b").as_deref(), Some("'a-b'"));
+        assert_eq!(typed("count"), "count");
+        assert_eq!(typed("elapsed_ms"), "elapsed_ms");
+        assert_eq!(typed("two words"), "'two words'");
+        assert_eq!(typed("a-b"), "'a-b'");
         // A `.` carries a word on but cannot start one.
-        assert_eq!(writable("v1.2").as_deref(), Some("v1.2"));
-        assert_eq!(writable(".x").as_deref(), Some("'.x'"));
+        assert_eq!(typed("v1.2"), "v1.2");
+        assert_eq!(typed(".x"), "'.x'");
         // A quote of its own is written in the other kind.
-        assert_eq!(writable("it's").as_deref(), Some("\"it's\""));
-        // A paren could not be read back out of what `Column` prints, so a
-        // name holding one cannot be offered at all.
-        assert_eq!(writable("f(x)"), None);
+        assert_eq!(typed("it's"), "\"it's\"");
+        // A paren would otherwise be read as a call's, and nothing as no name.
+        assert_eq!(typed("f(x)"), "'f(x)'");
+        assert_eq!(typed(""), "''");
 
         // And what is offered names the field it was offered for.
-        for field in ["count", "two words", "it's", "say \"hi\""] {
-            let args = parse_args(&format!("field({})", writable(field).unwrap())).unwrap();
+        for field in ["count", "two words", "it's", "say \"hi\"", "f(x)", ")", ""] {
+            let args = parse_args(&format!("field({})", typed(field))).unwrap();
             let (text, ..) = column_text(&args[0]).unwrap();
             assert_eq!(text.parse(), Ok(Column::Field(field.to_owned())), "{field}");
         }

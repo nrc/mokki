@@ -70,13 +70,14 @@ impl Tui {
             }
             None => self.side_offset(side_bar.tails, lines, inner.height),
         };
-        let offset = u16::try_from(offset).unwrap_or(u16::MAX);
-        frame.render_widget(
-            Paragraph::new(highlighted(&text, &selection, &marked, &bold))
-                .block(block)
-                .scroll((offset, 0)),
-            area,
-        );
+        // Cut to what is on show here, since `Paragraph` cannot scroll past
+        // `u16::MAX` lines.
+        let shown: Vec<Line> = highlighted(&text, &selection, &marked, &bold)
+            .into_iter()
+            .skip(offset)
+            .take(usize::from(inner.height))
+            .collect();
+        frame.render_widget(Paragraph::new(shown).block(block), area);
     }
 
     /// Move the side panel by one step of whatever the side bar's controller
@@ -358,6 +359,14 @@ mod tests {
         session.show_sidebar(Box::new(FakeSidebar::listing("list", text, line)), tui);
         taken_as_new(tui, &mut session);
     }
+    #[test]
+    fn a_selection_past_the_lines_a_paragraph_can_scroll_to_is_drawn() {
+        let (tui, session) = bound();
+        let text: Vec<String> = (0..70_000).map(|i| i.to_string()).collect();
+        show_list_side_bar(&tui, &session, text.join("\n").leak(), 69_999);
+        assert_eq!(side_panel(&tui, 40, 18).last().unwrap(), "69999");
+    }
+
     #[test]
     fn the_side_panel_moves_only_because_its_side_bar_asks_it_to() {
         // Scrolling is the panel's to do but the side bar's to ask for: one

@@ -123,6 +123,8 @@ impl<I: Input> Iterator for Events<I> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
 
     fn paths(names: &[&str]) -> Vec<PathBuf> {
@@ -145,30 +147,15 @@ mod tests {
         assert_eq!(line(Some("/a".into())).to_string(), "true (in /a)");
     }
 
-    struct Fake {
-        name: &'static str,
-        pending: Vec<Event>,
-        refreshes: usize,
-    }
-
-    impl fmt::Display for Fake {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "{}", self.name)
-        }
-    }
+    struct Fake(VecDeque<Event>);
 
     impl Input for Fake {
         fn refresh(&mut self) -> Result<(), Error> {
-            self.refreshes += 1;
             Ok(())
         }
 
         fn next_event(&mut self) -> Option<Event> {
-            if self.pending.is_empty() {
-                None
-            } else {
-                Some(self.pending.remove(0))
-            }
+            self.0.pop_front()
         }
     }
 
@@ -188,11 +175,7 @@ mod tests {
         let first = serde_json::from_str(r#"{"level":"INFO","fields":{"message":"one"}}"#).unwrap();
         let second =
             serde_json::from_str(r#"{"level":"WARN","fields":{"message":"two"}}"#).unwrap();
-        Fake {
-            name: "fake",
-            pending: vec![first, second],
-            refreshes: 0,
-        }
+        Fake(VecDeque::from([first, second]))
     }
 
     #[test]
@@ -205,12 +188,6 @@ mod tests {
 
     /// An input whose every refresh fails, for the error path.
     struct Broken;
-
-    impl fmt::Display for Broken {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("broken")
-        }
-    }
 
     impl Input for Broken {
         fn refresh(&mut self) -> Result<(), Error> {
@@ -244,45 +221,5 @@ mod tests {
             messages(refresh(Box::new(Broken) as Box<dyn Input>)),
             expected
         );
-    }
-
-    impl<I> Events<I> {
-        pub fn into_inner(self) -> I {
-            self.0
-        }
-
-        pub fn get_ref(&self) -> &I {
-            &self.0
-        }
-
-        pub fn get_mut(&mut self) -> &mut I {
-            &mut self.0
-        }
-    }
-
-    #[test]
-    fn events_gives_the_input_back() {
-        let mut events = fake().events();
-        assert_eq!(events.get_ref().refreshes, 0);
-
-        events.get_mut().refresh().unwrap();
-        assert_eq!(events.get_ref().refreshes, 1);
-
-        // Half-consumed, so the input handed back still has the rest.
-        assert_eq!(events.next().unwrap().message(), Some("one"));
-        let mut input = events.into_inner();
-        assert_eq!(input.refreshes, 1);
-        assert_eq!(input.next_event().unwrap().message(), Some("two"));
-    }
-
-    #[test]
-    fn boxed_dyn_input_forwards_next_event_and_refresh() {
-        // `Box<dyn Input>` is how the TUI will hold whichever input it opened,
-        // so the whole trait has to work through it.
-        let mut input: Box<dyn Input> = Box::new(fake());
-        assert_eq!(input.next_event().unwrap().message(), Some("one"));
-        input.refresh().unwrap();
-        assert_eq!(input.next_event().unwrap().message(), Some("two"));
-        assert!(input.next_event().is_none());
     }
 }

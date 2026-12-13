@@ -862,9 +862,12 @@ impl Lexer {
                 self.state = Some(Lexing::Atom(text, position));
             }
             // These start an argument, but not one which touches this: a sign
-            // only after a run of symbols, so `time>-1` is `time`, `>`, `-1`.
+            // or a fraction only after a run of symbols, so `time>-1` is `time`,
+            // `>`, `-1`.
             '+' | '-' if !symbols => return Err(self.unexpected(c)),
-            '.' if self.peek(1) != Some('.') => return Err(self.unexpected(c)),
+            '.' if !self.peek(1).is_some_and(|c| c == '.' || c.is_ascii_digit()) => {
+                return Err(self.unexpected(c));
+            }
             _ => {
                 self.emit_atom(text, position);
                 return self.read_start(c);
@@ -1808,8 +1811,9 @@ mod tests {
     fn a_dot_needs_a_word_to_carry_on() {
         // It joins what is on either side of it, so after a run of symbols --
         // which it cannot join -- it is as unexpected as it is at the start of
-        // an argument, unless a number follows it there.
-        for input in [">.5", ".a", ".", "n: >.5", ". 5"] {
+        // an argument, unless a number follows it.
+        assert_eq!(args("a>.5"), [atom("a"), atom(">"), atom(".5")]);
+        for input in [">.a", ".a", ".", "n: >.5", ". 5"] {
             let Err(error) = parse_args(input) else {
                 panic!("`{input}` starts an atom with `.`");
             };
