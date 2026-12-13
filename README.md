@@ -1,5 +1,7 @@
 # Mökki - a tool for analyzing tracing and log data
 
+CAUTION: this is very early, experimental software and you shouldn't trust it. It is mostly written using an LLM, though with a human very much in the loop. All prose is human-written. The code is lightly-reviewed and (I think) well-tested, but it isn't nice to read. Mökki can run commands as sub-processes, this is very OS-specific and I've only tested on MacOS. In particular killing child processes on Windows may not work in all circumstances.
+
 Currently just a TUI, but designed to support multiple frontends. Can run a program and process its stdout, or process log files. Processes the output of [tracing](https://docs.rs/tracing/latest/tracing/) in [JSON format](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/fmt/format/struct.Json.html).
 
 ## User guide
