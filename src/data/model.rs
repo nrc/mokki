@@ -512,18 +512,22 @@ impl Model {
         paths
     }
 
-    /// The path of every span beside its name and the id it is drawn with
-    /// where its id is drawn: without its `.0` where no other span's name
-    /// starts the same, since then there is nothing to tell it from.
+    /// The path of every span beside its name and the id it is drawn with; see
+    /// [`Model::drawn_id`].
     pub fn span_names(&self) -> impl Iterator<Item = (&str, &str, &str)> {
-        self.spans.iter().map(|s| {
-            let shared = self.span_prefixes[id_prefix(&s.name)].len() > 1;
-            let id = match shared {
-                true => s.id.as_str(),
-                false => id_prefix(&s.name),
-            };
-            (s.path.as_str(), s.name.as_str(), id)
-        })
+        self.spans
+            .iter()
+            .map(|s| (s.path.as_str(), s.name.as_str(), self.drawn_id(s)))
+    }
+
+    /// The id `span` is drawn with: without its `.0` where no other span's
+    /// name starts the same, since then there is nothing to tell it from.
+    pub(super) fn drawn_id<'a>(&self, span: &'a Span) -> &'a str {
+        let prefix = id_prefix(&span.name);
+        match self.span_prefixes[prefix].len() > 1 {
+            true => &span.id,
+            false => prefix,
+        }
     }
 
     /// Every span, in the order they were first seen, as the place of its

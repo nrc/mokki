@@ -18,6 +18,9 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Detail {
+    /// The ids of the spans from the root down to a span, as they are drawn.
+    /// Empty for an event.
+    pub path: Vec<String>,
     /// The columns which are not empty, the message first.
     pub columns: Vec<Value>,
     /// What is inside a span, however deep, in the order drawn: a span's
@@ -105,6 +108,7 @@ impl Detail {
         let equivalences = Equivalences::default();
         let others = Column::ALL.into_iter().filter(|c| *c != Column::Message);
         let columns = std::iter::once(Column::Message).chain(others);
+        let mut path = Vec::new();
         let mut inside = Vec::new();
         let (columns, fields, parent): (Vec<Value>, _, _) = match item {
             CurrentSelection::Event(id) => {
@@ -118,6 +122,10 @@ impl Detail {
             }
             CurrentSelection::Span(id) => {
                 let span = model.spans().get(id.index())?;
+                path = std::iter::successors(Some(span), |s| Some(model.span(s.parent()?)))
+                    .map(|s| model.drawn_id(s).to_owned())
+                    .collect();
+                path.reverse();
                 push_inside(model, id, "", &mut inside);
                 let columns = columns
                     .filter_map(|c| match (&c, span.first_time(), span.last_time()) {
@@ -133,6 +141,7 @@ impl Detail {
         let columns: Vec<Value> = columns.into_iter().filter(|v| !v.text.is_empty()).collect();
         let has_message = columns.iter().any(|v| v.column == Column::Message);
         Some(Detail {
+            path,
             fields: fields
                 .iter()
                 .flatten()

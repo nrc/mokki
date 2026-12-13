@@ -51,7 +51,7 @@ line is sure to run.
 | `data/number.rs` | `Number`: a number from the log or a typed line, kept whole where it is whole, since an `f64` cannot tell ids past 2^53 apart. |
 | `data/equivalence.rs` | Which fields are read as one; see `Equivalences`. |
 | `data/filter.rs` | Reading a filter and a search term against an event, and ordering two events by a column. A `Predicate` is compiled into a `Filter` once per render, its literals read as what they are compared with, rather than for every event. |
-| `data/detail.rs` | `Detail`: the columns, tree and fields `detail` lists for a span or event. |
+| `data/detail.rs` | `Detail`: the path, columns, tree and fields `detail` lists for a span or event. |
 | `data/display.rs` | `Renderer`: a `Model` and a `State` into the `Table` the main panel draws, holding what every table of one rendering shares. `Cache` keeps renderings by `State`, and drops them all once the model's hash has changed. |
 | `input/` | The `Input` trait; `FileInput` (reads only what was appended to each file, and every file again from the start when one was written again or cut short, which `Input::rewritten` reports) and `CommandInput` (`sh -c`, a watchdog `sh` which kills the command's process group however this process ends, a reader thread per pipe, and the `Output` of lines which are not events); `Watcher`, a watch on the directories of the input files. |
 | `cmd/` | `Command` and `lookup_cmd`, which finds one, in `mod.rs`; a line into a `ParsedCmd` in `parse.rs`; its arguments in `args.rs`; `filter`'s grammar in `predicate.rs`. |

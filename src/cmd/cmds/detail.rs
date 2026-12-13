@@ -6,7 +6,7 @@ use std::{
 use crate::{
     UserError,
     cmd::{
-        Column, Command, Shorthand,
+        Column, Command, FIELD_CALL, Shorthand,
         args::{ParsedArg, shown},
         cmds::{
             NO_MESSAGE, NOTHING_SELECTED, column_tree, navigate::SPANS, no_args, no_args_complete,
@@ -16,7 +16,7 @@ use crate::{
     },
     data::{
         detail::{Detail, Value},
-        model::{Model, SpanId},
+        model::{Model, SPAN_SEPARATOR, SpanId},
     },
     session::{
         CurrentSelection, History, Key, Scroll, Selection, Session, SidebarController,
@@ -68,6 +68,8 @@ struct DetailSidebar {
     /// to be followed.
     picking: bool,
     lines: Vec<String>,
+    /// The id of the span listed, in its path, and the names of the fields.
+    bold: Vec<(usize, Range<usize>)>,
     entries: Vec<Entry>,
     /// The lines of the tree.
     tree: Range<usize>,
@@ -109,14 +111,34 @@ impl DetailSidebar {
         self.lines.push(format!("{before}{name}{after}"));
     }
 
+    /// The path of a span, as the ids in it, with its own in bold.
+    fn push_path(&mut self, path: &[String]) {
+        let ids: Vec<String> = path.iter().map(|id| shown(id)).collect();
+        let Some(id) = ids.last() else {
+            return;
+        };
+        let line = ids.join(SPAN_SEPARATOR);
+        let end = line.chars().count();
+        self.bold
+            .push((self.lines.len(), end - id.chars().count()..end));
+        self.lines.push(line);
+        self.push_gap();
+    }
+
     fn push_value(&mut self, value: Value) {
         let name = value.column.to_string();
+        if let Column::Field(_) = value.column {
+            // What is between the brackets of `field(...)`.
+            let columns = FIELD_CALL.len() + 1..name.chars().count() - 1;
+            self.bold.push((self.lines.len(), columns));
+        }
         let pad = VALUE_COLUMN.saturating_sub(name.chars().count() + 1).max(1);
         let after = format!(":{:pad$}{}", "", shown(&value.text));
         self.push(Kind::Column(value.column, value.test), "", &name, &after);
     }
 
-    /// A blank line, to set the columns, the tree and the fields apart.
+    /// A blank line, to set the path, the columns, the tree and the fields
+    /// apart.
     fn push_gap(&mut self) {
         if !self.lines.is_empty() {
             self.lines.push(String::new());
@@ -126,6 +148,7 @@ impl DetailSidebar {
     /// List `item` afresh.
     fn list(&mut self, model: &Model) {
         self.lines.clear();
+        self.bold.clear();
         self.entries.clear();
         self.tree = 0..0;
         self.parent = None;
@@ -133,6 +156,7 @@ impl DetailSidebar {
             return;
         };
         self.parent = detail.parent;
+        self.push_path(&detail.path);
         for value in detail.columns {
             self.push_value(value);
         }
@@ -266,6 +290,10 @@ impl SidebarController for DetailSidebar {
         self.marked.clone()
     }
 
+    fn bold(&self) -> Vec<(usize, Range<usize>)> {
+        self.bold.clone()
+    }
+
     fn on_press(&mut self, key: Key, session: &mut Session, view: &dyn View) {
         if let Some(by) = Scroll::from_key(key) {
             let page = view.sidebar_height();
@@ -383,6 +411,8 @@ mod tests {
     }
 
     const OUTER: &str = "\
+outer
+
 date:           2026-08-24
 time:           07:04:38.000001-000003
 span:           outer
@@ -426,7 +456,50 @@ field(x):       1"
         let (session, _) = opened(span(0));
         assert_eq!(session.sidebar_text(), OUTER);
         let side_bar = session.view_state().side_bar.as_ref().unwrap();
-        assert_eq!(side_bar.cut(), 4..8);
+        assert_eq!(side_bar.cut(), 6..10);
+    }
+
+    /// The parts of the side bar's text in bold.
+    fn bold(session: &Session) -> Vec<String> {
+        let text = session.sidebar_text();
+        let lines: Vec<&str> = text.lines().collect();
+        let side_bar = session.view_state().side_bar.as_ref().unwrap();
+        let bold = side_bar.bold().into_iter();
+        bold.map(|(line, columns)| {
+            let line = lines[line].chars().skip(columns.start);
+            line.take(columns.len()).collect()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_span_s_path_is_above_its_columns_with_its_own_id_in_bold() {
+        // Numbered only where another span's name starts the same.
+        let model = Model::from_lines([
+            r#"{"fields":{},"spans":[{"name":"foo"},{"name":"connection_a"}]}"#,
+            r#"{"fields":{},"spans":[{"name":"foo"},{"name":"connection_b"},{"name":"bar"}]}"#,
+        ]);
+        let mut session = Session::new(InputSource::None, model, None);
+        let view = Blind::default();
+        session.handle_input("detail", &view);
+        for (item, path, id) in [
+            (span(0), "foo\n\n", "foo"),
+            (span(2), "foo |> connecti.1\n\n", "connecti.1"),
+            (span(3), "foo |> connecti.1 |> bar\n\n", "bar"),
+        ] {
+            session.set_sidebar_current(item, &view);
+            let text = session.sidebar_text();
+            assert!(text.starts_with(path), "{text}");
+            assert_eq!(bold(&session), [id]);
+        }
+    }
+
+    #[test]
+    fn the_names_of_fields_are_in_bold() {
+        let (session, _) = opened(span(0));
+        assert_eq!(bold(&session), ["outer", "id"]);
+        let (session, _) = opened(event(0));
+        assert_eq!(bold(&session), ["path", "x"]);
     }
 
     #[test]
