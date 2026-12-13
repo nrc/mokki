@@ -338,7 +338,7 @@ impl Tui {
     /// Wait until there is a key to read, or until a reload asks for a redraw.
     ///
     /// `false` says there is nothing to read and the screen is out of date.
-    fn wait_for_key(&self) -> io::Result<bool> {
+    fn wait_for_key(&mut self) -> io::Result<bool> {
         while !event::poll(TICK)? {
             if self.woken.take() {
                 self.catch_up();
@@ -354,12 +354,16 @@ impl Tui {
     /// Everything a reload changed is in the session already, and this is the
     /// view's own thread -- the one place `invalidate` can be called from. A
     /// command's events are not read by a thread of their own, but here.
-    fn catch_up(&self) {
+    fn catch_up(&mut self) {
         let mut session = self.session();
         session.read_command();
         session.refresh_sidebar(self);
         self.invalidate(session.view_state());
+        let model_replaced = session.take_model_replaced();
         drop(session);
+        if model_replaced {
+            self.forget_ids();
+        }
         self.sync_current();
     }
 
@@ -659,6 +663,12 @@ mod tests {
         let tui = Tui::new(Arc::clone(&session));
 
         assert!(drawn(&tui, 40, 16).contains("already here"));
+    }
+    #[test]
+    fn the_view_is_woken_for_what_was_printed_before_it_could_be() {
+        let (tui, session) = bound();
+        crate::session::wake_on_output(&session.lock().unwrap(), &tui);
+        assert!(tui.woken.take());
     }
     #[test]
     fn a_wake_brings_the_view_round_to_what_changed_under_it() {

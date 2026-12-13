@@ -1,16 +1,16 @@
-use std::{iter, ops::Range, sync::LazyLock};
+use std::{iter, ops::Range};
 
 use crate::{
     UserError,
     cmd::{
         Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::{COMMANDS, TextSidebar, complete_command_name},
+        cmds::{COMMANDS, complete_command_name, scroll_page},
         lookup_cmd,
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Session},
+    session::{Completion, Key, Session, SidebarController, SidebarOverflow, View},
 };
 
 impl Command {
@@ -71,23 +71,28 @@ fn show_help(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserErro
             text.push_str(cmd.help);
             // Not indented: the page is prose, and a continuation of it is
             // not set apart from the line it carries on.
-            help_sidebar(text).with_indent(0)
+            HelpSidebar {
+                text,
+                indent: 0,
+                bold: Vec::new(),
+            }
         }
         Some(a) => {
             return Err(a.error(format!("Expected command name: found {a}")));
         }
-        None => help_sidebar(HELP_TEXT.0.clone())
-            .with_indent(DESCRIPTION_COLUMN)
-            .with_bold(HELP_TEXT.1.clone()),
+        None => {
+            let (text, bold) = help_msg();
+            HelpSidebar {
+                text,
+                indent: DESCRIPTION_COLUMN,
+                bold,
+            }
+        }
     };
     view.show_sidebar(Box::new(sidebar));
 
     Ok(())
 }
-
-/// The help text and the parts of it in bold, rendered by the first side bar
-/// to ask for it and kept for the rest of the run.
-static HELP_TEXT: LazyLock<(String, Bold)> = LazyLock::new(help_msg);
 
 /// Lines of a text and the characters of each drawn in bold.
 type Bold = Vec<(usize, Range<usize>)>;
@@ -117,10 +122,43 @@ fn shorthands(cmd: &Command) -> Vec<&'static str> {
 
 /// The help as a page to read.
 ///
-/// A [`TextSidebar`] and nothing more: the help is text to scroll through, and
-/// so is the list of fields, so the two share one controller.
-fn help_sidebar(text: String) -> TextSidebar {
-    TextSidebar::new("help", "Help".to_owned(), text)
+/// It does not take the focus as it opens -- most often it is being read to
+/// find out what to type next, so the keys stay with the command input, and
+/// the scroll keys reach it after a ctrl-tab. How far each of them moves it is
+/// the view's to say: only the view knows how much of the text is on screen.
+struct HelpSidebar {
+    text: String,
+    /// How far a wrapped line's continuations are indented.
+    indent: usize,
+    bold: Bold,
+}
+
+impl SidebarController for HelpSidebar {
+    fn command(&self) -> &'static str {
+        "help"
+    }
+
+    fn title(&self) -> String {
+        "Help".to_owned()
+    }
+
+    fn display(&self) -> String {
+        self.text.clone()
+    }
+
+    fn overflow(&self) -> SidebarOverflow {
+        SidebarOverflow::Wrap {
+            indent: self.indent,
+        }
+    }
+
+    fn bold(&self) -> Bold {
+        self.bold.clone()
+    }
+
+    fn on_press(&mut self, key: Key, _session: &mut Session, view: &dyn View) {
+        scroll_page(key, view);
+    }
 }
 
 /// How wide a command's name is padded to in the list of commands, so that
@@ -132,6 +170,7 @@ const NAME_WIDTH: usize = 10;
 /// here, so it carries on under itself rather than under the names.
 const DESCRIPTION_COLUMN: usize = NAME_WIDTH + 2;
 
+/// The help text and the parts of it in bold.
 fn help_msg() -> (String, Bold) {
     let mut bold = Vec::new();
     let mut result = "Use `ctrl` + `tab` to cycle focus between panels (+ `shift` to cycle in reverse), or `f1` for the main panel, `f2` for the command panel, and `f3` for the side panel (if open).
@@ -192,9 +231,7 @@ mod tests {
     use crate::{
         Error,
         cmd::cmds::exec_args,
-        data::model::Model,
-        input::InputSource,
-        session::{Key, Scroll, Session, SidebarController, SidebarOverflow, View, ViewState},
+        session::{Scroll, ViewState},
     };
 
     /// A view which records what the side bar asks it to scroll, so that a
@@ -217,9 +254,9 @@ mod tests {
     /// Press a key on a help side bar, and give back what it asked the view
     /// for.
     fn press(key: Key) -> Vec<Scroll> {
-        let mut session = Session::new(InputSource::None, Model::new(), None);
+        let mut session = exec_args(&Command::help(), "").unwrap();
         let view = Recorder::default();
-        help_sidebar(HELP_TEXT.0.clone()).on_press(key, &mut session, &view);
+        session.press(key, &view);
 
         view.0.into_inner()
     }
@@ -394,7 +431,7 @@ mod tests {
 
     #[test]
     fn the_list_of_commands_bolds_the_shortest_prefix_of_each_name() {
-        let (text, bold) = &*HELP_TEXT;
+        let (text, bold) = help_msg();
         let bolded = |name: &str| {
             let line = text
                 .lines()

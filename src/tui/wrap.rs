@@ -19,14 +19,7 @@ const INDENT: usize = 2;
 /// counts them: one column per character, until wide characters are worth
 /// handling.
 pub(super) fn wrap(text: &str, width: u16) -> String {
-    wrap_with(text, width, INDENT)
-}
-
-/// [`wrap`], with the continuations indented by `indent` columns: a side bar
-/// can line them up with something in the line they carry on, or not indent
-/// them at all.
-pub(super) fn wrap_with(text: &str, width: u16, indent: usize) -> String {
-    wrap_lines(text, width, indent, &(0..0))
+    wrap_lines(text, width, INDENT, &(0..0))
         .into_iter()
         .map(|fitted| fitted.text)
         .collect::<Vec<_>>()
@@ -47,8 +40,12 @@ pub(super) struct Fitted {
     pub indent: usize,
 }
 
-/// [`wrap_with`], as the lines it makes and where each came from, so that a
-/// column of the text as it was written can be found in the lines it became.
+/// [`wrap`], as the lines it makes and where each came from, so that a column
+/// of the text as it was written can be found in the lines it became.
+///
+/// The continuations are indented by `indent` columns: a side bar can line
+/// them up with something in the line they carry on, or not indent them at
+/// all.
 ///
 /// After its indent, a line is always a run of the text with nothing left out:
 /// the only characters wrapping drops are the spaces where a line was broken,
@@ -458,20 +455,26 @@ mod tests {
         assert_eq!(wrap("abcd", 3), "abc\n  d");
     }
 
+    /// The text of the lines [`wrap_lines`] makes.
+    fn indented(text: &str, width: u16, indent: usize) -> Vec<String> {
+        let lines = wrap_lines(text, width, indent, &(0..0));
+        lines.into_iter().map(|l| l.text).collect()
+    }
+
     #[test]
     fn the_continuations_take_the_indent_they_are_given() {
         // The help list lines them up with the descriptions, a column in from
         // the command names, and a page of help does not indent them at all.
-        assert_eq!(wrap_with("`a` one two", 7, 4), "`a` one\n    two");
-        assert_eq!(wrap_with("aaa bbb ccc", 7, 0), "aaa bbb\nccc");
+        assert_eq!(indented("`a` one two", 7, 4), ["`a` one", "    two"]);
+        assert_eq!(indented("aaa bbb ccc", 7, 0), ["aaa bbb", "ccc"]);
     }
 
     #[test]
     fn an_indent_which_leaves_no_room_is_dropped() {
         // A wide indent meets a narrow panel sooner than the usual one does,
         // and the same rule holds: a character has to fit after it.
-        assert_eq!(wrap_with("ab cde", 4, 4), "ab\ncde");
-        assert_eq!(wrap_with("ab cde", 5, 4), "ab cd\n    e");
+        assert_eq!(indented("ab cde", 4, 4), ["ab", "cde"]);
+        assert_eq!(indented("ab cde", 5, 4), ["ab cd", "    e"]);
     }
 
     #[test]

@@ -398,11 +398,14 @@ mod tests {
     #[test]
     fn a_repeated_sort_column_is_an_error() {
         // A column can only break a tie its first appearance has already
-        // broken, so naming it twice is a typo, not an order.
-        let Err(error) = exec_args(&Command::sort(), "(time level time)") else {
-            panic!("`time` is named twice");
-        };
-        assert_eq!(error.message(), "Duplicate sort column: `time`");
+        // broken, so naming it twice is a typo, not an order -- whichever way
+        // round each is read.
+        for args in ["(time level time)", "(time -time)"] {
+            let Err(error) = exec_args(&Command::sort(), args) else {
+                panic!("`time` is named twice");
+            };
+            assert_eq!(error.message(), "Duplicate sort column: `time`");
+        }
     }
 
     #[test]
@@ -483,16 +486,6 @@ mod tests {
             "{}",
             view.status.message()
         );
-    }
-
-    #[test]
-    fn a_column_is_a_duplicate_whichever_way_round_it_is_read() {
-        // The second appearance still breaks no tie the first left, so the
-        // direction does not make it a different column.
-        let Err(error) = exec_args(&Command::sort(), "(time -time)") else {
-            panic!("`time` is named twice");
-        };
-        assert_eq!(error.message(), "Duplicate sort column: `time`");
     }
 
     /// Everything a line leaves the table filtered by -- what `filter` holds

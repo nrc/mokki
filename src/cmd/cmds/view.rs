@@ -36,7 +36,7 @@ impl Command {
                     }
                 },
                 reset: |state| {
-                    state.view = ViewMode::default();
+                    state.set_view(ViewMode::default());
                     state.histogram = false;
                 },
             }),
@@ -78,16 +78,7 @@ fn view(session: &mut Session, mut args: Vec<ParsedArg>) -> Result<(), UserError
             )));
         }
     };
-    // Context is counted in rows of the view's tables, which are much shorter
-    // in the spans view; grouping is the events view still.
-    let events = |mode: &ViewMode| match mode {
-        ViewMode::Grouped(_) => ViewMode::Events,
-        m => m.clone(),
-    };
-    if events(&mode) != events(&session.state.view) {
-        session.state.search_context = 0;
-    }
-    session.state.view = mode;
+    session.state.set_view(mode);
     session.state.histogram = histogram;
     if let Some(path) = path {
         session.state.filter =
@@ -200,6 +191,15 @@ mod tests {
         assert_eq!(session.state.search_context, 3);
 
         exec(&mut session, &Command::view(), "spans").unwrap();
+        assert_eq!(session.state.search_context, 0);
+
+        // `group` and `reset view` switch between the two as well.
+        exec(&mut session, &Command::search(), "x w 3").unwrap();
+        exec(&mut session, &Command::group(), "level").unwrap();
+        assert_eq!(session.state.search_context, 0);
+        exec(&mut session, &Command::search(), "x w 3").unwrap();
+        session.handle_input("reset view", &Blind::default());
+        assert_eq!(session.state.view, ViewMode::Spans);
         assert_eq!(session.state.search_context, 0);
     }
 

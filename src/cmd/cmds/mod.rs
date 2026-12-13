@@ -3,6 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
+use crate::session::Session;
 use crate::{
     InputError, UserError,
     cmd::{
@@ -12,7 +14,7 @@ use crate::{
     },
     data::model::Model,
     input::InputSource,
-    session::{Completion, Key, Scroll, Session, SidebarController, SidebarOverflow, View},
+    session::{Completion, Key, Scroll, View},
 };
 
 /// The list of columns at the foot of the help of every command which takes a
@@ -102,74 +104,8 @@ pub const CMD_HELP_BREAKS: [bool; 22] = [
     false, false, false, false, false,
 ];
 
-/// A side bar which is a page of text to read: the help.
-///
-/// It does not take the focus as it opens -- most often it is being read to
-/// find out what to type next, so the keys stay with the command input, and
-/// the scroll keys reach it after a ctrl-tab. How far each of them moves it is
-/// the view's to say: only the view knows how much of the text is on screen.
-pub struct TextSidebar {
-    command: &'static str,
-    title: String,
-    text: String,
-    /// How far a wrapped line's continuations are indented.
-    indent: usize,
-    bold: Vec<(usize, Range<usize>)>,
-}
-
-impl TextSidebar {
-    pub(super) fn new(command: &'static str, title: String, text: String) -> TextSidebar {
-        TextSidebar {
-            command,
-            title,
-            text,
-            indent: SidebarOverflow::INDENT,
-            bold: Vec::new(),
-        }
-    }
-
-    /// Indent a wrapped line's continuations by `indent` columns rather than
-    /// the usual amount.
-    pub(super) fn with_indent(self, indent: usize) -> TextSidebar {
-        TextSidebar { indent, ..self }
-    }
-
-    /// Draw these parts of the text in bold; see [`SidebarController::bold`].
-    pub(super) fn with_bold(self, bold: Vec<(usize, Range<usize>)>) -> TextSidebar {
-        TextSidebar { bold, ..self }
-    }
-}
-
-impl SidebarController for TextSidebar {
-    fn command(&self) -> &'static str {
-        self.command
-    }
-
-    fn title(&self) -> String {
-        self.title.clone()
-    }
-
-    fn display(&self) -> String {
-        self.text.clone()
-    }
-
-    fn overflow(&self) -> SidebarOverflow {
-        SidebarOverflow::Wrap {
-            indent: self.indent,
-        }
-    }
-
-    fn bold(&self) -> Vec<(usize, Range<usize>)> {
-        self.bold.clone()
-    }
-
-    fn on_press(&mut self, key: Key, _session: &mut Session, view: &dyn View) {
-        scroll_page(key, view);
-    }
-}
-
-/// Move a side bar which is a page to read by the key pressed on it, for
-/// [`TextSidebar`] and the side bar `show` opens.
+/// Move a side bar which is a page to read by the key pressed on it, for those
+/// which `help`, `show` and `stdout` open.
 fn scroll_page(key: Key, view: &dyn View) {
     // Everything else is nothing to do with reading a page: the keys which
     // run commands are the command input's, and the user is one esc away from

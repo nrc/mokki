@@ -82,10 +82,14 @@ pub fn start_reloader(session: &Arc<Mutex<Session>>, view: &dyn View, watched: O
 /// input is watched.
 pub fn wake_on_output(session: &Session, view: &dyn View) {
     if let Some(waker) = view.waker() {
+        let notify = Arc::clone(&waker);
         session
             .output
             .lock()
-            .set_notify(Arc::new(move || waker.wake()));
+            .set_notify(Arc::new(move || notify.wake()));
+        // A command the session started on may have printed since it was first
+        // read, with nothing to wake.
+        waker.wake();
     }
 }
 
@@ -132,12 +136,15 @@ pub struct Session {
     entry_zero: Option<Snapshot>,
     history: History,
     pub model: Model,
+    /// Whether the model has been replaced since the view last asked; see
+    /// [`Session::take_model_replaced`].
+    model_replaced: bool,
     /// The renderings already made from the model and a state, so that walking
     /// the history back and forth does not redraw each one from scratch.
     render_cache: Cache,
     /// Where the session is saved after every change, or `None` for a session
-    /// which is not saved at all -- one started without `-s`, or with
-    /// `--no-persist`; see [`Options::out_session_file`].
+    /// which is not saved at all -- one started with `--no-persist`, or
+    /// whose file could not be read and was not moved aside; see [`Options::out_session_file`].
     out_file: Option<PathBuf>,
     /// What watches the input files and rereads them as they change, or
     /// `None` for a session whose input is not watched at all -- one started
@@ -198,6 +205,7 @@ impl Session {
             state: showing.state,
             history,
             model,
+            model_replaced: false,
             render_cache,
             out_file,
             reloader: None,
@@ -487,7 +495,7 @@ impl Session {
 
     /// Set what the main panel shows, for tests in other modules.
     ///
-    /// [`Model::render`] is what fills this in in earnest, and it renders the
+    /// [`Cache::render`] is what fills this in in earnest, and it renders the
     /// events the model happens to hold; a test with a particular table to
     /// draw has to put it here.
     #[cfg(test)]
@@ -604,6 +612,7 @@ impl Session {
     /// another is some other event or span, or none at all.
     fn replace_model(&mut self, model: Model) {
         self.model = model;
+        self.model_replaced = true;
         self.state.squash.unsquashed.clear();
         let entry_zero = self.entry_zero.iter_mut().map(|zero| &mut zero.state);
         for state in self.history.states_mut().chain(entry_zero) {
@@ -906,10 +915,14 @@ impl Session {
         take(&mut self.view_state.sidebar_new)
     }
 
-    /// Whether a line has asked for the main panel to have the focus since
-    /// this was last called; see [`ViewState::main_focused`].
-    pub fn take_main_focused(&mut self) -> bool {
-        take(&mut self.view_state.main_focused)
+    /// Whether the model has been replaced since this was last called, so that
+    /// the view can let go of the ids it keeps, as `replace_model` does the
+    /// session's.
+    ///
+    /// Not in the [`ViewState`], which a line which fails puts back: a reread
+    /// which landed just before it would be missed.
+    pub fn take_model_replaced(&mut self) -> bool {
+        take(&mut self.model_replaced)
     }
 
     /// The frames the session has been through, for a side bar which shows
@@ -927,11 +940,8 @@ impl Session {
         Some((input.to_owned(), n, m))
     }
 
-    /// Whether the session has been asked to end, by `exit` or by ctrl-c.
-    ///
-    /// The view does not need this any more -- it stops on the `terminate` it
-    /// is handed by [`View::invalidate`] -- so this is for anything else which
-    /// has to ask, such as a session file being written on the way out.
+    /// Whether the session has been asked to end, by `exit` or by ctrl-c, which
+    /// is what the view's loop stops on.
     pub fn terminated(&self) -> bool {
         self.view_state.terminate
     }
@@ -1289,6 +1299,16 @@ pub struct Squash {
 }
 
 impl State {
+    /// Show `view`, dropping the search's context on a switch between events
+    /// and spans: it is counted in rows of the view's tables, which are much
+    /// shorter in the spans view. Grouping is the events view still.
+    pub(crate) fn set_view(&mut self, view: ViewMode) {
+        if (view == ViewMode::Spans) != (self.view == ViewMode::Spans) {
+            self.search_context = 0;
+        }
+        self.view = view;
+    }
+
     /// The filter written back out, or nothing where there is none, for tests
     /// which compare it with a line.
     #[cfg(test)]

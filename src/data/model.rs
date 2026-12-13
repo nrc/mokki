@@ -292,7 +292,7 @@ impl Thread {
 pub enum Value {
     Null,
     String(String),
-    Int(i64),
+    Int(i128),
     Float(f64),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
@@ -464,10 +464,7 @@ impl Model {
         &self.files[id.index()]
     }
 
-    /// The events, in the order they are drawn in; [`display::render`] reads
-    /// them through this.
-    ///
-    /// [`display::render`]: crate::data::display::render
+    /// The events, in time order.
     pub(super) fn events(&self) -> &[Event] {
         &self.events
     }
@@ -497,7 +494,7 @@ impl Model {
     }
 
     /// Every source file the events name, as the formatter emitted it, in
-    /// alphabetical order, for the `dirs` command to list.
+    /// alphabetical order, for `navigate dirs` to list.
     pub fn filenames(&self) -> Vec<String> {
         let mut names: Vec<String> = self.files.iter().map(|f| f.name.clone()).collect();
         names.sort();
@@ -978,12 +975,9 @@ fn value(value: &JsonValue) -> Value {
         JsonValue::Null => Value::Null,
         // `Value` has no boolean variant.
         JsonValue::Bool(b) => Value::String(b.to_string()),
-        JsonValue::Number(n) => match n.as_i64() {
+        JsonValue::Number(n) => match n.as_i128() {
             Some(i) => Value::Int(i),
-            // A `u64` above `i64::MAX` would lose precision as an `f64`, so
-            // keep its digits instead.
-            None if n.is_f64() => Value::Float(n.as_f64().expect("checked is_f64")),
-            None => Value::String(n.to_string()),
+            None => Value::Float(n.as_f64().expect("a number which is not whole is an `f64`")),
         },
         JsonValue::String(s) => Value::String(s.clone()),
         JsonValue::Array(a) => Value::Array(a.iter().map(self::value).collect()),
@@ -1455,10 +1449,7 @@ mod tests {
         assert_eq!(fields["f"], Value::String("false".to_owned()));
         assert_eq!(fields["i"], Value::Int(-7));
         // Too big for an `i64`, and an `f64` would lose the low bits.
-        assert_eq!(
-            fields["big"],
-            Value::String("18446744073709551615".to_owned())
-        );
+        assert_eq!(fields["big"], Value::Int(u64::MAX.into()));
         assert_eq!(fields["x"], Value::Float(0.5));
         assert_eq!(
             fields["a"],

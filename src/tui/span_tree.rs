@@ -306,6 +306,12 @@ impl SpanNav {
         }
     }
 
+    /// Let go of the span or event selected, whose id is from a model which has
+    /// been replaced, leaving the selection on the line it was on.
+    pub(super) fn forget_selected(&mut self) {
+        self.selected = None;
+    }
+
     /// The index into `lines` of the selected one.
     pub(super) fn selected(&self, lines: &[TreeLine]) -> usize {
         self.selected

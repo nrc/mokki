@@ -720,14 +720,25 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// Whether the filter keeps a span with nothing on show inside it.
+    /// Whether the filter, and the columns a `sort` line required, which are as
+    /// much a filter, keep a span with nothing on show inside it.
     fn keeps_span(&self, span: &Span) -> bool {
-        match (&self.state.filter, &self.filter) {
-            (Some(predicate), Some(filter)) => {
-                asks_about_a_field(predicate) && span_matches(self.model, span, filter)
-            }
-            _ => true,
+        let State {
+            filter,
+            sort_filters: required,
+            equivalences,
+            ..
+        } = self.state;
+        if filter.is_none() && required.is_empty() {
+            return true;
         }
+        let asks = filter.as_ref().is_some_and(asks_about_a_field)
+            || required.iter().any(|c| matches!(c, Column::Field(_)));
+        let matches = |filter: &Filter| span_matches(self.model, span, filter);
+        asks && self.filter.as_ref().is_none_or(matches)
+            && required
+                .iter()
+                .all(|c| matches(&Filter::Has(c, equivalences)))
     }
 
     /// Sibling nodes with those next to each other whose names start alike
@@ -2755,6 +2766,29 @@ mod tests {
         );
         // Outside every span, an event has only its own fields.
         assert!(tree.root.events.rows.is_empty());
+    }
+
+    #[test]
+    fn a_column_a_sort_line_required_leaves_out_the_spans_a_filter_would() {
+        let required = |columns: &[Column]| {
+            let state = State {
+                sort_filters: columns.to_vec(),
+                ..State::default()
+            };
+            outlines(&spans_view(&fielded(), state))
+        };
+        // The spans which carry a `method` are kept without their events,
+        // which have no `method` of their own to be sorted by.
+        let method = Column::Field("method".to_owned());
+        let kept = [
+            r#"request[][handler[][]]"#,
+            r#"request[][handler[][db[][]]]"#,
+            r#"startup["d"][]"#,
+        ];
+        assert_eq!(required(std::slice::from_ref(&method)), kept);
+        // No span has a file, and nor has any event here.
+        assert!(required(&[Column::Filename]).is_empty());
+        assert!(required(&[method, Column::Field("nonesuch".to_owned())]).is_empty());
     }
 
     #[test]

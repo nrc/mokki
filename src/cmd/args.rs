@@ -808,6 +808,12 @@ impl Lexer {
         }
     }
 
+    /// Whether `c`, after `text`, is a `-` joining two words into one, as in
+    /// `with-context`.
+    fn joins(&self, text: &str, c: char) -> bool {
+        c == '-' && text.ends_with(is_word) && self.peek(1).is_some_and(is_word)
+    }
+
     /// An atom is a run of one kind of character, so its last one says which
     /// kind it is, and the first character of the other kind ends it.
     /// Whitespace between the two is allowed, not needed.
@@ -851,12 +857,11 @@ impl Lexer {
                 });
             }
             // `.` carries on a word -- a number, a version, a dotted name --
-            // but two of them are a range, which ends whatever it touches. A
-            // `-` joins two words into one, as in `with-context`.
+            // but two of them are a range, which ends whatever it touches.
             _ if (is_symbol(c) && symbols)
                 || (is_word(c) && !symbols)
                 || (c == '.' && !symbols && self.peek(1) != Some('.'))
-                || (c == '-' && text.ends_with(is_word) && self.peek(1).is_some_and(is_word)) =>
+                || self.joins(&text, c) =>
             {
                 text.push(c);
                 self.state = Some(Lexing::Atom(text, position));
@@ -931,6 +936,7 @@ impl Lexer {
             }
             c if is_symbol(c) && (empty || symbols) => pair.push_value(c),
             c if (is_word(c) || c == '.') && !symbols => pair.push_value(c),
+            c if self.joins(pair.value(), c) => pair.push_value(c),
             '(' if empty => {
                 return Err(InputError::new(
                     self.at,
@@ -1133,23 +1139,11 @@ mod tests {
     }
 
     #[test]
-    fn a_run_of_symbols_spelling_no_operator_is_unknown() {
+    fn what_spells_no_operator_is_unknown() {
         // A single `=` and a doubled `&` are as typeable as the operators
         // are, so what to say about them is left to whoever reads the symbol.
-        for input in ["=", "&&", ">=<", "!!"] {
-            assert_eq!(
-                input.parse::<Symbol>(),
-                Ok(Symbol::Unknown(input.to_owned())),
-                "`{input}`"
-            );
-        }
-    }
-
-    #[test]
-    fn what_is_no_symbol_at_all_is_unknown_too() {
-        // Reading a symbol cannot fail, so a caller which cares has to look
-        // for `Unknown` rather than for an error.
-        for input in ["", " ", "abc", ">= ", "> ="] {
+        // What is no symbol at all is the same, since reading one cannot fail.
+        for input in ["=", "&&", ">=<", "!!", "", " ", "abc", ">= ", "> ="] {
             assert_eq!(
                 input.parse::<Symbol>(),
                 Ok(Symbol::Unknown(input.to_owned())),
@@ -1831,6 +1825,18 @@ mod tests {
         assert_eq!(args(".5"), [atom(".5")]);
         assert_eq!(args("a .12 b"), [atom("a"), atom(".12"), atom("b")]);
         assert_eq!(args("(.1)").len(), 1);
+    }
+
+    #[test]
+    fn a_dash_joins_the_words_of_a_pair_value() {
+        assert_eq!(args("n: my-dir v"), [pair("n: my-dir"), atom("v")]);
+        // Only between two of them, as in an atom.
+        for input in ["n: v- w", "n: v-", "n: -v"] {
+            let Err(error) = parse_args(input) else {
+                panic!("`{input}` has a `-` which joins nothing");
+            };
+            assert!(error.to_string().contains("Unexpected"), "{error}");
+        }
     }
 
     #[test]

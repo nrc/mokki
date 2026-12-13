@@ -301,9 +301,12 @@ impl Tui {
         // focus back from every key after it.
         let opened_sidebar = session.take_sidebar_opened();
         let new_sidebar = session.take_sidebar_new();
-        let main_focused = session.take_main_focused();
+        let model_replaced = session.take_model_replaced();
         drop(session);
         self.history = history;
+        if model_replaced {
+            self.forget_ids();
+        }
 
         // The next side bar is a fresh piece of text, and starts at the top of
         // it -- or the end -- rather than wherever the last one was left,
@@ -326,12 +329,20 @@ impl Tui {
             // under it, and esc hands them back to the command input.
             self.focus = Focus::Side;
         }
-        if main_focused {
-            self.focus = Focus::Main;
-        }
 
         self.sync_spans(new_sidebar);
         self.sync_current();
+    }
+
+    /// Let go of the ids kept from a model which has been replaced, leaving
+    /// the selection on the row it was on: an id is a position in its own
+    /// model, and in another is some other event or span.
+    ///
+    /// What is open in the spans view's tree is kept, since that is by path.
+    pub(super) fn forget_ids(&mut self) {
+        self.selected.0 = None;
+        self.span_nav.forget_selected();
+        self.unsquashed.clear();
     }
 
     /// Hand a side bar which follows the main panel's selection what is
@@ -536,7 +547,7 @@ mod tests {
     use super::*;
     use crate::data::model::Model;
     use crate::input::InputSource;
-    use crate::session::Session;
+    use crate::session::{Reloaded, Session};
     use crate::tui::test_utils::*;
 
     #[test]
@@ -1415,6 +1426,38 @@ mod tests {
         // The event's id is one the empty model does not hold.
         run_lines(&mut tui, &["close all"]);
         assert!(text(&tui).starts_with("Nothing selected"), "{}", text(&tui));
+    }
+    #[test]
+    fn a_new_model_leaves_the_selection_on_its_row_rather_than_its_id() {
+        // The ids count events and spans in the order they were read, so the
+        // same lines read the other way round give each to something else.
+        let lines = span_lines(&[&["a"], &["b"], &["c"], &["d"]]);
+        let model = || Model::from_lines(&lines);
+        let reversed = || Model::from_lines(lines.iter().rev());
+
+        for view in ["view events", "view spans"] {
+            let session = Session::new(InputSource::None, model(), None);
+            let mut tui = Tui::new(Arc::new(Mutex::new(session)));
+            run_lines(&mut tui, &[view]);
+            press_after_drawing(&mut tui, KeyCode::Down);
+            let row = selected(&tui, 80, 20);
+            assert!(row.contains("07:04:38.000001"), "{row}");
+
+            // A reread, which wakes the view.
+            let reread = Reloaded::Whole(reversed());
+            tui.session().input_changed(reread, Vec::new());
+            tui.catch_up();
+            assert_eq!(selected(&tui, 80, 20), row, "`{view}`, woken");
+
+            // And one a key is handled before the wake is seen, or a line
+            // which switches the input.
+            press_after_drawing(&mut tui, KeyCode::Home);
+            press_after_drawing(&mut tui, KeyCode::Down);
+            let reread = Reloaded::Whole(model());
+            tui.session().input_changed(reread, Vec::new());
+            tui.handle_event(press(KeyCode::Null));
+            assert_eq!(selected(&tui, 80, 20), row, "`{view}`, after a key");
+        }
     }
     #[test]
     fn a_side_bar_lists_what_has_been_read_since_it_opened() {

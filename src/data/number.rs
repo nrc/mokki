@@ -2,6 +2,7 @@ use std::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
+    ops::Range,
     str::FromStr,
 };
 
@@ -14,10 +15,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, from = "serde_json::Number")]
 pub enum Number {
-    Int(i64),
-    /// Never a whole number which an `i64` holds, so that equal numbers are
-    /// equal however they were written: made with `From<f64>`, which sees to
-    /// it.
+    /// From `i64::MIN` to `u64::MAX`, which are the whole numbers read whole
+    /// from JSON.
+    Int(i128),
+    /// Never a whole number in the range of an `Int`, so that equal numbers
+    /// are equal however they were written: made with `From<f64>`, which sees
+    /// to it.
     Float(f64),
 }
 
@@ -33,10 +36,10 @@ impl Number {
 
 impl From<f64> for Number {
     fn from(f: f64) -> Number {
-        // 2^63, which is one more than the largest `i64`.
-        const LIMIT: f64 = -(i64::MIN as f64);
-        match f.fract() == 0.0 && (-LIMIT..LIMIT).contains(&f) {
-            true => Number::Int(f as i64),
+        // The end is 2^64, which is what `u64::MAX` rounds up to.
+        const WHOLE: Range<f64> = i64::MIN as f64..u64::MAX as f64;
+        match f.fract() == 0.0 && WHOLE.contains(&f) {
+            true => Number::Int(f as i128),
             false => Number::Float(f),
         }
     }
@@ -44,7 +47,7 @@ impl From<f64> for Number {
 
 impl From<u64> for Number {
     fn from(n: u64) -> Number {
-        i64::try_from(n).map_or(Number::Float(n as f64), Number::Int)
+        Number::Int(n.into())
     }
 }
 
@@ -52,7 +55,7 @@ impl From<u64> for Number {
 /// so `3.0` has to read as `3`.
 impl From<serde_json::Number> for Number {
     fn from(n: serde_json::Number) -> Number {
-        n.as_i64()
+        n.as_i128()
             .map_or_else(|| n.as_f64().unwrap_or(f64::NAN).into(), Number::Int)
     }
 }
@@ -61,9 +64,10 @@ impl FromStr for Number {
     type Err = std::num::ParseFloatError;
 
     fn from_str(s: &str) -> Result<Number, Self::Err> {
-        s.parse()
-            .map(Number::Int)
-            .or_else(|_| s.parse::<f64>().map(Number::from))
+        match s.parse() {
+            Ok(i) if (i64::MIN.into()..=u64::MAX.into()).contains(&i) => Ok(Number::Int(i)),
+            _ => s.parse::<f64>().map(Number::from),
+        }
     }
 }
 
@@ -135,6 +139,8 @@ mod tests {
             "1.5",
             "2",
             "9223372036854775807",
+            "9223372036854775808",
+            "18446744073709551615",
             "1e300",
         ];
         for pair in sorted.windows(2) {
@@ -142,7 +148,7 @@ mod tests {
             assert!(a < b && b > a, "{a} {b}");
         }
         // The one pair which rounds to the same `f64`.
-        assert!(Number::Int(i64::MAX) < number("9223372036854775808"));
+        assert!(number("18446744073709551615") < number("18446744073709551616"));
     }
 
     #[test]
@@ -152,6 +158,7 @@ mod tests {
             ("3.0", "3"),
             ("1.5", "1.5"),
             ("9007199254740993", "9007199254740993"),
+            ("18446744073709551615", "18446744073709551615"),
         ] {
             let read: Number = serde_json::from_str(json).unwrap();
             assert_eq!(read, number(expected), "{json}");

@@ -4,7 +4,7 @@ use crate::{
     cmd::{
         CmdState, Column, Command, Shorthand,
         args::{Atom, ParsedArg, ParsedArgKind},
-        cmds::{by_prefix, column_candidates, parse_columns},
+        cmds::{Named, by_prefix, column_candidates, parse_columns},
         column_text,
     },
     data::model::Model,
@@ -44,13 +44,26 @@ With no argument, resets grouping.
 }
 
 fn group(session: &mut Session, args: Vec<ParsedArg>) -> Result<(), UserError> {
-    let mut columns = Vec::new();
+    let mut columns: Vec<Column> = Vec::new();
     for arg in &args {
-        columns.extend(parse_column(&session.model, arg)?);
+        match parse_column(&session.model, arg)? {
+            Named::Column(column) if columns.contains(&column) => {
+                return Err(arg.error(format!("Duplicate column: `{column}`")));
+            }
+            Named::Column(column) => columns.push(column),
+            // A field already there is where it was put, as in `columns`.
+            Named::Group(_, fields) => {
+                for field in fields {
+                    if !columns.contains(&field) {
+                        columns.push(field);
+                    }
+                }
+            }
+        }
     }
     match columns.is_empty() {
         true => ungroup(&mut session.state),
-        false => session.state.view = ViewMode::Grouped(columns),
+        false => session.state.set_view(ViewMode::Grouped(columns)),
     }
     Ok(())
 }
@@ -64,20 +77,18 @@ fn ungroup(state: &mut State) {
 
 /// The columns an argument groups by: one column, named by a prefix -- `lev` is
 /// `level` -- or a call, which is a field or the fields of a `group(ID)`.
-fn parse_column(model: &Model, arg: &ParsedArg) -> Result<Vec<Column>, UserError> {
+fn parse_column(model: &Model, arg: &ParsedArg) -> Result<Named, UserError> {
     if let ParsedArgKind::Atom(Atom { text, .. }) = &arg.kind {
         let columns: Vec<(String, Column)> = Column::ALL
             .iter()
             .map(|c| (c.to_string(), c.clone()))
             .collect();
-        return Ok(vec![by_prefix(arg, text, &columns, "a column")?]);
+        return by_prefix(arg, text, &columns, "a column").map(Named::Column);
     }
     let Some((name, position, width)) = column_text(arg) else {
         return Err(arg.error(format!("Unexpected argument: `{arg}`, expected a column")));
     };
-    Ok(parse_columns(model, &name, position, width)?
-        .columns()
-        .to_vec())
+    parse_columns(model, &name, position, width)
 }
 
 fn complete_arg(
@@ -147,6 +158,25 @@ mod tests {
                 Column::Field("a".to_owned()),
                 Column::Field("y".to_owned()),
                 Column::Target,
+            ])
+        );
+    }
+
+    #[test]
+    fn a_column_named_twice_is_an_error_but_a_field_a_group_names_again_is_not() {
+        let Err(error) = exec_args(&Command::group(), "level time lev") else {
+            panic!("`level` is named twice");
+        };
+        assert_eq!(error.message(), "Duplicate column: `level`");
+
+        let mut session = crate::cmd::cmds::session();
+        session.model = grouped_model();
+        exec(&mut session, &Command::group(), "field(y) g(foo.2)").unwrap();
+        assert_eq!(
+            session.state.view,
+            ViewMode::Grouped(vec![
+                Column::Field("y".to_owned()),
+                Column::Field("a".to_owned()),
             ])
         );
     }

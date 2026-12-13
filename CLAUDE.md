@@ -71,7 +71,12 @@ Worth knowing before touching `model.rs`:
   They are positions, so mean nothing in another model. Replacing the model goes through
   `Session::replace_model`, which drops the ones the session keeps
   (`Squash::unsquashed`); anything else which keeps an id has to be dropped there, or
-  checked against the model as `fields by current` does.
+  checked against the model as `fields by current` does. The view keeps ids too -- its
+  selections, in `Tui::selected` and `SpanNav` -- and drops them in `Tui::forget_ids`,
+  once `Session::take_model_replaced` says to. A span's `path` is made of names and
+  numbers (`request.2`) rather than of these ids, so is safe to keep.
+- A whole number is an `i128` (`Value::Int`, `Number::Int`) so that both a `u64` and an
+  `i64` fit, but only from `i64::MIN` to `u64::MAX`: past that `serde_json` reads a float.
 - Lists are kept sorted as things are inserted (`event_position`, `span_position`,
   `binary_search_by`), never sorted afterwards -- events can arrive out of order and
   a span's `first_time` can move earlier after it has been placed.
@@ -108,6 +113,8 @@ Worth knowing before touching commands:
   has the bare name.
 - Text compared with `level`, `date` or `time` has to read as one, or the filter is
   refused as it is typed (`check_literal`): it would otherwise be false of every event.
+- A column required by `sort COL!` (`State::sort_filters`) is a filter too, so anything
+  which reads `State::filter` should consider both.
 - `id_label` (`cmds/mod.rs`) draws an id beside a name for both `fields` and
   `navigate`; `session::tree::is_inside` is the one check for a path being inside
   another, a level at a time.
@@ -121,7 +128,8 @@ Worth knowing before touching the search:
   events which pass the filter (`filter::filtered`) and never adds a group of its own
   or changes a group's ranges; histograms ignore it.
 - Switching between the events and spans views drops the context; grouping and
-  ungrouping, which stay in the events view, do not.
+  ungrouping within the events view do not. Change the view with `State::set_view`,
+  which sees to it.
 
 Worth knowing before touching `squash`:
 

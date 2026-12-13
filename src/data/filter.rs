@@ -1623,6 +1623,19 @@ mod tests {
     }
 
     #[test]
+    fn a_field_too_big_for_an_i64_is_compared_as_a_number() {
+        // Ids are often `u64`s picked at random, so half of them are this big.
+        let model = Model::from_lines([
+            r#"{"fields":{"message":"big","id":18446744073709551615}}"#,
+            r#"{"fields":{"message":"next","id":18446744073709551614}}"#,
+            r#"{"fields":{"message":"small","id":5}}"#,
+        ]);
+        let kept = |filter| with_required(&model, Some(filter), &[]);
+        assert_eq!(kept("field(id) == 18446744073709551615"), ["big"]);
+        assert_eq!(kept("field(id) > 5"), ["big", "next"]);
+    }
+
+    #[test]
     fn a_column_a_sort_line_required_leaves_out_the_events_without_it() {
         // Only one of the four is in a span, and only one is untimed, so
         // either requirement can be told apart from no requirement at all.
